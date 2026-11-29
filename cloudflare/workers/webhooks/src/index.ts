@@ -31,7 +31,7 @@ export interface Env {
 
 /** SendGrid batches are typically < 1 MB; refuse anything absurd. */
 export const MAX_SENDGRID_BODY = 5 * 1024 * 1024;
-/** Keycloak bodies go into a single queue message (128 KB limit — verify). */
+/** Keycloak bodies go into a single queue message (128 KB limit). */
 export const MAX_KEYCLOAK_BODY = 100 * 1024;
 
 const json = (status: number, body: unknown): Response =>

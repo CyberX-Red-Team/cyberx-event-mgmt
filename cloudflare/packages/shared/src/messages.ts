@@ -18,7 +18,8 @@ export interface KeycloakMessage {
 export type WebhookMessage = SendgridMessage | KeycloakMessage;
 
 /**
- * Queue messages are limited to 128 KB (verify current limit). Split a
+ * Queue messages are limited to 128 KB (1 KB = 1000 bytes, ~100 bytes of
+ * metadata; Queues limits page, checked 2026-11-28). Split a
  * SendGrid batch into groups whose JSON stays under `maxBytes`. An event
  * larger than maxBytes on its own still gets a message of its own and will
  * be rejected by the queue; SendGrid events are ~1 KB, so this doesn't happen

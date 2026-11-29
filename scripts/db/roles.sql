@@ -5,7 +5,8 @@
 -- "Restore runbook").
 --
 -- Create the three login roles first (dashboard: Settings -> Roles -> New role,
--- or `pscale role create`; PlanetScale generates the passwords). Usernames on
+-- or `pscale role create`; PlanetScale generates the passwords). Dashboard roles can
+-- also enable pg_strict at creation. Usernames on
 -- PlanetScale carry a branch suffix (e.g. cyberx_app.<branchid>); pass the role
 -- name as it appears in pg_roles.
 --
@@ -26,8 +27,9 @@
 --   readonly_role  edge session checks, nightly pg_dump to R2, reporting.
 --
 -- fix_ownership=1 (admin part) reassigns every object in public to migrator_role,
--- needed only if objects were created by another role. It requires the admin to
--- be able to SET ROLE to the migrator (membership); not confirmed on PlanetScale.
+-- needed only if objects were created by another role (a PlanetScale restore keeps
+-- roles and ownership, so normally not). It requires the admin to be able to
+-- SET ROLE to the migrator (membership); not documented by PlanetScale.
 
 \set ON_ERROR_STOP on
 

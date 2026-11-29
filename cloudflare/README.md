@@ -9,7 +9,7 @@ phases and cutover checklist.
 | `cyberx-webhooks` | `workers/webhooks` | Verify SendGrid (ECDSA) / Keycloak (HMAC) webhooks, enqueue, 200 | 1 (implemented) |
 | `cyberx-queue-consumer` | `workers/queue-consumer` | SendGrid → Postgres via Hyperdrive (one transaction per message); Keycloak → portal internal endpoint; retries + DLQ | 1 (implemented) |
 | `cyberx-cron` | `workers/cron` | Every minute: due jobs → DO lease lock → `POST /api/internal/jobs/{name}` | 2 (implemented, disabled by `SCHEDULER_ENABLED=false`) |
-| `cyberx-portal` | `workers/portal` | Hosts the FastAPI container 24/7; only Worker holding app secrets | 3 (skeleton) |
+| `cyberx-portal` | `workers/portal` | Hosts the FastAPI container 24/7 (Durable Object Container API: readiness, restart on new image/env, keep-alive); only Worker holding app secrets | 3 (implemented, not deployed) |
 | `cyberx-edge` | `workers/edge` | Events hostname: proxy, `/dl/*` from R2, login rate limit, maintenance page | 3 (skeleton) |
 
 Shared code: `packages/shared` (WebCrypto verification, SendGrid ingest
@@ -53,7 +53,8 @@ Every binding is declared per environment in each `wrangler.jsonc`
 | cron | `JOB_LOCK` | Durable Object (SQLite) | class `JobLock`, migration tag `v1` |
 | cron | `PORTAL` / `PORTAL_URL`, `INTERNAL_API_SECRET` | as above | |
 | cron | `SCHEDULER_ENABLED`, `PAUSE_EVENT_JOBS`, `REMINDER_HOUR_UTC`, `DISABLED_JOBS` | vars | enable only after the portal runs `SCHEDULER_MODE=external` |
-| portal | `PORTAL_CONTAINER` | Container + DO | class `PortalContainer`, `max_instances` 1 |
+| portal | `PORTAL_CONTAINER` | Container (durable_object policy) + DO | class `PortalContainer`, one instance named `portal`; image `images.base` |
+| portal | `PORTAL_INSTANCE`, `KEEP_AWAKE`, `GIT_COMMIT` | vars | size (`basic` or `custom:<vcpu>:<MiB>:<MB>`), always-on switch, commit set by `wrangler deploy --var` |
 | portal | everything in `CONTAINER_ENV_KEYS` | secrets / vars | passed into the container; see `workers/portal/src/env.ts` |
 | edge | `PORTAL` | Service binding | → `cyberx-portal-<env>` |
 | edge | `DOWNLOADS` | R2 bucket | the existing `R2_BUCKET` |

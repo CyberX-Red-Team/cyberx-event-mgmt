@@ -13,8 +13,9 @@
   "services": [{ "binding": "PORTAL", "service": "cyberx-portal" }],
   // Placeholder bucket names: set each to that environment's existing R2_BUCKET.
   "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-files-dev" }],
-  // Workers Rate Limiting binding (verify current syntax/limits). namespace_id is
-  // any account-unique integer you choose.
+  // Workers Rate Limiting binding (GA; period must be 10 or 60; limits are
+  // approximate and per Cloudflare location). namespace_id is any
+  // account-unique integer string you choose.
   "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
   "vars": { "MAINTENANCE_MODE": "false" },
   "env": {
