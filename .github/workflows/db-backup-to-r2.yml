@@ -1,0 +1,54 @@
+name: Database backup to R2 (pre-cutover)
+
+# Off-provider copy of the database (scripts/db/backup_to_r2.sh), on top of
+# PlanetScale's own backups. Also used for labelled pre-/post-event snapshots.
+#
+# PRE-CUTOVER: manual only. At cutover, uncomment the schedule (nightly) once
+# the backup secrets exist in both environments.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Which database'
+        type: choice
+        options: [staging, production]
+        default: staging
+      label:
+        description: 'Snapshot label (e.g. pre-event-2027); empty = nightly'
+        type: string
+        default: ''
+  # schedule:
+  #   - cron: '17 8 * * *'   # 08:17 UTC, outside US event hours
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    name: pg_dump -> encrypt -> R2 (${{ inputs.environment || 'production' }})
+    runs-on: ubuntu-latest
+    environment: db-backup-${{ inputs.environment || 'production' }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Client major version must be >= the server's (verify PlanetScale's Postgres version).
+      - name: Install PostgreSQL 17 client
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-17
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+
+      - name: Backup
+        env:
+          DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BACKUP_ACCESS_KEY_ID: ${{ secrets.R2_BACKUP_ACCESS_KEY_ID }}
+          R2_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.R2_BACKUP_SECRET_ACCESS_KEY }}
+          R2_BACKUP_BUCKET: ${{ vars.R2_BACKUP_BUCKET }}
+          BACKUP_ENV: ${{ inputs.environment || 'production' }}
+          BACKUP_LABEL: ${{ inputs.label }}
+        run: scripts/db/backup_to_r2.sh

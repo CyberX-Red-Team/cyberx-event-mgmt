@@ -136,6 +136,86 @@ jobs:
           docker compose ps
           docker compose down -v
 
+  cloudflare:
+    name: Cloudflare Workers (typecheck + ESLint)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'cloudflare/package-lock.json'
+
+      - name: Install
+        working-directory: cloudflare
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: cloudflare
+        run: npm run typecheck
+
+      - name: ESLint
+        working-directory: cloudflare
+        run: npm run lint
+
+      # Bundles every Worker for both environments without deploying (no
+      # Cloudflare credentials needed). Catches wrangler config errors. The
+      # portal is skipped here because a dry run also builds its container
+      # image; the backend-image job below covers that.
+      - name: wrangler deploy --dry-run
+        working-directory: cloudflare
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          for w in webhooks queue-consumer cron edge; do
+            for e in staging production; do
+              echo "::group::$w ($e)"
+              (cd "workers/$w" && npx wrangler deploy --dry-run --env "$e" --outdir "$RUNNER_TEMP/wrangler-$w-$e")
+              echo "::endgroup::"
+            done
+          done
+
+  backend-image:
+    name: Backend Docker image (build only)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build context is the repo root (the app loads ../frontend). Not pushed.
+      - name: Build backend/Dockerfile
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: cyberx-portal:ci
+          build-args: GIT_COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Image must not contain env files or dumps
+        run: |
+          found=$(docker run --rm --entrypoint sh cyberx-portal:ci -c 'find /app \( -name ".env*" -o -name "*.dump" \) | wc -l')
+          test "$found" = "0" || { echo "::error::image contains .env or .dump files"; exit 1; }
+
+      - name: App imports inside the image
+        run: |
+          docker run --rm --entrypoint python \
+            -e DATABASE_URL=postgresql://u:p@localhost/db -e SECRET_KEY=x \
+            cyberx-portal:ci -c "import app.main; print('app imports OK')"
+
   documentation:
     name: Documentation Check
     runs-on: ubuntu-latest
