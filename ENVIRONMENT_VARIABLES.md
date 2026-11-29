@@ -591,3 +591,23 @@ POWERDNS_API_KEY=your-powerdns-api-key
 - [Supabase Setup](SUPABASE_SETUP.md)
 - [Testing Email Guide](TESTING_EMAIL_GUIDE.md)
 - [Keycloak Password Sync Design](backend/docs/keycloak-password-sync-design.md)
+
+
+## Cloudflare / PlanetScale migration settings (pre-cutover)
+
+All default to the current behaviour. Details: [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md#secrets-and-variables).
+
+| Variable | Default | Description |
+|---|---|---|
+| `SCHEDULER_MODE` | `apscheduler` | `external`: periodic jobs are triggered by the Cloudflare cron Worker via `/api/internal/jobs/{name}` |
+| `INTERNAL_API_SECRET` | empty | Shared secret (`X-Internal-Auth`) for `/api/internal/*`; empty = those routes return 404 |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `20`, `50` | SQLAlchemy pool (PlanetScale: `5`, `5`) |
+| `DB_POOL_RECYCLE_SECONDS`, `DB_POOL_TIMEOUT_SECONDS` | `-1`, `30` | Pool recycle (PlanetScale: `1800`) and checkout timeout |
+| `DB_SSL_MODE` | empty | `require`, `verify-ca` or `verify-full`; `sslmode` in `DATABASE_URL` is also honoured |
+| `DB_SSL_ROOT_CERT` | empty | CA bundle for `verify-*` (empty = system trust store) |
+| `DB_PGBOUNCER_MODE` | `false` | Set when connecting through a transaction-mode PgBouncer |
+| `DB_APPLICATION_NAME` | empty | `application_name` for `pg_stat_activity` / Insights |
+| `SIDECAR_PROVIDER` | `render` | `cloudflare` selects the (not yet implemented) Cloudflare Containers sidecar manager |
+| `CLOUDFLARE_SIDECAR_URL` | empty | Sidecar control Worker URL (Phase 3) |
+| `DOWNLOAD_LINK_MODE` | `r2` | New value `edge`: links served by the edge Worker from R2 (`DOWNLOAD_SECRET`, `DOWNLOAD_BASE_URL`) |
+| `RUN_MIGRATIONS_ON_START` | `true` | Container image only: run `alembic upgrade head` before starting uvicorn |
