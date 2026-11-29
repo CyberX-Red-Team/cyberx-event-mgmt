@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { handleDownload, signDownload } from "./downloads";
-import { handle, routingPath, type Env } from "./index";
+import { handle, routingPath, type Env } from "./handler";
 import { readSessionCookie, validateSession } from "./session";
 
 const SECRET = "dl-secret";

@@ -2,7 +2,7 @@ import postgres from "postgres";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import ingestVectors from "../../../packages/shared/test-vectors/sendgrid_ingest.json";
 import { ingestSendgridEvents, type WebhookMessage } from "../../../packages/shared/src";
-import { backoffSeconds, handleBatch, type DeadLetter, type Env } from "./index";
+import { backoffSeconds, handleBatch, type DeadLetter, type Env } from "./handler";
 import { pgStore } from "./pgStore";
 
 class FakeMessage {

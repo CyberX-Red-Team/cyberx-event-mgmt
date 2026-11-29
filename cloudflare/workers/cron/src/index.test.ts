@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LeaseLock, type Lease, type LeaseStorage } from "./lock";
-import { runDue, runJob, type Env } from "./index";
+import { runDue, runJob, type Env } from "./handler";
 import { dueJobs, SCHEDULE } from "./schedule";
 
 class MemStorage implements LeaseStorage {

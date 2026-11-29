@@ -32,6 +32,24 @@ npx wrangler dev                          # local, unsigned webhooks allowed
 npx wrangler deploy --dry-run --env staging
 ```
 
+### Phase 1 end-to-end (local, ~4 minutes, needs Docker)
+
+```sh
+PYTHON=/path/to/venv/bin/python cloudflare/e2e/run_phase1.sh
+```
+
+Starts Postgres 18 and the portal image, runs the webhooks Worker and queue
+consumer together under `wrangler dev` (shared local queue, local Hyperdrive),
+then signs and sends real SendGrid/Keycloak webhooks and checks the database:
+storage and status rules, retry deduplication, signature/replay rejection, a
+batch split across queue messages, Keycloak forwarding, and recovery from a
+portal outage and a database outage. `PYTHON` needs the backend requirements.
+It cleans up its containers and temporary `.dev.vars`.
+
+Entry modules (`workers/*/src/index.ts`) export only the default handler and
+Durable Object classes; workerd rejects any other named export.
+`workers/entry-exports.test.ts` enforces this.
+
 ## Bindings and secrets
 
 Every binding is declared per environment in each `wrangler.jsonc`

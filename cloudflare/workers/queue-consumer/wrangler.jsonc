@@ -10,7 +10,12 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
-  "vars": { "SENDGRID_SINK": "portal", "PORTAL_URL": "http://localhost:8000" },
+  // Local dev: point Hyperdrive at a local Postgres with
+  //   CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgres://...
+  // (see cloudflare/e2e/run_phase1.sh). Set SENDGRID_SINK=portal in .dev.vars
+  // to forward SendGrid batches to the portal instead.
+  "vars": { "SENDGRID_SINK": "hyperdrive", "PORTAL_URL": "http://localhost:8000" },
+  "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "local-dev-placeholder" }],
   "queues": {
     "consumers": [{
       "queue": "cyberx-webhook-events-dev", "max_batch_size": 10, "max_batch_timeout": 5,

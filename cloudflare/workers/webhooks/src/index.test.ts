@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import vectors from "../../../packages/shared/test-vectors/webhook_signatures.json";
 import type { WebhookMessage } from "../../../packages/shared/src";
-import { handle, MAX_KEYCLOAK_BODY, type Env } from "./index";
+import { handle, MAX_KEYCLOAK_BODY, type Env } from "./handler";
 
 class FakeQueue {
   sent: WebhookMessage[] = [];
