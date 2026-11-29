@@ -11,6 +11,7 @@ from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileCont
 
 from app.models.user import User
 from app.models.audit_log import EmailEvent
+from app.services.email_event_ingest import EMAIL_STATUS_MAP
 from app.models.email_template import EmailTemplate
 from app.config import get_settings
 
@@ -1237,102 +1238,31 @@ From: CyberX Red Team"""
         await self.session.commit()
 
     # Map SendGrid event types → User.email_status values
-    _EMAIL_STATUS_MAP = {
-        "bounce": "BOUNCED",
-        "dropped": "BOUNCED",
-        "spamreport": "SPAM_REPORTED",
-        "unsubscribe": "UNSUBSCRIBED",
-        "group_unsubscribe": "UNSUBSCRIBED",
-        "delivered": "GOOD",
-        "group_resubscribe": "GOOD",
-    }
+    # Kept for callers that read the map from the class; the source of truth
+    # is app.services.email_event_ingest.EMAIL_STATUS_MAP.
+    _EMAIL_STATUS_MAP = EMAIL_STATUS_MAP
 
     async def process_webhook_event(self, event_data: Dict[str, Any]) -> bool:
         """
-        Process a SendGrid webhook event.
+        Process a single SendGrid webhook event.
 
-        Handles: processed, deferred, delivered, open, click, bounce,
-        dropped, spamreport, unsubscribe, group_unsubscribe, group_resubscribe.
-
-        Updates User.email_status to the appropriate granular value
-        (GOOD / BOUNCED / SPAM_REPORTED / UNSUBSCRIBED) and records every
-        event in the email_events table for auditing.
-
-        Uses event timestamps to prevent stale out-of-order events from
-        overriding more recent status changes.
+        Thin wrapper over the batch ingest (one event, one transaction) so the
+        single-event and batch paths share the same insert/dedupe/timestamp
+        logic. Records the event in email_events and updates
+        User.email_status (GOOD / BOUNCED / SPAM_REPORTED / UNSUBSCRIBED)
+        unless a newer status change has already been applied.
 
         Returns:
-            True if processed successfully
+            True if the event was valid and stored (or was a duplicate);
+            False if it was malformed or the transaction failed.
         """
+        from app.services.email_event_ingest import ingest_sendgrid_events
+
         try:
-            email = event_data.get("email")
-            event_type = event_data.get("event")
-            sg_message_id = event_data.get("sg_message_id")
-            sg_event_id = event_data.get("sg_event_id")
-            reason = event_data.get("reason")
-            event_timestamp = event_data.get("timestamp")
-
-            if not email or not event_type:
-                return False
-
-            # Look up user by normalized email (handles case / Gmail alias differences)
-            from app.api.utils.validation import normalize_email
-            normalized = normalize_email(email)
-            result = await self.session.execute(
-                select(User).where(User.email_normalized == normalized)
-            )
-            user = result.scalar_one_or_none()
-
-            # Record the event (pass dict directly — column is JSON type)
-            event = EmailEvent(
-                user_id=user.id if user else None,
-                email_to=email,
-                event_type=event_type,
-                sendgrid_event_id=sg_event_id,
-                sendgrid_message_id=sg_message_id,
-                payload=event_data
-            )
-            self.session.add(event)
-
-            # Update user email_status based on event type
-            if user:
-                new_status = self._EMAIL_STATUS_MAP.get(event_type)
-                if new_status:
-                    event_ts = event_timestamp or int(
-                        datetime.now(timezone.utc).timestamp()
-                    )
-                    current_ts = user.email_status_timestamp or 0
-
-                    # Only apply if this event is newer than the last status change
-                    if event_ts >= current_ts:
-                        old_status = user.email_status
-                        user.email_status = new_status
-                        user.email_status_timestamp = event_ts
-
-                        if new_status == "GOOD":
-                            logger.info(
-                                f"Email status for user {user.id} ({email}) "
-                                f"changed {old_status} → GOOD via {event_type}"
-                            )
-                        else:
-                            logger.warning(
-                                f"Email status for user {user.id} ({email}) "
-                                f"changed {old_status} → {new_status} due to "
-                                f"{event_type}{f': {reason}' if reason else ''}"
-                            )
-                    else:
-                        logger.debug(
-                            f"Skipping stale {event_type} event for user "
-                            f"{user.id} ({email}): event_ts={event_ts} < "
-                            f"current_ts={current_ts}"
-                        )
-
-            await self.session.commit()
-            return True
-
+            result = await ingest_sendgrid_events(self.session, [event_data])
+            return result.skipped == 0
         except Exception as e:
             logger.error(f"Error processing webhook event: {e}", exc_info=True)
-            await self.session.rollback()
             return False
 
     async def get_email_stats(self) -> Dict[str, int]:

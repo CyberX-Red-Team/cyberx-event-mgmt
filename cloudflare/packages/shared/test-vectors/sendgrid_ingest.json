@@ -1,0 +1,101 @@
+{
+  "_comment": "Shared scenarios for SendGrid batch ingest. Python: app.services.email_event_ingest. TypeScript: cloudflare/packages/shared/src/sendgrid.ts. 'existing_event_ids' are already in email_events before the batch.",
+  "scenarios": [
+    {
+      "name": "delivered marks UNKNOWN user GOOD",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "UNKNOWN", "status_ts": null}],
+      "existing_event_ids": [],
+      "events": [{"email": "a@example.com", "event": "delivered", "sg_event_id": "e1", "sg_message_id": "m1", "timestamp": 1700000000}],
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 0,
+                 "users": {"a@example.com": {"status": "GOOD", "status_ts": 1700000000}}}
+    },
+    {
+      "name": "stale bounce does not override newer delivered",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "GOOD", "status_ts": 1700000100}],
+      "existing_event_ids": [],
+      "events": [{"email": "a@example.com", "event": "bounce", "sg_event_id": "e2", "timestamp": 1700000000}],
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 0,
+                 "users": {"a@example.com": {"status": "GOOD", "status_ts": 1700000100}}}
+    },
+    {
+      "name": "arrival order with equal timestamps: last wins",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "GOOD", "status_ts": 0}],
+      "existing_event_ids": [],
+      "events": [
+        {"email": "a@example.com", "event": "delivered", "sg_event_id": "e3", "timestamp": 1700000000},
+        {"email": "a@example.com", "event": "spamreport", "sg_event_id": "e4", "timestamp": 1700000000}
+      ],
+      "expect": {"inserted": 2, "duplicates": 0, "skipped": 0,
+                 "users": {"a@example.com": {"status": "SPAM_REPORTED", "status_ts": 1700000000}}}
+    },
+    {
+      "name": "retry of an already-stored event changes nothing",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "GOOD", "status_ts": 1700000000}],
+      "existing_event_ids": ["e5"],
+      "events": [{"email": "a@example.com", "event": "bounce", "sg_event_id": "e5", "timestamp": 1700000000}],
+      "expect": {"inserted": 0, "duplicates": 1, "skipped": 0,
+                 "users": {"a@example.com": {"status": "GOOD", "status_ts": 1700000000}}}
+    },
+    {
+      "name": "duplicate id inside one batch counts once",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "GOOD", "status_ts": 0}],
+      "existing_event_ids": [],
+      "events": [
+        {"email": "a@example.com", "event": "unsubscribe", "sg_event_id": "e6", "timestamp": 1700000000},
+        {"email": "a@example.com", "event": "unsubscribe", "sg_event_id": "e6", "timestamp": 1700000000}
+      ],
+      "expect": {"inserted": 1, "duplicates": 1, "skipped": 0,
+                 "users": {"a@example.com": {"status": "UNSUBSCRIBED", "status_ts": 1700000000}}}
+    },
+    {
+      "name": "gmail dots are normalized for the user lookup",
+      "now_ts": 2000000000,
+      "users": [{"email": "jane.doe@gmail.com", "status": "GOOD", "status_ts": 0}],
+      "existing_event_ids": [],
+      "events": [{"email": "Jane.Doe@Gmail.com", "event": "dropped", "sg_event_id": "e7", "timestamp": 1700000000}],
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 0,
+                 "users": {"jane.doe@gmail.com": {"status": "BOUNCED", "status_ts": 1700000000}}}
+    },
+    {
+      "name": "malformed events are skipped, unknown recipients still recorded",
+      "now_ts": 2000000000,
+      "users": [],
+      "existing_event_ids": [],
+      "events": [
+        {"event": "delivered", "sg_event_id": "e8"},
+        {"email": "x@example.com"},
+        "not-an-object",
+        {"email": "nobody@example.com", "event": "open", "sg_event_id": "e9", "timestamp": 1700000000}
+      ],
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 3, "users": {}}
+    },
+    {
+      "name": "missing timestamp uses now; open/click do not change status",
+      "now_ts": 2000000000,
+      "users": [{"email": "a@example.com", "status": "BOUNCED", "status_ts": 1700000000}],
+      "existing_event_ids": [],
+      "events": [
+        {"email": "a@example.com", "event": "open", "sg_event_id": "e10", "timestamp": 1800000000},
+        {"email": "a@example.com", "event": "group_resubscribe", "sg_event_id": "e11"}
+      ],
+      "expect": {"inserted": 2, "duplicates": 0, "skipped": 0,
+                 "users": {"a@example.com": {"status": "GOOD", "status_ts": 2000000000}}}
+    },
+    {
+      "name": "events without sg_event_id never conflict",
+      "now_ts": 2000000000,
+      "users": [],
+      "existing_event_ids": [],
+      "events": [
+        {"email": "n@example.com", "event": "processed", "timestamp": 1700000000},
+        {"email": "n@example.com", "event": "processed", "timestamp": 1700000000}
+      ],
+      "expect": {"inserted": 2, "duplicates": 0, "skipped": 0, "users": {}}
+    }
+  ]
+}
