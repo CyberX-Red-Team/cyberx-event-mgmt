@@ -112,3 +112,10 @@ plans/
 
 # Import scripts with PII
 backend/scripts/import_csv_api.py
+# Database dumps must never be committed (personal data). A dump committed
+# in the initial commit was purged from history on 2026-11-28.
+backend/backups/
+*.dump
+*.dump.enc
+# Default WORK_DIR of scripts/db/migrate_supabase_to_planetscale.sh
+db-migration/
