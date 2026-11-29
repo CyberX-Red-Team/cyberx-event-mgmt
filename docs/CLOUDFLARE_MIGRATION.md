@@ -43,7 +43,7 @@ These differ from the brief or the blueprint comments.
 | Keycloak handler | Needs app logic (audit log + PowerDNS account assignment), so it can't be a pure SQL consumer. |
 | Sessions | `sessions.session_token` is stored in plaintext. |
 | Downloads | An nginx `secure_link` mode already existed next to R2 presigned URLs. |
-| **Repo hygiene** | `backend/backups/cyberx_events_backup_20260131_205817.dump` is **committed to git**. The repo is described as public. See [Risks](#risks). |
+| **Repo hygiene** | A DB dump with personal data had been committed since the initial commit of this public repo. It was purged from history on 2026-11-28; follow-ups are in [Risks](#risks). |
 
 ---
 
@@ -507,7 +507,7 @@ about $13 per container **(verify)**.
 
 | Risk | Mitigation |
 |---|---|
-| **A database dump is committed to this public repository** (`backend/backups/cyberx_events_backup_20260131_205817.dump`, since the initial commit). It contains 13 tables of data and 272 distinct email addresses across 44 domains; no Fernet tokens were found | Out of scope for this branch, but urgent and the owner's call: remove the file, purge it from history (`git filter-repo` + force-push + ask GitHub to drop cached views), rotate anything it might contain, add `backend/backups/` to `.gitignore`, and assess whether this is a reportable personal-data exposure under the privacy policy. |
+| **A database dump was committed to this public repository** (`backend/backups/cyberx_events_backup_20260131_205817.dump`, 272 distinct email addresses, in the initial commit). **Purged on 2026-11-28**: history rewritten with `git filter-repo` and force-pushed to all branches and tags; `.gitignore` now blocks dumps | Still open: GitHub keeps old commits reachable by SHA and through the 55 `refs/pull/*` refs until **GitHub Support** removes cached views and dereferences them; collaborators must re-clone (any old clone still has the file); decide whether the exposure needs a notice under the privacy policy. |
 | Single container instance = single point of failure; deploys restart it | The maintenance page covers gaps; the 1-min health ping restarts it; SendGrid events still land via the queue. Measure the deploy gap on staging. |
 | PS-5 single node: no failover | Daily backups + R2 copies; maintenance webhooks; PS-10 or HA if the downtime is unacceptable. |
 | Containers is a newer product: limits, regions, image size (547 MB), custom instance types, CPU billing **(verify)** | Staging first; keep Render for 14 days. |
