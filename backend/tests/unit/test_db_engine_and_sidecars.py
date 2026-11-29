@@ -92,15 +92,11 @@ def test_sqlite_url_untouched():
 
 # ------------------------------------------------------------------ sidecars
 
-def test_sidecar_factory(monkeypatch):
-    from app.config import get_settings
-    from app.services.sidecar_manager import (
-        CloudflareSidecarManager, RenderSidecarManager, get_sidecar_manager,
-    )
+def test_sidecar_factory_returns_render():
+    """Settings rejects SIDECAR_PROVIDER=cloudflare until it is implemented (test_review_fixes)."""
+    from app.services.sidecar_manager import RenderSidecarManager, get_sidecar_manager
 
     assert isinstance(get_sidecar_manager(), RenderSidecarManager)
-    monkeypatch.setattr(get_settings(), "SIDECAR_PROVIDER", "cloudflare")
-    assert isinstance(get_sidecar_manager(), CloudflareSidecarManager)
 
 
 async def test_render_sidecar_delegates():

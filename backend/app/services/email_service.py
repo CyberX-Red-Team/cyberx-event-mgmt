@@ -11,7 +11,6 @@ from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileCont
 
 from app.models.user import User
 from app.models.audit_log import EmailEvent
-from app.services.email_event_ingest import EMAIL_STATUS_MAP
 from app.models.email_template import EmailTemplate
 from app.config import get_settings
 
@@ -1238,33 +1237,6 @@ From: CyberX Red Team"""
         await self.session.commit()
 
     # Map SendGrid event types → User.email_status values
-    # Kept for callers that read the map from the class; the source of truth
-    # is app.services.email_event_ingest.EMAIL_STATUS_MAP.
-    _EMAIL_STATUS_MAP = EMAIL_STATUS_MAP
-
-    async def process_webhook_event(self, event_data: Dict[str, Any]) -> bool:
-        """
-        Process a single SendGrid webhook event.
-
-        Thin wrapper over the batch ingest (one event, one transaction) so the
-        single-event and batch paths share the same insert/dedupe/timestamp
-        logic. Records the event in email_events and updates
-        User.email_status (GOOD / BOUNCED / SPAM_REPORTED / UNSUBSCRIBED)
-        unless a newer status change has already been applied.
-
-        Returns:
-            True if the event was valid and stored (or was a duplicate);
-            False if it was malformed or the transaction failed.
-        """
-        from app.services.email_event_ingest import ingest_sendgrid_events
-
-        try:
-            result = await ingest_sendgrid_events(self.session, [event_data])
-            return result.skipped == 0
-        except Exception as e:
-            logger.error(f"Error processing webhook event: {e}", exc_info=True)
-            return False
-
     async def get_email_stats(self) -> Dict[str, int]:
         """Get email statistics."""
         stats = {

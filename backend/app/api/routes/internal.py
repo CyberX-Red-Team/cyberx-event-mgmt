@@ -12,6 +12,7 @@ binding). On Render they are reachable but secret-protected.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import logging
 import time
@@ -35,6 +36,28 @@ MAX_PASS_INTERVAL_SECONDS = 60
 # In-process guard: the cron Worker also holds a Durable Object lock, but a
 # local lock stops a retried request overlapping a run still in progress.
 _job_locks: dict[str, asyncio.Lock] = {}
+
+# Most existing jobs catch their own exceptions and only log them, so "the job
+# returned" doesn't mean "the job worked". While a job runs, ERROR records
+# emitted from its own task (and tasks it spawns, which inherit the context)
+# are collected here; concurrent requests can't add to another job's bucket.
+_job_errors: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "cyberx_internal_job_errors", default=None
+)
+
+
+class _JobErrorCollector(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        bucket = _job_errors.get()
+        if bucket is not None:
+            bucket.append(record.name)  # logger name only: messages may contain personal data
+
+
+if not any(isinstance(h, _JobErrorCollector) for h in logging.getLogger().handlers):
+    logging.getLogger().addHandler(_JobErrorCollector())
 
 
 def require_internal_auth(request: Request) -> None:
@@ -122,17 +145,30 @@ async def run_job(
 
     async with lock:
         started = time.monotonic()
+        errors: list[str] = []
+        token = _job_errors.set(errors)
         try:
             for i in range(passes):
                 if i:
                     await asyncio.sleep(pass_interval)
                 await spec.func()
         except Exception as e:
+            _job_errors.reset(token)
             duration_ms = int((time.monotonic() - started) * 1000)
             logger.exception("Internal job %s failed", name)
             await _record_run(name, False, duration_ms, type(e).__name__)
             raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Job {name} failed")
+        _job_errors.reset(token)
         duration_ms = int((time.monotonic() - started) * 1000)
+
+    if errors:
+        # The job swallowed its errors but logged them: report it as such.
+        await _record_run(name, False, duration_ms, f"{len(errors)} error log(s)")
+        logger.warning("Internal job %s finished with %d logged error(s)", name, len(errors))
+        return {
+            "job": name, "status": "errors", "errors": len(errors),
+            "error_loggers": sorted(set(errors)), "passes": passes, "duration_ms": duration_ms,
+        }
 
     await _record_run(name, True, duration_ms, None)
     logger.info("Internal job %s finished in %d ms (%d pass(es))", name, duration_ms, passes)

@@ -1,4 +1,5 @@
 """Application configuration management."""
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 import subprocess
@@ -47,6 +48,28 @@ class Settings(BaseSettings):
     # Sidecar containers (Gotenberg, step-ca): "render" (current) or "cloudflare" (stub)
     SIDECAR_PROVIDER: str = "render"
     CLOUDFLARE_SIDECAR_URL: str = ""  # base URL of the sidecar control Worker (cloudflare mode)
+
+    @field_validator("SCHEDULER_MODE", mode="before")
+    @classmethod
+    def _check_scheduler_mode(cls, v):
+        # A typo must not silently fall back to APScheduler while the cron
+        # Worker also runs the jobs (everything would run twice).
+        mode = str(v).strip().lower()
+        if mode not in ("apscheduler", "external"):
+            raise ValueError(f"SCHEDULER_MODE must be 'apscheduler' or 'external', got {v!r}")
+        return mode
+
+    @field_validator("SIDECAR_PROVIDER", mode="before")
+    @classmethod
+    def _check_sidecar_provider(cls, v):
+        provider = str(v).strip().lower()
+        if provider == "cloudflare":
+            # CloudflareSidecarManager is a stub (Phase 3): refuse it at startup
+            # rather than fail on the first CPE issue or report fake stops.
+            raise ValueError("SIDECAR_PROVIDER=cloudflare is not implemented yet; use 'render'")
+        if provider != "render":
+            raise ValueError(f"SIDECAR_PROVIDER must be 'render', got {v!r}")
+        return provider
 
     # Application
     ENVIRONMENT: str = "development"  # development, staging, or production

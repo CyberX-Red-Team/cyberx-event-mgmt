@@ -6,7 +6,8 @@
 Cloudflare Containers that start on first request and sleep when idle
 (see docs/CLOUDFLARE_MIGRATION.md, "Sidecars").
 
-Pick one with SIDECAR_PROVIDER=render|cloudflare (default render).
+SIDECAR_PROVIDER accepts only "render" until the Cloudflare manager is
+implemented; app/config.py rejects anything else at startup.
 """
 from __future__ import annotations
 
@@ -150,8 +151,7 @@ class CloudflareSidecarManager(SidecarManager):
         self._todo("start_gotenberg")
 
     async def stop_gotenberg(self) -> bool:
-        # Containers sleep on their own after the idle timeout.
-        return True
+        self._todo("stop_gotenberg")
 
     async def create_service(self, name, dockerfile_path, env_vars):
         self._todo("create_service")
@@ -163,7 +163,7 @@ class CloudflareSidecarManager(SidecarManager):
         self._todo("start_service")
 
     async def stop_service(self, service_id):
-        return True
+        self._todo("stop_service")
 
     async def get_service_status(self, service_id):
         self._todo("get_service_status")
@@ -173,9 +173,6 @@ class CloudflareSidecarManager(SidecarManager):
 
 
 def get_sidecar_manager() -> SidecarManager:
-    provider = (get_settings().SIDECAR_PROVIDER or "render").lower()
-    if provider == "cloudflare":
-        return CloudflareSidecarManager()
-    if provider != "render":
-        logger.warning("Unknown SIDECAR_PROVIDER %r; using render", provider)
+    # Settings only accepts "render" until CloudflareSidecarManager is
+    # implemented (app/config.py); select it here once it is.
     return RenderSidecarManager()
