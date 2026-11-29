@@ -250,6 +250,11 @@ def get_version() -> str:
 
     # Add commit hash in staging environment
     if settings.ENVIRONMENT == "staging":
+        import os
+        # Container images have no git; they bake GIT_COMMIT in (Render sets RENDER_GIT_COMMIT).
+        baked = os.environ.get("GIT_COMMIT") or os.environ.get("RENDER_GIT_COMMIT")
+        if baked:
+            return f"{version_str}+{baked[:7]}"
         try:
             # Get short commit hash (7 characters)
             commit_hash = subprocess.check_output(
