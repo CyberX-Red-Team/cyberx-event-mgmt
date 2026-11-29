@@ -34,6 +34,9 @@
       "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
       "vars": {
         "ENVIRONMENT": "staging",
+        // "false" = sleep after 30 min idle (~$4-6/month cheaper; first request
+        // after sleep waits for a cold start). Set "true" to mirror production.
+        "KEEP_AWAKE": "true",
         "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
         "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "true",
@@ -57,6 +60,7 @@
       "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
       "vars": {
         "ENVIRONMENT": "production",
+        "KEEP_AWAKE": "true",
         "FRONTEND_URL": "https://events.cyberxredteam.org",
         "ALLOWED_HOSTS": "events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "false",

@@ -17,12 +17,16 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { containerEnv, type ContainerEnvVars } from "./env";
 
-export type Env = { PORTAL_CONTAINER: DurableObjectNamespace<PortalContainer> } & ContainerEnvVars;
+export type Env = {
+  PORTAL_CONTAINER: DurableObjectNamespace<PortalContainer>;
+  /** "false" lets the container sleep after sleepAfter idle (cheaper staging). Default: always on. */
+  KEEP_AWAKE?: string;
+} & ContainerEnvVars;
 
 export class PortalContainer extends Container<Env> {
   override defaultPort = 8000;
-  // Irrelevant while onActivityExpired never stops it; kept long as a backstop.
-  override sleepAfter = "24h";
+  // Only used when KEEP_AWAKE="false" (otherwise onActivityExpired never stops it).
+  override sleepAfter = "30m";
   override enableInternet = true; // SendGrid, Keycloak, OpenStack, DigitalOcean, R2, PlanetScale
 
   constructor(ctx: ConstructorParameters<typeof Container<Env>>[0], env: Env) {
@@ -31,7 +35,8 @@ export class PortalContainer extends Container<Env> {
   }
 
   override async onActivityExpired(): Promise<void> {
-    // 24/7: never put the portal to sleep.
+    // 24/7 by default: never put the portal to sleep. Staging may opt out.
+    if (this.env.KEEP_AWAKE === "false") await this.stop();
   }
 
   override onStart(): void {
@@ -55,6 +60,7 @@ export default {
 
   // Keep-alive / auto-restart: starts the container if it isn't running.
   async scheduled(_controller, env, ctx) {
+    if (env.KEEP_AWAKE === "false") return; // pings would keep a sleeping container awake
     ctx.waitUntil(
       portal(env)
         .fetch(new Request("http://portal.internal/health"))
