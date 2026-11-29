@@ -1,0 +1,72 @@
+// Portal container host. Holds ALL app secrets (wrangler secret put <NAME> --env <env>);
+// see CONTAINER_ENV_KEYS in src/index.ts and docs/CLOUDFLARE_MIGRATION.md §"Secrets".
+// No routes: reached only via service bindings from edge / cron / queue-consumer.
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-portal",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "containers": [{
+    "class_name": "PortalContainer",
+    "image": "../../../backend/Dockerfile",
+    "image_build_context": "../../..",
+    "max_instances": 1,
+    // Measured locally: see docs/CLOUDFLARE_MIGRATION.md §"Container sizing".
+    "instance_type": "basic"
+  }],
+  "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PortalContainer"] }],
+  "vars": { "ENVIRONMENT": "development", "SCHEDULER_MODE": "apscheduler", "RUN_MIGRATIONS_ON_START": "false" },
+  "env": {
+    "staging": {
+      "triggers": { "crons": ["* * * * *"] },
+      "containers": [{
+        "class_name": "PortalContainer",
+        "image": "../../../backend/Dockerfile",
+        "image_build_context": "../../..",
+        "max_instances": 1,
+        // Trial the custom 512 MiB size on staging first (verify custom instance syntax).
+        "instance_type": { "vcpu": 0.25, "memory_mib": 512, "disk_mb": 2000 }
+      }],
+      "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
+      "vars": {
+        "ENVIRONMENT": "staging",
+        "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
+        "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
+        "SENDGRID_SANDBOX_MODE": "true",
+        "SCHEDULER_MODE": "apscheduler",
+        "RUN_MIGRATIONS_ON_START": "false",
+        "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "5", "DB_POOL_RECYCLE_SECONDS": "1800",
+        "DB_SSL_MODE": "verify-full", "DB_APPLICATION_NAME": "cyberx-portal-staging",
+        "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://staging.events.cyberxredteam.org",
+        "AGENT_TRUST_PROXY_HEADERS": "true", "SIDECAR_PROVIDER": "render"
+      }
+    },
+    "production": {
+      "triggers": { "crons": ["* * * * *"] },
+      "containers": [{
+        "class_name": "PortalContainer",
+        "image": "../../../backend/Dockerfile",
+        "image_build_context": "../../..",
+        "max_instances": 1,
+        "instance_type": "basic"
+      }],
+      "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
+      "vars": {
+        "ENVIRONMENT": "production",
+        "FRONTEND_URL": "https://events.cyberxredteam.org",
+        "ALLOWED_HOSTS": "events.cyberxredteam.org",
+        "SENDGRID_SANDBOX_MODE": "false",
+        "SCHEDULER_MODE": "apscheduler",
+        "RUN_MIGRATIONS_ON_START": "false",
+        "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "5", "DB_POOL_RECYCLE_SECONDS": "1800",
+        "DB_SSL_MODE": "verify-full", "DB_APPLICATION_NAME": "cyberx-portal-production",
+        "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://events.cyberxredteam.org",
+        "AGENT_TRUST_PROXY_HEADERS": "true", "SIDECAR_PROVIDER": "render"
+      }
+    }
+  }
+}

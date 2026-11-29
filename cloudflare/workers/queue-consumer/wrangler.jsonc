@@ -1,0 +1,52 @@
+// Webhook queue consumer. See docs/CLOUDFLARE_MIGRATION.md §"Phase 1".
+// Secrets (per env): INTERNAL_API_SECRET (same value as the portal's).
+// Hyperdrive: create one per env pointing at the PlanetScale APP role
+//   (or Supabase until cutover), then paste the id below:
+//   wrangler hyperdrive create cyberx-db-staging --connection-string="postgres://..."
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-queue-consumer",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "vars": { "SENDGRID_SINK": "portal", "PORTAL_URL": "http://localhost:8000" },
+  "queues": {
+    "consumers": [{
+      "queue": "cyberx-webhook-events-dev", "max_batch_size": 10, "max_batch_timeout": 5,
+      "max_retries": 8, "dead_letter_queue": "cyberx-webhook-events-dlq-dev"
+    }],
+    "producers": [{ "binding": "DEAD_LETTERS", "queue": "cyberx-webhook-events-dlq-dev" }]
+  },
+  "env": {
+    "staging": {
+      "vars": {
+        "SENDGRID_SINK": "hyperdrive",
+        // Pre-cutover: the portal is still on Render. After cutover, remove
+        // PORTAL_URL and rely on the PORTAL service binding below.
+        "PORTAL_URL": "https://staging.events.cyberxredteam.org"
+      },
+      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_STAGING_HYPERDRIVE_ID" }],
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
+      "queues": {
+        "consumers": [{
+          "queue": "cyberx-webhook-events-staging", "max_batch_size": 10, "max_batch_timeout": 5,
+          "max_retries": 8, "dead_letter_queue": "cyberx-webhook-events-dlq-staging"
+        }],
+        "producers": [{ "binding": "DEAD_LETTERS", "queue": "cyberx-webhook-events-dlq-staging" }]
+      }
+    },
+    "production": {
+      "vars": { "SENDGRID_SINK": "hyperdrive", "PORTAL_URL": "https://events.cyberxredteam.org" },
+      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_PRODUCTION_HYPERDRIVE_ID" }],
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
+      "queues": {
+        "consumers": [{
+          "queue": "cyberx-webhook-events-production", "max_batch_size": 10, "max_batch_timeout": 5,
+          "max_retries": 8, "dead_letter_queue": "cyberx-webhook-events-dlq-production"
+        }],
+        "producers": [{ "binding": "DEAD_LETTERS", "queue": "cyberx-webhook-events-dlq-production" }]
+      }
+    }
+  }
+}

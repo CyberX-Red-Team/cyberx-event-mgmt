@@ -1,0 +1,27 @@
+// Webhook intake → queue. See docs/CLOUDFLARE_MIGRATION.md §"Phase 1".
+// Secrets (per env): SENDGRID_WEBHOOK_VERIFICATION_KEY, KEYCLOAK_WEBHOOK_SECRET
+//   wrangler secret put SENDGRID_WEBHOOK_VERIFICATION_KEY --env staging
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-webhooks",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  // Local dev only (wrangler dev): accept unsigned webhooks.
+  "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "true" },
+  "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-dev" }] },
+  "env": {
+    "staging": {
+      // Own hostname, so it can go live while the portal is still on Render.
+      // Later the events hostname can also route /api/webhooks/* here.
+      "routes": [{ "pattern": "webhooks-staging.cyberxredteam.org", "custom_domain": true }],
+      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false" },
+      "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-staging" }] }
+    },
+    "production": {
+      "routes": [{ "pattern": "webhooks.cyberxredteam.org", "custom_domain": true }],
+      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false" },
+      "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-production" }] }
+    }
+  }
+}
