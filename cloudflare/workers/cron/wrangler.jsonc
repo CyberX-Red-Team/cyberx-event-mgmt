@@ -17,13 +17,15 @@
       "triggers": { "crons": ["* * * * *"] },
       "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
-      "vars": { "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+      // PORTAL_URL wins over the binding: Render until cutover, then delete it.
+      "vars": { "PORTAL_URL": "https://staging.events.cyberxredteam.org", "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
     },
     "production": {
       "triggers": { "crons": ["* * * * *"] },
       "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
-      "vars": { "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+      // PORTAL_URL wins over the binding: Render until cutover, then delete it.
+      "vars": { "PORTAL_URL": "https://events.cyberxredteam.org", "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
     }
   }
 }

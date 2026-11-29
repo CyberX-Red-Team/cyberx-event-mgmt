@@ -27,7 +27,8 @@ export interface Env extends PortalEnv {
   DISABLED_JOBS?: string;
 }
 
-export type RunOutcome = "ok" | "skipped-locked" | "skipped-busy" | "failed";
+/** "errors": the job finished but logged errors it swallowed (see internal.py). */
+export type RunOutcome = "ok" | "errors" | "skipped-locked" | "skipped-busy" | "failed";
 
 export async function runJob(job: ScheduledJob, env: Env, holder: string): Promise<RunOutcome> {
   const stub = env.JOB_LOCK.get(env.JOB_LOCK.idFromName(job.job)) as unknown as JobLockStub;
@@ -47,6 +48,13 @@ export async function runJob(job: ScheduledJob, env: Env, holder: string): Promi
     if (!resp.ok) {
       log("error", "job failed", { job: job.job, status: resp.status, ms: Date.now() - started });
       return "failed";
+    }
+    const body = (await resp.json().catch(() => ({}))) as { status?: string; errors?: number; error_loggers?: string[] };
+    if (body.status === "errors") {
+      log("warn", "job finished with logged errors", {
+        job: job.job, errors: body.errors, loggers: body.error_loggers, ms: Date.now() - started,
+      });
+      return "errors";
     }
     log("info", "job ok", { job: job.job, ms: Date.now() - started });
     return "ok";
@@ -70,7 +78,10 @@ export function optionsFrom(env: Env) {
 export async function runDue(when: Date, env: Env): Promise<Record<string, RunOutcome>> {
   if (env.SCHEDULER_ENABLED !== "true") return {};
   const jobs = dueJobs(when, optionsFrom(env));
-  const holder = `cron-${when.toISOString()}`;
+  // Unique per invocation: Cron Triggers can deliver the same tick twice, and
+  // a holder derived only from the tick time would let the duplicate take the
+  // lease again (and its release would free the first run's lease).
+  const holder = `cron-${when.toISOString()}-${crypto.randomUUID()}`;
   const results = await Promise.all(jobs.map(async (j) => [j.job, await runJob(j, env, holder)] as const));
   return Object.fromEntries(results);
 }

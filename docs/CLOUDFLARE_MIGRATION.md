@@ -613,6 +613,8 @@ Today it's about $72–76. The likeliest increases are PS-10 for production
 | PS-5 single node: no failover | Daily backups + R2 copies; maintenance webhooks; PS-10 or HA if the downtime is unacceptable. |
 | Containers is a newer product, and its recommended API changed in November 2026 (the `durable_object` policy is in public beta) | Staging first; keep Render for 14 days. Watch the Containers changelog before cutover. |
 | No placement control under the `durable_object` policy; the container may run far from the database | Measure query latency on staging; mostly North American traffic should keep it in North America. |
+| A SendGrid batch split across several queue messages is re-sent whole if a later send fails | Events with an `sg_event_id` are deduplicated by the unique index; SendGrid includes one on every event, so only an event without it could be stored twice. A single `sendBatch` can't hold a full 768 KB SendGrid post (256 KB cap). Accepted. |
+| Status updates run one `UPDATE` per user while their rows are locked | Batches here touch tens of users. Replace with one `UPDATE … FROM unnest(…)` in both implementations if batches grow. |
 | Python/TypeScript ingest drift | Shared JSON vectors run in both suites; real-PG tests in CI. |
 | Webhooks Worker fails closed (503) if a key is missing | Intended, but SendGrid retries each event for only **24 hours**, so a misconfiguration has to be fixed within a day or those events are lost. Smoke-test right after any key or secret change. |
 | One-shot invitation jobs and in-memory rate limits are lost on restart | Same as today. Phase 4 moves them out of the process. |

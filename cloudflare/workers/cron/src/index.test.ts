@@ -23,12 +23,12 @@ function lockNamespace(now: () => number = Date.now) {
   };
 }
 
-function portal(status = 200, calls: string[] = [], delayMs = 0): Fetcher {
+function portal(status = 200, calls: string[] = [], delayMs = 0, body = "{}"): Fetcher {
   return {
     fetch: async (req: Request) => {
       calls.push(`${new URL(req.url).pathname}${new URL(req.url).search}|${req.headers.get("X-Internal-Auth")}`);
       if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
-      return new Response("{}", { status });
+      return new Response(body, { status });
     },
   } as unknown as Fetcher;
 }
@@ -133,5 +133,28 @@ describe("runJob / runDue", () => {
     const results = await runDue(at("2026-12-01T10:00:00Z"), on);
     expect(Object.values(results).every((r) => r === "ok")).toBe(true);
     expect(calls.length).toBe(Object.keys(results).length);
+  });
+});
+
+describe("review fixes", () => {
+  it("a duplicate delivery of the same tick is skipped, not re-run (finding 5)", async () => {
+    const calls: string[] = [];
+    const ns = lockNamespace();
+    const env = {
+      JOB_LOCK: ns, PORTAL: portal(200, calls, 30), INTERNAL_API_SECRET: "k", SCHEDULER_ENABLED: "true",
+      DISABLED_JOBS: SCHEDULE.filter((j) => j.job !== "data_retention").map((j) => j.job).join(","),
+    } as unknown as Env;
+    const tick = at("2026-12-01T03:30:00Z");
+    const [a, b] = await Promise.all([runDue(tick, env), runDue(tick, env)]);
+    expect([a.data_retention, b.data_retention].sort()).toEqual(["ok", "skipped-locked"]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("reports jobs that finished with logged errors", async () => {
+    const env = {
+      JOB_LOCK: lockNamespace(), INTERNAL_API_SECRET: "k",
+      PORTAL: portal(200, [], 0, JSON.stringify({ status: "errors", errors: 2, error_loggers: ["app.tasks.x"] })),
+    } as unknown as Env;
+    expect(await runJob(SCHEDULE.find((j) => j.job === "vpn_import")!, env, "h")).toBe("errors");
   });
 });

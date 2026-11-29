@@ -23,9 +23,28 @@ const KEY = "lease";
 
 /** Pure lock logic, testable without the Workers runtime. */
 export class LeaseLock {
+  // Serializes acquire/release so read-then-write is atomic even if calls
+  // interleave at await points (Durable Object input gates already prevent
+  // that for storage calls; this keeps the lock correct without relying on it).
+  private queue: Promise<unknown> = Promise.resolve();
+
   constructor(private storage: LeaseStorage, private now: () => number = Date.now) {}
 
-  async acquire(holder: string, leaseMs: number): Promise<{ acquired: boolean; heldBy?: string; expiresAt?: number }> {
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  acquire(holder: string, leaseMs: number): Promise<{ acquired: boolean; heldBy?: string; expiresAt?: number }> {
+    return this.serial(() => this.acquireNow(holder, leaseMs));
+  }
+
+  release(holder: string): Promise<boolean> {
+    return this.serial(() => this.releaseNow(holder));
+  }
+
+  private async acquireNow(holder: string, leaseMs: number): Promise<{ acquired: boolean; heldBy?: string; expiresAt?: number }> {
     const current = await this.storage.get(KEY);
     const now = this.now();
     if (current && current.expiresAt > now && current.holder !== holder) {
@@ -36,7 +55,7 @@ export class LeaseLock {
     return { acquired: true, expiresAt: lease.expiresAt };
   }
 
-  async release(holder: string): Promise<boolean> {
+  private async releaseNow(holder: string): Promise<boolean> {
     const current = await this.storage.get(KEY);
     if (!current || current.holder !== holder) return false;
     await this.storage.delete(KEY);

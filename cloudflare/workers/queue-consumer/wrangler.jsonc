@@ -22,8 +22,8 @@
     "staging": {
       "vars": {
         "SENDGRID_SINK": "hyperdrive",
-        // Pre-cutover: the portal is still on Render. After cutover, remove
-        // PORTAL_URL and rely on the PORTAL service binding below.
+        // Pre-cutover: the portal is still on Render. PORTAL_URL wins over the
+        // PORTAL binding below; at cutover, delete PORTAL_URL.
         "PORTAL_URL": "https://staging.events.cyberxredteam.org"
       },
       "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_STAGING_HYPERDRIVE_ID" }],

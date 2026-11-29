@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { handleDownload, signDownload } from "./downloads";
-import { handle, type Env } from "./index";
+import { handle, routingPath, type Env } from "./index";
 import { readSessionCookie, validateSession } from "./session";
 
 const SECRET = "dl-secret";
@@ -141,5 +141,36 @@ describe("session helper", () => {
     expect(await validateSession("tok123", async (t) => (t === "tok123" ? [{ user_id: 5, role: "admin" }] : []))).toEqual({ userId: 5, role: "admin" });
     expect(await validateSession("other", async () => [])).toBeNull();
     expect(await validateSession(null, async () => [{ user_id: 1, role: null }])).toBeNull();
+  });
+});
+
+describe("encoded paths can't bypass edge checks (review finding 3)", () => {
+  it("routingPath decodes like uvicorn and collapses slashes", () => {
+    expect(routingPath("/api/auth/%6Cogin")).toBe("/api/auth/login");
+    expect(routingPath("/api%2Finternal/jobs")).toBe("/api/internal/jobs");
+    expect(routingPath("//api///internal")).toBe("/api/internal");
+    expect(routingPath("/bad%zz")).toBeNull();
+  });
+
+  it("blocks encoded /api/internal variants", async () => {
+    const seen: Request[] = [];
+    const env = baseEnv({ PORTAL: portal(() => new Response("leaked"), seen) });
+    for (const p of ["/api/%69nternal/jobs", "/api%2Finternal/jobs/x", "/api//internal/jobs", "/%61pi/internal"]) {
+      expect((await handle(new Request(`https://e${p}`, { method: "POST" }), env)).status).toBe(404);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  it("rate-limits encoded login paths", async () => {
+    let calls = 0;
+    const limiter = { limit: async () => ({ success: ++calls <= 1 }) } as unknown as RateLimit;
+    const env = baseEnv({ LOGIN_RATE_LIMITER: limiter });
+    const post = (p: string) => new Request(`https://e${p}`, { method: "POST", headers: { "CF-Connecting-IP": "198.51.100.2" } });
+    expect((await handle(post("/api/auth/login"), env)).status).toBe(200);
+    expect((await handle(post("/api/auth/%6Cogin"), env)).status).toBe(429);
+  });
+
+  it("rejects undecodable paths", async () => {
+    expect((await handle(new Request("https://e/x%zz"), baseEnv())).status).toBe(400);
   });
 });

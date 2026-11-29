@@ -48,18 +48,40 @@ export function toPortalRequest(request: Request): Request {
   return new Request(request, { headers });
 }
 
+/**
+ * The path as the app will route it. uvicorn percent-decodes the path
+ * (including %2F) before Starlette matches routes, so checks on the raw
+ * pathname could be bypassed with /api/auth/%6Cogin or /api/%69nternal/...
+ * Repeated slashes are collapsed too (only ever makes the checks stricter).
+ * Returns null when the path doesn't decode cleanly.
+ */
+export function routingPath(pathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  return decoded.replace(/\/{2,}/g, "/");
+}
+
+const json404 = () =>
+  new Response(JSON.stringify({ detail: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+
 export async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
-  const path = url.pathname;
-
-  if (path.startsWith("/api/internal/") || path === "/api/internal") {
-    return new Response(JSON.stringify({ detail: "Not Found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+  const path = routingPath(url.pathname);
+  if (path === null) {
+    return new Response(JSON.stringify({ detail: "Bad request path" }), { status: 400, headers: { "Content-Type": "application/json" } });
   }
-  if (path.startsWith("/dl/")) return handleDownload(request, env);
 
-  if (path.startsWith("/static/") && env.ASSETS) {
+  if (path.startsWith("/api/internal/") || path === "/api/internal") return json404();
+  // Signed links are always minted with a plain /dl/ prefix.
+  if (url.pathname.startsWith("/dl/")) return handleDownload(request, env);
+
+  if (url.pathname.startsWith("/static/") && env.ASSETS) {
     const assetUrl = new URL(request.url);
-    assetUrl.pathname = path.slice("/static".length);
+    assetUrl.pathname = url.pathname.slice("/static".length);
     const asset = await env.ASSETS.fetch(new Request(assetUrl, request));
     if (asset.status !== 404) return asset;
     // Fall through: the portal also mounts /static.
