@@ -85,14 +85,18 @@ async def run_async_migrations() -> None:
     # Get configuration and add pgbouncer-compatible connect_args
     configuration = config.get_section(config.config_ini_section, {})
 
+    # TLS / PgBouncer options shared with the app (app/db_engine.py). The URL
+    # from build_engine_options has sslmode/sslrootcert stripped (asyncpg
+    # rejects them) and turned into connect_args["ssl"].
+    from app.db_engine import build_engine_options
+    url, engine_kwargs = build_engine_options(settings, for_migrations=True)
+    configuration["sqlalchemy.url"] = url
+
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args={
-            "server_settings": {"jit": "off"},
-            "prepared_statement_cache_size": 0,
-        },
+        connect_args=engine_kwargs["connect_args"],
     )
 
     async with connectable.connect() as connection:

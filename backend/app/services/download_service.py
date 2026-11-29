@@ -5,8 +5,10 @@ Supports Cloudflare R2 (S3-compatible) and nginx secure_link backends.
 """
 import base64
 import hashlib
+import hmac
 import logging
 import time
+from urllib.parse import quote
 
 from app.config import get_settings
 
@@ -38,6 +40,8 @@ class DownloadService:
         mode = self.settings.DOWNLOAD_LINK_MODE
         if mode == "nginx":
             return self._generate_nginx_link(filename, expires_in)
+        if mode == "edge":
+            return self._generate_edge_link(filename, expires_in)
         return self._generate_r2_link(filename, expires_in)
 
     def _generate_r2_link(self, filename: str, expires_in: int) -> str:
@@ -104,3 +108,23 @@ class DownloadService:
 
         logger.info("Generated nginx download link for %s (expires in %ds)", filename, expires_in)
         return f"{base_url}{uri}?hash={hash_b64}&expires={expires}"
+
+    def _generate_edge_link(self, filename: str, expires_in: int) -> str:
+        """Generate a link served by the Cloudflare edge Worker from its R2 binding.
+
+        Format: ``{DOWNLOAD_BASE_URL}/dl/{key}?exp={unix}&sig={b64url(HMAC-SHA256)}``
+        where the MAC covers ``"{key}\n{exp}"`` with DOWNLOAD_SECRET. The edge
+        Worker (cloudflare/workers/edge/src/downloads.ts) verifies it with the
+        same secret. No R2 credentials are needed for this mode.
+        """
+        secret = self.settings.DOWNLOAD_SECRET
+        base_url = self.settings.DOWNLOAD_BASE_URL
+        if not secret or not base_url:
+            raise ValueError("edge download links require DOWNLOAD_SECRET and DOWNLOAD_BASE_URL")
+
+        expires = int(time.time()) + expires_in
+        key = filename.lstrip("/")
+        mac = hmac.new(secret.encode(), f"{key}\n{expires}".encode(), hashlib.sha256).digest()
+        sig = base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+        logger.info("Generated edge download link for %s (expires in %ds)", key, expires_in)
+        return f"{base_url.rstrip('/')}/dl/{quote(key, safe='/')}?exp={expires}&sig={sig}"

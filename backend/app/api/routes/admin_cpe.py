@@ -132,13 +132,13 @@ async def issue_certificate(
 ):
     """Issue a CPE certificate to a single user.
 
-    Automatically manages the Gotenberg service on Render for PDF generation.
+    Automatically manages the Gotenberg sidecar (Render or Cloudflare) for PDF generation.
     """
-    from app.services.render_service import RenderServiceManager
+    from app.services.sidecar_manager import get_sidecar_manager
 
     await _reject_if_event_archived(db, request_body.event_id)
 
-    render = RenderServiceManager()
+    render = get_sidecar_manager()
     service = CPECertificateService(db)
     audit = AuditService(db)
 
@@ -199,13 +199,13 @@ async def bulk_issue_certificates(
 ):
     """Issue CPE certificates in bulk for multiple users.
 
-    Automatically manages the Gotenberg service on Render for PDF generation.
+    Automatically manages the Gotenberg sidecar (Render or Cloudflare) for PDF generation.
     """
-    from app.services.render_service import RenderServiceManager
+    from app.services.sidecar_manager import get_sidecar_manager
 
     await _reject_if_event_archived(db, request_body.event_id)
 
-    render = RenderServiceManager()
+    render = get_sidecar_manager()
     service = CPECertificateService(db)
     audit = AuditService(db)
 
@@ -397,14 +397,14 @@ async def regenerate_certificate_pdf(
 ):
     """Regenerate the PDF for an existing certificate.
 
-    Automatically manages the Gotenberg service on Render:
+    Automatically manages the Gotenberg sidecar (Render or Cloudflare):
     starts before conversion, suspends after.
     """
-    from app.services.render_service import RenderServiceManager
+    from app.services.sidecar_manager import get_sidecar_manager
 
     await _reject_if_certificate_event_archived(db, certificate_id)
 
-    render = RenderServiceManager()
+    render = get_sidecar_manager()
     service = CPECertificateService(db)
 
     try:
@@ -442,7 +442,7 @@ async def bulk_regenerate_pdfs(
     """
     Bulk regenerate PDFs for certificates.
 
-    Automatically manages the Gotenberg service on Render: scales to
+    Automatically manages the Gotenberg sidecar (Render or Cloudflare): scales to
     Standard, resumes, waits for ready, then suspends after.
 
     If certificate_ids is omitted, regenerates all ISSUED certs missing
@@ -450,9 +450,9 @@ async def bulk_regenerate_pdfs(
     """
     await _reject_if_event_archived(db, request_body.event_id)
 
-    from app.services.render_service import RenderServiceManager
+    from app.services.sidecar_manager import get_sidecar_manager
 
-    render = RenderServiceManager()
+    render = get_sidecar_manager()
     service = CPECertificateService(db)
 
     try:
