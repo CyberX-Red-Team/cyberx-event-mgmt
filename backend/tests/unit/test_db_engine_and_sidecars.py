@@ -42,6 +42,19 @@ def test_verify_full_builds_verifying_context():
     assert ctx.verify_mode == ssl.CERT_REQUIRED
 
 
+def test_planetscale_connection_string():
+    """PlanetScale's documented URL: none of the libpq-only options reach asyncpg."""
+    url, kw = build_engine_options(_settings(
+        "postgresql://app.branchid:pw@aws-us-east-1.pg.psdb.cloud:5432/postgres"
+        "?sslmode=verify-full&sslrootcert=system&sslnegotiation=direct"
+    ))
+    assert "ssl" not in url.split("@")[1]
+    ca = kw["connect_args"]
+    assert isinstance(ca["ssl"], ssl.SSLContext) and ca["ssl"].check_hostname
+    assert ca["direct_tls"] is True
+    assert {"sslmode", "sslrootcert", "sslnegotiation"}.isdisjoint(ca)
+
+
 def test_setting_overrides_url_sslmode():
     _, kw = build_engine_options(_settings("postgresql://u:p@h/db?sslmode=require", DB_SSL_MODE="verify-full"))
     assert isinstance(kw["connect_args"]["ssl"], ssl.SSLContext)

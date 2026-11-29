@@ -5,14 +5,14 @@
 # Usage:
 #   SOURCE_DATABASE_URL=postgresql://...supabase...        # direct (5432), not the pooler
 #   TARGET_MIGRATOR_URL=postgresql://cyberx_migrator:...@...planetscale.../postgres?sslmode=verify-full
-#   TARGET_ADMIN_URL=postgresql://<default role>:...@...   # to re-apply grants afterwards
+#   TARGET_ADMIN_URL=postgresql://<default role>:...@...   # schema/database grants (scripts/db/apply_roles.sh)
 #   scripts/db/migrate_supabase_to_planetscale.sh dump      # 1. dump Supabase (public schema only)
 #   scripts/db/migrate_supabase_to_planetscale.sh restore   # 2. restore into PlanetScale as the migrator
 #   scripts/db/migrate_supabase_to_planetscale.sh verify    # 3. compare exact row counts + alembic head
 #   scripts/db/migrate_supabase_to_planetscale.sh all       # dump + restore + verify
 #
-# Needs pg_dump/pg_restore/psql with a major version >= BOTH servers (verify
-# Supabase's and PlanetScale's versions; the client must not be older).
+# Needs pg_dump/pg_restore/psql 18 (client major version >= both servers:
+# Supabase defaults to Postgres 17, PlanetScale to 18).
 # The dump contains personal data: WORK_DIR must be on an encrypted disk, and
 # the file is deleted by `cleanup` once the final copy is in R2.
 set -euo pipefail
@@ -27,11 +27,9 @@ need() { [ -n "${!1:-}" ] || { echo "error: $1 is not set" >&2; exit 2; }; }
 libpq_url() { printf '%s' "${1/postgresql+asyncpg:/postgresql:}"; }
 
 apply_grants() {
-  echo "== Applying grants (scripts/db/roles.sql)"
-  psql "$(libpq_url "$TARGET_ADMIN_URL")" -q -v ON_ERROR_STOP=1 \
-    -v app_role="${APP_ROLE:-cyberx_app}" -v migrator_role="${MIGRATOR_ROLE:-cyberx_migrator}" \
-    -v readonly_role="${READONLY_ROLE:-cyberx_readonly}" \
-    -f "$(dirname "$0")/roles.sql" > /dev/null
+  echo "== Applying grants (scripts/db/apply_roles.sh: admin part, then owner part)"
+  ADMIN_DATABASE_URL="$TARGET_ADMIN_URL" MIGRATOR_DATABASE_URL="$TARGET_MIGRATOR_URL" \
+    "$(dirname "$0")/apply_roles.sh" > /dev/null
 }
 
 dump() {
