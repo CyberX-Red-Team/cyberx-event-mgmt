@@ -164,15 +164,15 @@ jobs:
         run: npm run lint
 
       # Bundles every Worker for both environments without deploying (no
-      # Cloudflare credentials needed). Catches wrangler config errors. The
-      # portal is skipped here because a dry run also builds its container
+      # Cloudflare credentials needed). Catches wrangler config errors. Under
+      # the durable_object container policy a dry run doesn't build the portal
       # image; the backend-image job below covers that.
       - name: wrangler deploy --dry-run
         working-directory: cloudflare
         env:
           WRANGLER_SEND_METRICS: 'false'
         run: |
-          for w in webhooks queue-consumer cron edge; do
+          for w in portal webhooks queue-consumer cron edge; do
             for e in staging production; do
               echo "::group::$w ($e)"
               (cd "workers/$w" && npx wrangler deploy --dry-run --env "$e" --outdir "$RUNNER_TEMP/wrangler-$w-$e")

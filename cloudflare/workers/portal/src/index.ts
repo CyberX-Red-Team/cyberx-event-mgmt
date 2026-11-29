@@ -5,69 +5,72 @@
  * container as environment variables. It has no public route; the edge,
  * cron and consumer Workers reach it through service bindings.
  *
- * Always on: onActivityExpired() is overridden so the container is never
- * put to sleep, and a 1-minute cron pings /health so a crashed container is
- * restarted promptly even with no traffic. Exactly one instance ("portal"):
- * the app keeps in-process state (one-shot APScheduler jobs, rate-limit
- * caches), so it must not be load-balanced across instances yet.
+ * Uses the `durable_object` scheduling policy and the Durable Object
+ * Container API directly. Cloudflare deprecated the `default` policy and the
+ * @cloudflare/containers package (Nov 2026), and the policy can't be changed
+ * after an application is created. Lifecycle logic is in supervisor.ts.
  *
- * Phase 3 (not here yet): Gotenberg and step-ca Container classes that
- * sleep when idle, driven by CloudflareSidecarManager in the app.
+ * Exactly one instance ("portal"): the app keeps in-process state (one-shot
+ * APScheduler jobs, rate-limit caches), so it must not be load-balanced yet.
+ * Always on: a 1-minute cron pings it, re-arming the inactivity timeout and
+ * restarting the container if it died or if a deploy changed its image/env.
  */
-import { Container, getContainer } from "@cloudflare/containers";
+import { DurableObject } from "cloudflare:workers";
 import { containerEnv, type ContainerEnvVars } from "./env";
+import { parseInstance, PortalSupervisor, type ContainerLike } from "./supervisor";
 
 export type Env = {
   PORTAL_CONTAINER: DurableObjectNamespace<PortalContainer>;
-  /** "false" lets the container sleep after sleepAfter idle (cheaper staging). Default: always on. */
+  /** "false" lets the container sleep after 30 idle minutes (cheaper staging). Default: always on. */
   KEEP_AWAKE?: string;
+  /** Named instance type or "custom:<vcpu>:<memoryMib>:<diskMb>". Default "basic". */
+  PORTAL_INSTANCE?: string;
 } & ContainerEnvVars;
 
-export class PortalContainer extends Container<Env> {
-  override defaultPort = 8000;
-  // Only used when KEEP_AWAKE="false" (otherwise onActivityExpired never stops it).
-  override sleepAfter = "30m";
-  override enableInternet = true; // SendGrid, Keycloak, OpenStack, DigitalOcean, R2, PlanetScale
+export class PortalContainer extends DurableObject<Env> {
+  private supervisor: PortalSupervisor;
 
-  constructor(ctx: ConstructorParameters<typeof Container<Env>>[0], env: Env) {
+  constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.envVars = containerEnv(env as unknown as Record<string, unknown>);
+    const container = ctx.container as unknown as ContainerLike & { images: Record<string, string> };
+    this.supervisor = new PortalSupervisor(container, {
+      image: container.images.base!,
+      instance: parseInstance(env.PORTAL_INSTANCE),
+      env: containerEnv(env as unknown as Record<string, unknown>),
+      keepAwake: env.KEEP_AWAKE !== "false",
+    });
+    // A deploy restarts the Durable Object: pick up a new image/env before serving.
+    void ctx.blockConcurrencyWhile(async () => {
+      await this.supervisor.reconcile();
+    });
   }
 
-  override async onActivityExpired(): Promise<void> {
-    // 24/7 by default: never put the portal to sleep. Staging may opt out.
-    if (this.env.KEEP_AWAKE === "false") await this.stop();
+  override async fetch(request: Request): Promise<Response> {
+    return this.supervisor.fetch(request);
   }
 
-  override onStart(): void {
-    console.log(JSON.stringify({ level: "info", msg: "portal container started" }));
-  }
-
-  override onStop(params: { exitCode?: number; reason?: string }): void {
-    console.error(JSON.stringify({ level: "error", msg: "portal container stopped", ...params }));
-  }
-
-  override onError(error: unknown): unknown {
-    console.error(JSON.stringify({ level: "error", msg: "portal container error", error: String(error) }));
-    throw error;
+  /** Keep-alive from the cron trigger: reconcile, (re)start, re-arm the timeout. */
+  async ping(): Promise<{ restarted: boolean }> {
+    const r = await this.supervisor.reconcile();
+    await this.supervisor.ensureRunning();
+    return { restarted: r === "restarted" };
   }
 }
 
-const portal = (env: Env) => getContainer(env.PORTAL_CONTAINER, "portal");
+const portal = (env: Env) => env.PORTAL_CONTAINER.getByName("portal");
 
 export default {
   fetch: (request, env) => portal(env).fetch(request),
 
-  // Keep-alive / auto-restart: starts the container if it isn't running.
   async scheduled(_controller, env, ctx) {
     if (env.KEEP_AWAKE === "false") return; // pings would keep a sleeping container awake
     ctx.waitUntil(
       portal(env)
-        .fetch(new Request("http://portal.internal/health"))
+        .ping()
         .then((r) => {
-          if (!r.ok) console.warn(JSON.stringify({ level: "warn", msg: "portal health check failed", status: r.status }));
+          if (r.restarted) console.log(JSON.stringify({ level: "info", msg: "portal container restarted by keep-alive" }));
         })
-        .catch((e) => console.error(JSON.stringify({ level: "error", msg: "portal health check error", error: String(e) }))),
+        .catch((e) => console.error(JSON.stringify({ level: "error", msg: "portal keep-alive failed", error: String(e) }))),
     );
   },
 } satisfies ExportedHandler<Env>;

@@ -5,17 +5,18 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "cyberx-portal",
   "main": "src/index.ts",
-  "compatibility_date": "2026-11-01",
+  "compatibility_date": "2026-11-20",
   "observability": { "enabled": true },
   "workers_dev": false,
   "triggers": { "crons": ["* * * * *"] },
   "containers": [{
+    "name": "cyberx-portal-dev",
     "class_name": "PortalContainer",
-    "image": "../../../backend/Dockerfile",
-    "image_build_context": "../../..",
-    "max_instances": 1,
-    // Measured locally: see docs/CLOUDFLARE_MIGRATION.md §"Container sizing".
-    "instance_type": "basic"
+    // Durable Object scheduling (the "default" policy is deprecated; the policy
+    // can't be changed after creation). Instance size and env are passed to
+    // ctx.container.start() at runtime: see PORTAL_INSTANCE and src/supervisor.ts.
+    "scheduling_policy": "durable_object",
+    "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
   }],
   "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PortalContainer"] }],
@@ -24,12 +25,13 @@
     "staging": {
       "triggers": { "crons": ["* * * * *"] },
       "containers": [{
+        "name": "cyberx-portal-staging",
         "class_name": "PortalContainer",
-        "image": "../../../backend/Dockerfile",
-        "image_build_context": "../../..",
-        "max_instances": 1,
-        // Trial the custom 512 MiB size on staging first (verify custom instance syntax).
-        "instance_type": { "vcpu": 0.25, "memory_mib": 512, "disk_mb": 2000 }
+        // Durable Object scheduling (the "default" policy is deprecated; the policy
+        // can't be changed after creation). Instance size and env are passed to
+        // ctx.container.start() at runtime: see PORTAL_INSTANCE and src/supervisor.ts.
+        "scheduling_policy": "durable_object",
+        "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
       }],
       "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
       "vars": {
@@ -37,6 +39,8 @@
         // "false" = sleep after 30 min idle (~$4-6/month cheaper; first request
         // after sleep waits for a cold start). Set "true" to mirror production.
         "KEEP_AWAKE": "true",
+        // 0.25 vCPU / 512 MiB / 2 GB disk (measured 140 MiB RSS; see docs/CLOUDFLARE_MIGRATION.md).
+        "PORTAL_INSTANCE": "custom:0.25:512:2000",
         "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
         "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "true",
@@ -51,16 +55,20 @@
     "production": {
       "triggers": { "crons": ["* * * * *"] },
       "containers": [{
+        "name": "cyberx-portal-production",
         "class_name": "PortalContainer",
-        "image": "../../../backend/Dockerfile",
-        "image_build_context": "../../..",
-        "max_instances": 1,
-        "instance_type": "basic"
+        // Durable Object scheduling (the "default" policy is deprecated; the policy
+        // can't be changed after creation). Instance size and env are passed to
+        // ctx.container.start() at runtime: see PORTAL_INSTANCE and src/supervisor.ts.
+        "scheduling_policy": "durable_object",
+        "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
       }],
       "durable_objects": { "bindings": [{ "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" }] },
       "vars": {
         "ENVIRONMENT": "production",
         "KEEP_AWAKE": "true",
+        // Start on basic (1 GiB) until a staging bulk-CPE run confirms 512 MiB is enough.
+        "PORTAL_INSTANCE": "basic",
         "FRONTEND_URL": "https://events.cyberxredteam.org",
         "ALLOWED_HOSTS": "events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "false",

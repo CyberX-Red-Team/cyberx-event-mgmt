@@ -38,6 +38,8 @@ export const CONTAINER_ENV_KEYS = [
   "OS_PROJECT_NAME", "DO_API_TOKEN",
   // misc
   "AGENT_TRUST_PROXY_HEADERS", "RETENTION_ENABLED",
+  // build identity: `wrangler deploy --var GIT_COMMIT:<sha>` (reported by /health)
+  "GIT_COMMIT",
 ] as const;
 
 export type ContainerEnvVars = Partial<Record<(typeof CONTAINER_ENV_KEYS)[number], string>>;

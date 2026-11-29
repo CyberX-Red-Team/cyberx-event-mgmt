@@ -80,9 +80,11 @@ jobs:
         working-directory: cloudflare
         run: npm ci
 
-      # The portal image is built and pushed to Cloudflare's registry by
-      # wrangler (Docker is available on ubuntu-latest). GIT_COMMIT is baked in
-      # so /health can prove the new build is live.
+      # wrangler builds backend/Dockerfile and pushes it to Cloudflare's
+      # registry (Docker is available on ubuntu-latest; Cloudflare runs
+      # linux/amd64 images). GIT_COMMIT reaches the container as an env var via
+      # --var, so /health can prove the new build is live; a changed image or
+      # env makes the portal Worker restart the container (src/supervisor.ts).
       - name: wrangler deploy --env production
         working-directory: cloudflare
         env:
@@ -90,12 +92,12 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WRANGLER_SEND_METRICS: 'false'
           WORKERS: ${{ inputs.workers }}
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
         run: |
-          sed -i "s/^ARG GIT_COMMIT=\"\"/ARG GIT_COMMIT=\"${GITHUB_SHA}\"/" ../backend/Dockerfile
           for w in $WORKERS; do
             case "$w" in portal|queue-consumer|webhooks|cron|edge) ;; *) echo "::error::unknown worker $w"; exit 1;; esac
             echo "::group::deploy $w"
-            (cd "workers/$w" && npx wrangler deploy --env production)
+            (cd "workers/$w" && npx wrangler deploy --env production --var "GIT_COMMIT:${GITHUB_SHA}")
             echo "::endgroup::"
           done
 

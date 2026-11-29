@@ -6,6 +6,5 @@
     "dev": "wrangler dev",
     "deploy:staging": "wrangler deploy --env staging",
     "deploy:production": "wrangler deploy --env production"
-  },
-  "dependencies": { "@cloudflare/containers": "0.3.7" }
+  }
 }
