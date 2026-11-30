@@ -353,6 +353,44 @@ interface. Phase 3 plan for `CloudflareSidecarManager`:
   networking.
 * `ca_chains.render_service_id` keeps its name and holds the platform's id.
 
+## Amazon SES (planned, before the next event)
+
+Status 2026-11-30: planning only; nothing created in AWS yet. Guidance level
+for AWS work is **high** (explain each step, flag trade-offs).
+
+What we know (read-only checks, 2026-11-30):
+
+| Item | State |
+|---|---|
+| AWS project | 066523631965, **paid** plan, selected Region **us-east-2** (confirmed) |
+| SES in us-east-2 | Sandbox (verified recipients only; 200/day, 1/s), sending enabled, healthy, no production-access request yet |
+| SES identities | none |
+| Account suppression list | on for bounces and complaints (keep it) |
+| DNS for `cyberxredteam.org` | Cloudflare, so SES records are added in the Cloudflare dashboard, not Route 53 |
+
+Proposed (to confirm before the first change):
+
+| Setting | Proposal |
+|---|---|
+| Domain identity | `cyberxredteam.org` (Easy DKIM: 3 CNAMEs; coexists with SendGrid's records) |
+| Custom MAIL FROM | `bounce.cyberxredteam.org` (1 MX + 1 SPF TXT; check the name is free in Cloudflare) |
+| DMARC | add `_dmarc` only if none exists |
+| From address | same as SendGrid today (`noreply@cyberxredteam.org` per the examples); consider a monitored `events@` |
+
+Order of work:
+1. Create the domain identity; add all DNS records in Cloudflare in one batch;
+   wait for DKIM and MAIL FROM `SUCCESS` and `VerifiedForSendingStatus: true`.
+2. Request production access (explicit consent first; opens an AWS review,
+   usually answered within a day). Start early.
+3. App branch: an `EmailProvider` interface (SendGrid / SES) selected by a
+   setting; SES events via a configuration set to SNS (HTTPS) into the
+   existing webhooks Worker (SNS signature check), queue and consumer, mapped
+   onto the same `email_status` rules.
+4. Credentials for the app (runs outside AWS): least-privilege access key
+   limited to `ses:SendEmail` on the identity with a `ses:FromAddress`
+   condition, stored as a secret and rotated; IAM Roles Anywhere is the
+   heavier, keyless alternative. Decide at step 4.
+
 ## Outbound email design (later phase)
 
 ```mermaid
