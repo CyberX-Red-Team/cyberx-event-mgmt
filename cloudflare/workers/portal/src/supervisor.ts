@@ -1,6 +1,8 @@
 /**
- * Lifecycle of the portal container under the `durable_object` scheduling
- * policy (Durable Object Container API; @cloudflare/containers is deprecated).
+ * Lifecycle of a container under the `durable_object` scheduling policy
+ * (Durable Object Container API; @cloudflare/containers is deprecated).
+ * Used by the portal, Gotenberg and step-ca containers; the defaults are the
+ * portal's (port 8000, GET /health, always on).
  *
  * The platform no longer rolls out images, waits for ports or keeps the
  * container awake for us, so this class does it:
@@ -47,6 +49,18 @@ export interface SupervisorOptions {
   instance: InstanceSpec;
   env: Record<string, string>;
   keepAwake: boolean;
+  /** TCP port the app listens on (default 8000). */
+  port?: number;
+  /** Readiness path, must answer 2xx (default /health). */
+  healthPath?: string;
+  /** Idle timeout when keepAwake is false (default 30 min). */
+  idleMs?: number;
+  /** "app" label on the container (default cyberx-portal). */
+  app?: string;
+  /** Outbound internet for the container (default true; sidecars set false). */
+  internet?: boolean;
+  /** Runs before every start(), e.g. to register outbound intercepts (they reset on each start). */
+  beforeStart?: () => Promise<void>;
   readinessTimeoutMs?: number;
   readinessIntervalMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -78,12 +92,27 @@ export async function fingerprint(image: string, instance: InstanceSpec, env: Re
   return Array.from(digest.slice(0, 12), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export class PortalSupervisor {
+export class ContainerSupervisor {
   private readyPromise: Promise<void> | null = null;
   private readySettled = false;
   private fp: Promise<string>;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly log: NonNullable<SupervisorOptions["log"]>;
+
+  private get port(): number {
+    return this.opts.port ?? PORT;
+  }
+
+  /** True while the container process is running (it may still be starting up). */
+  get running(): boolean {
+    return this.container.running;
+  }
+
+  /** Stop the container now (it starts again on the next request). */
+  async stop(reason = "stopped by request"): Promise<void> {
+    this.readyPromise = null;
+    if (this.container.running) await this.container.destroy(new Error(reason));
+  }
 
   constructor(private readonly container: ContainerLike, private readonly opts: SupervisorOptions) {
     this.fp = fingerprint(opts.image, opts.instance, opts.env);
@@ -129,17 +158,19 @@ export class PortalSupervisor {
 
   private async startAndWait(): Promise<void> {
     if (!this.container.running) {
+      if (this.opts.beforeStart) await this.opts.beforeStart();
       this.container.start({
         image: this.opts.image,
         instance: this.opts.instance,
         env: this.opts.env,
-        enableInternet: true, // SendGrid, Keycloak, OpenStack, DigitalOcean, R2, PlanetScale
-        labels: { "cyberx-fingerprint": await this.fp, app: "cyberx-portal" },
+        // Portal: SendGrid, Keycloak, OpenStack, DigitalOcean, R2, PlanetScale. Sidecars: none.
+        enableInternet: this.opts.internet ?? true,
+        labels: { "cyberx-fingerprint": await this.fp, app: this.opts.app ?? "cyberx-portal" },
       });
-      this.log("info", "portal container starting");
+      this.log("info", "container starting", { app: this.opts.app ?? "cyberx-portal" });
       this.container.monitor().then(
-        () => this.log("warn", "portal container exited"),
-        (err) => this.log("error", "portal container crashed", { error: String(err) }),
+        () => this.log("warn", "container exited", { app: this.opts.app ?? "cyberx-portal" }),
+        (err) => this.log("error", "container crashed", { app: this.opts.app ?? "cyberx-portal", error: String(err) }),
       ).finally(() => { this.readyPromise = null; });
     }
     await this.armInactivity();
@@ -147,7 +178,7 @@ export class PortalSupervisor {
     let lastError = "";
     while (Date.now() < deadline) {
       try {
-        const r = await this.container.getTcpPort(PORT).fetch("http://portal.internal/health");
+        const r = await this.container.getTcpPort(this.port).fetch(`http://container.internal${this.opts.healthPath ?? "/health"}`);
         if (r.ok) return;
         lastError = `HTTP ${r.status}`;
       } catch (err) {
@@ -155,16 +186,20 @@ export class PortalSupervisor {
       }
       await this.sleep(this.opts.readinessIntervalMs ?? 1000);
     }
-    throw new Error(`portal container not ready after ${this.opts.readinessTimeoutMs ?? 90_000} ms (${lastError})`);
+    throw new Error(`${this.opts.app ?? "cyberx-portal"} container not ready after ${this.opts.readinessTimeoutMs ?? 90_000} ms (${lastError})`);
   }
 
   armInactivity(): Promise<void> {
-    return this.container.setInactivityTimeout(this.opts.keepAwake ? MAX_INACTIVITY_MS : SLEEPY_INACTIVITY_MS);
+    return this.container.setInactivityTimeout(this.opts.keepAwake ? MAX_INACTIVITY_MS : (this.opts.idleMs ?? SLEEPY_INACTIVITY_MS));
   }
 
   async fetch(request: Request): Promise<Response> {
     await this.ensureRunning();
     await this.armInactivity();
-    return this.container.getTcpPort(PORT).fetch(request);
+    return this.container.getTcpPort(this.port).fetch(request);
   }
 }
+
+/** Back-compat name used by the portal Worker and its tests. */
+export const PortalSupervisor = ContainerSupervisor;
+export type PortalSupervisor = ContainerSupervisor;

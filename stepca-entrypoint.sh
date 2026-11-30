@@ -124,6 +124,19 @@ CAJSON
 
 echo ">>> Configuration updated (${PROVISIONER_COUNT} provisioner(s) preserved)"
 
+# Phase 4b (Cloudflare only): plain-HTTP relay in front of step-ca.
+# On Cloudflare Containers the portal reaches step-ca through a Worker, which
+# connects to the container over plain HTTP; step-ca itself only speaks HTTPS.
+# STEPCA_PLAIN_PROXY_PORT (set by the portal Worker, never on Render) starts a
+# local socat relay: plain HTTP in on that port -> TLS to step-ca on localhost.
+# Certificate checks are off for this loopback hop only (the portal already
+# talks to step-ca with verify=False; trust comes from the provisioner JWT).
+if [ -n "${STEPCA_PLAIN_PROXY_PORT:-}" ]; then
+    echo ">>> Phase 4b: plain-HTTP relay on :${STEPCA_PLAIN_PROXY_PORT} -> https://localhost:${STEPCA_PORT}"
+    socat "TCP-LISTEN:${STEPCA_PLAIN_PROXY_PORT},fork,reuseaddr" \
+          "OPENSSL:localhost:${STEPCA_PORT},verify=0" &
+fi
+
 # Phase 5: Start step-ca
 echo ">>> Phase 5: Starting step-ca on ${LISTEN_ADDRESS}..."
 # Use full path — exec may fail on some runtimes due to capability inheritance

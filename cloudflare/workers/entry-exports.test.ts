@@ -11,7 +11,7 @@ const ENTRIES: Record<string, { load: () => Promise<Record<string, unknown>>; cl
   "queue-consumer": { load: () => import("./queue-consumer/src/index"), classes: [] },
   cron: { load: () => import("./cron/src/index"), classes: ["JobLock"] },
   edge: { load: () => import("./edge/src/index"), classes: [] },
-  portal: { load: () => import("./portal/src/index"), classes: ["PortalContainer"] },
+  portal: { load: () => import("./portal/src/index"), classes: ["GotenbergContainer", "PortalContainer", "SidecarRouter", "StepCAContainer"] },
 };
 
 describe("Worker entry modules export only handlers", () => {
