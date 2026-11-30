@@ -10,6 +10,8 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  // Queue consumer only: no HTTP handler, so no public workers.dev address.
+  "workers_dev": false,
   // Local dev: point Hyperdrive at a local Postgres with
   //   CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=postgres://...
   // (see cloudflare/e2e/run_phase1.sh). Set SENDGRID_SINK=portal in .dev.vars
@@ -31,8 +33,9 @@
         // PORTAL binding below; at cutover, delete PORTAL_URL.
         "PORTAL_URL": "https://staging.events.cyberxredteam.org"
       },
-      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_STAGING_HYPERDRIVE_ID" }],
-      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
+      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "450766cbdb1747668ce418a100edd20b" }],
+      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }]
+      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
       "queues": {
         "consumers": [{
           "queue": "cyberx-webhook-events-staging", "max_batch_size": 10, "max_batch_timeout": 5,
@@ -44,7 +47,8 @@
     "production": {
       "vars": { "SENDGRID_SINK": "hyperdrive", "PORTAL_URL": "https://events.cyberxredteam.org" },
       "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_PRODUCTION_HYPERDRIVE_ID" }],
-      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
+      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }]
+      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
       "queues": {
         "consumers": [{
           "queue": "cyberx-webhook-events-production", "max_batch_size": 10, "max_batch_timeout": 5,

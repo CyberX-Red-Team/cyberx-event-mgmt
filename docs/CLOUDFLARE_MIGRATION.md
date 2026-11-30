@@ -579,6 +579,9 @@ Separate PR. Do staging first, then production about a week later.
 **Scheduler**
 - [ ] `SCHEDULER_MODE=external` on the portal **and** `SCHEDULER_ENABLED=true` on cron, together.
 
+**Service bindings (Phase 3 cutover)**
+- [ ] Once `cyberx-portal-<env>` exists, add the `PORTAL` service binding back to the queue consumer and cron Worker configs (commented in their `wrangler.jsonc`), and delete `PORTAL_URL` there. A binding to a Worker that doesn't exist yet makes the deploy fail, so they stay commented until then.
+
 ---
 
 ## Cost model
