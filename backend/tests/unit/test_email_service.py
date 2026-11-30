@@ -1103,7 +1103,7 @@ class TestEmailServiceEventLogging:
         await db_session.refresh(user)
         assert user.survey_email_sent is not None
 
-    async def test_process_webhook_event_delivered(self, db_session: AsyncSession):
+    async def test_ingest_single_event_delivered(self, db_session: AsyncSession):
         """Test processing a delivered event transitions UNKNOWN → GOOD."""
         from app.models.user import User, UserRole
         from app.models.audit_log import EmailEvent
@@ -1134,7 +1134,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1234567890
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
 
         assert success is True
 
@@ -1153,7 +1155,7 @@ class TestEmailServiceEventLogging:
         assert event.event_type == "delivered"
         assert event.sendgrid_message_id == "msg123"
 
-    async def test_process_webhook_event_stale_event_ignored(self, db_session: AsyncSession):
+    async def test_ingest_single_event_stale_event_ignored(self, db_session: AsyncSession):
         """Test that a stale event doesn't override a newer status."""
         from app.models.user import User, UserRole
 
@@ -1181,7 +1183,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1000000000
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
         assert success is True
 
         # Status should NOT have changed — stale event was ignored
@@ -1189,7 +1193,7 @@ class TestEmailServiceEventLogging:
         assert user.email_status == "BOUNCED"
         assert user.email_status_timestamp == 2000000000
 
-    async def test_process_webhook_event_bounce(self, db_session: AsyncSession):
+    async def test_ingest_single_event_bounce(self, db_session: AsyncSession):
         """Test processing a bounce event updates user status."""
         from app.models.user import User, UserRole
 
@@ -1218,7 +1222,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1234567890
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
 
         assert success is True
 
@@ -1227,7 +1233,7 @@ class TestEmailServiceEventLogging:
         assert user.email_status == "BOUNCED"
         assert user.email_status_timestamp == 1234567890
 
-    async def test_process_webhook_event_dropped(self, db_session: AsyncSession):
+    async def test_ingest_single_event_dropped(self, db_session: AsyncSession):
         """Test processing a dropped event marks email as bad."""
         from app.models.user import User, UserRole
 
@@ -1254,7 +1260,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1234567890
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
 
         assert success is True
 
@@ -1262,7 +1270,7 @@ class TestEmailServiceEventLogging:
         await db_session.refresh(user)
         assert user.email_status == "BOUNCED"
 
-    async def test_process_webhook_event_spamreport(self, db_session: AsyncSession):
+    async def test_ingest_single_event_spamreport(self, db_session: AsyncSession):
         """Test processing a spam report marks email as spam reported."""
         from app.models.user import User, UserRole
 
@@ -1288,7 +1296,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1234567890
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
 
         assert success is True
 
@@ -1296,7 +1306,7 @@ class TestEmailServiceEventLogging:
         await db_session.refresh(user)
         assert user.email_status == "SPAM_REPORTED"
 
-    async def test_process_webhook_event_invalid(self, db_session: AsyncSession):
+    async def test_ingest_single_event_invalid(self, db_session: AsyncSession):
         """Test processing invalid webhook event returns False."""
         service = EmailService(db_session)
 
@@ -1305,7 +1315,9 @@ class TestEmailServiceEventLogging:
             "timestamp": 1234567890
         }
 
-        success = await service.process_webhook_event(event_data)
+        from app.services.email_event_ingest import ingest_sendgrid_events
+        result = await ingest_sendgrid_events(db_session, [event_data])
+        success = result.skipped == 0
 
         assert success is False
 

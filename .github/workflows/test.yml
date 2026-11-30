@@ -137,6 +137,73 @@ jobs:
           MINIMUM_ORANGE: 50
           COVERAGE_PATH: backend/
 
+  # Cloudflare Workers (cloudflare/). Pre-cutover: tests only, nothing deploys.
+  # Postgres + Alembic so the queue consumer's SQL (pgStore) runs against the
+  # real schema, not just the in-memory store.
+  cloudflare:
+    name: Cloudflare Workers (Vitest)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: cyberx_workers_test
+          POSTGRES_USER: cyberx
+          POSTGRES_PASSWORD: testpassword
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements*.txt'
+
+      - name: Migrate the test database to Alembic head
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+asyncpg://cyberx:testpassword@localhost:5432/cyberx_workers_test
+          SECRET_KEY: test-secret-key-for-ci-cd-testing-only
+        run: |
+          pip install -r requirements.txt
+          alembic upgrade head
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'cloudflare/package-lock.json'
+
+      - name: Install
+        working-directory: cloudflare
+        run: npm ci
+
+      - name: Vitest
+        working-directory: cloudflare
+        env:
+          TEST_PG_URL: postgres://cyberx:testpassword@localhost:5432/cyberx_workers_test
+        run: npx vitest run --reporter=default --reporter=junit --outputFile.junit=vitest-results.xml
+
+      - name: Upload Vitest results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vitest-results
+          path: cloudflare/vitest-results.xml
+          retention-days: 30
+
   test-integration:
     name: Integration Tests
     runs-on: ubuntu-latest

@@ -1,0 +1,15 @@
+{
+  "_comment": "Shared by backend/tests (pytest) and cloudflare/packages/shared (vitest). Mirrors app.api.utils.validation.normalize_email.",
+  "cases": [
+    ["  John.Doe@EXAMPLE.COM  ", "john.doe@example.com"],
+    ["Wes.Huang@Gmail.com", "weshuang@gmail.com"],
+    ["wes+work@gmail.com", "wes+work@gmail.com"],
+    ["first.last+tag@googlemail.com", "firstlast+tag@googlemail.com"],
+    ["a.b@mail.google.com", "ab@mail.google.com"],
+    ["test.user@company.com", "test.user@company.com"],
+    ["no-at-sign", "no-at-sign"],
+    ["Weird@Name@Example.com", "weird@name@example.com"],
+    ["x.y@notgoogle.com", "x.y@notgoogle.com"],
+    ["", ""]
+  ]
+}

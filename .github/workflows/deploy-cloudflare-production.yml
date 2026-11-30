@@ -1,0 +1,129 @@
+name: Deploy to Cloudflare (production, pre-cutover)
+
+# PRE-CUTOVER: manual only. Render (deploy-production.yml) remains the live
+# production deploy until the cutover checklist in docs/CLOUDFLARE_MIGRATION.md
+# flips this to run on v* tags.
+#
+# Order: tests -> migrations (PlanetScale, migration role) -> Workers + container
+# image -> smoke test /health through the edge Worker. Migrations run BEFORE
+# the new code (expand/contract: every migration must work with the old code).
+on:
+  workflow_dispatch:
+    inputs:
+      run_migrations:
+        description: 'Run alembic upgrade head against PlanetScale production first'
+        type: boolean
+        default: true
+      workers:
+        description: 'Workers to deploy, in order (space-separated)'
+        type: string
+        default: 'portal queue-consumer webhooks cron edge'
+
+concurrency:
+  group: deploy-cloudflare-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Tests
+    uses: ./.github/workflows/test.yml
+
+  deploy:
+    name: Migrate, deploy, smoke test
+    needs: [test]
+    # Production deploys only from main (or a v* tag on it).
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # The cloudflare-production environment MUST have "Required reviewers" set
+    # (Settings -> Environments) so every run waits for manual approval.
+    environment:
+      name: cloudflare-production
+      url: ${{ vars.CLOUDFLARE_EDGE_URL }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        if: inputs.run_migrations
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements*.txt'
+
+      - name: Run migrations (migration role)
+        if: inputs.run_migrations
+        working-directory: backend
+        env:
+          # Owner of the schema; the app role has no DDL rights (scripts/db/roles.sql).
+          DATABASE_URL: ${{ secrets.PLANETSCALE_MIGRATION_DATABASE_URL }}
+          DB_SSL_MODE: verify-full
+          SECRET_KEY: migrations-only
+        run: |
+          test -n "$DATABASE_URL" || { echo "::error::PLANETSCALE_MIGRATION_DATABASE_URL is not set"; exit 1; }
+          pip install -r requirements.txt
+          alembic upgrade head
+          alembic current
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'cloudflare/package-lock.json'
+
+      - name: Install
+        working-directory: cloudflare
+        run: npm ci
+
+      # wrangler builds backend/Dockerfile and pushes it to Cloudflare's
+      # registry (Docker is available on ubuntu-latest; Cloudflare runs
+      # linux/amd64 images). GIT_COMMIT reaches the container as an env var via
+      # --var, so /health can prove the new build is live; a changed image or
+      # env makes the portal Worker restart the container (src/supervisor.ts).
+      - name: wrangler deploy --env production
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: 'false'
+          WORKERS: ${{ inputs.workers }}
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
+        run: |
+          for w in $WORKERS; do
+            case "$w" in portal|queue-consumer|webhooks|cron|edge) ;; *) echo "::error::unknown worker $w"; exit 1;; esac
+            echo "::group::deploy $w"
+            (cd "workers/$w" && npx wrangler deploy --env production --var "GIT_COMMIT:${GITHUB_SHA}")
+            echo "::endgroup::"
+          done
+
+      - name: Smoke test /health through the edge Worker
+        env:
+          EDGE_URL: ${{ vars.CLOUDFLARE_EDGE_URL }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          test -n "$EDGE_URL" || { echo "::error::set the CLOUDFLARE_EDGE_URL environment variable (e.g. https://events.cyberxredteam.org after cutover)"; exit 1; }
+          expected="${EXPECTED_SHA:0:7}"
+          # A new container image can take several minutes to roll out.
+          deadline=$(( $(date +%s) + 900 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            body=$(curl -fsS --max-time 10 "$EDGE_URL/health" 2>/dev/null || true)
+            commit=$(echo "$body" | jq -r '.commit // empty' 2>/dev/null || true)
+            if [ "$commit" = "$expected" ]; then
+              echo "✅ Live through the edge: $(echo "$body" | jq -c .)"
+              break
+            fi
+            echo "  waiting: ${commit:-unreachable}"
+            sleep 15
+          done
+          [ "$commit" = "$expected" ] || { echo "::error::commit $expected not live after 15 minutes"; exit 1; }
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$EDGE_URL/api/auth/login" -H 'Content-Type: application/json' -d '{}')
+          [ "$code" = "403" ] || [ "$code" = "422" ] || { echo "::error::login returned $code"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$EDGE_URL/api/internal/jobs")
+          [ "$code" = "404" ] || { echo "::error::/api/internal is reachable through the edge ($code)"; exit 1; }
+          echo "✅ Smoke tests passed"

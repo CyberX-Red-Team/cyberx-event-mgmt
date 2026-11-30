@@ -1,0 +1,18 @@
+# Allowlist for backend/Dockerfile (build context = repo root).
+# Everything is excluded unless re-included below.
+*
+!backend/requirements.txt
+!backend/alembic.ini
+!backend/docker-entrypoint.sh
+!backend/migrations/
+!backend/app/
+!frontend/templates/
+!frontend/static/
+
+# Never, even inside allowed directories:
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+**/*.dump
+**/*.sql.gz

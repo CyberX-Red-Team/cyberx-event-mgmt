@@ -1,4 +1,5 @@
 """Application configuration management."""
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 import subprocess
@@ -21,6 +22,54 @@ class Settings(BaseSettings):
         if self.DATABASE_URL.startswith("postgresql://"):
             return self.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
         return self.DATABASE_URL
+
+    # Database engine tuning (defaults reproduce the pre-migration engine exactly;
+    # see docs/CLOUDFLARE_MIGRATION.md for the PlanetScale values)
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 50
+    DB_POOL_RECYCLE_SECONDS: int = -1  # -1 = never recycle (SQLAlchemy default)
+    DB_POOL_TIMEOUT_SECONDS: int = 30
+    # "" = leave TLS to the URL/driver default (current behaviour);
+    # "require" = encrypt, no certificate check; "verify-full" = verify CA + hostname
+    DB_SSL_MODE: str = ""
+    DB_SSL_ROOT_CERT: str = ""  # CA bundle path for verify-full; "" = system trust store
+    # True when connecting through a transaction-mode pooler (PgBouncer):
+    # disables asyncpg's own statement cache and uses unique prepared-statement names
+    DB_PGBOUNCER_MODE: bool = False
+    DB_APPLICATION_NAME: str = ""  # shown in pg_stat_activity / PlanetScale Insights
+
+    # Scheduling: "apscheduler" runs all periodic jobs in-process (current behaviour);
+    # "external" registers none of them and expects the Cloudflare cron Worker to call
+    # /api/internal/jobs/{name}. One-shot jobs (invitation emails) stay in-process either way.
+    SCHEDULER_MODE: str = "apscheduler"
+    # Shared secret for /api/internal/* (cron Worker, queue consumer). Empty = endpoints disabled (404).
+    INTERNAL_API_SECRET: str = ""
+
+    # Sidecar containers (Gotenberg, step-ca): "render" (current) or "cloudflare" (stub)
+    SIDECAR_PROVIDER: str = "render"
+    CLOUDFLARE_SIDECAR_URL: str = ""  # base URL of the sidecar control Worker (cloudflare mode)
+
+    @field_validator("SCHEDULER_MODE", mode="before")
+    @classmethod
+    def _check_scheduler_mode(cls, v):
+        # A typo must not silently fall back to APScheduler while the cron
+        # Worker also runs the jobs (everything would run twice).
+        mode = str(v).strip().lower()
+        if mode not in ("apscheduler", "external"):
+            raise ValueError(f"SCHEDULER_MODE must be 'apscheduler' or 'external', got {v!r}")
+        return mode
+
+    @field_validator("SIDECAR_PROVIDER", mode="before")
+    @classmethod
+    def _check_sidecar_provider(cls, v):
+        provider = str(v).strip().lower()
+        if provider == "cloudflare":
+            # CloudflareSidecarManager is a stub (Phase 3): refuse it at startup
+            # rather than fail on the first CPE issue or report fake stops.
+            raise ValueError("SIDECAR_PROVIDER=cloudflare is not implemented yet; use 'render'")
+        if provider != "render":
+            raise ValueError(f"SIDECAR_PROVIDER must be 'render', got {v!r}")
+        return provider
 
     # Application
     ENVIRONMENT: str = "development"  # development, staging, or production
@@ -119,7 +168,7 @@ class Settings(BaseSettings):
     # Download Link Generation - nginx secure_link alternative (optional)
     DOWNLOAD_SECRET: str = ""
     DOWNLOAD_BASE_URL: str = ""
-    DOWNLOAD_LINK_MODE: str = "r2"     # "r2" or "nginx"
+    DOWNLOAD_LINK_MODE: str = "r2"     # "r2", "nginx", or "edge" (Cloudflare edge Worker serves from R2)
     DOWNLOAD_LINK_EXPIRY: int = 3600   # Default 1 hour
     CLOUD_INIT_LINK_EXPIRY: int = 14400  # Default 4 hours (cloud-init may run late)
 
@@ -224,6 +273,11 @@ def get_version() -> str:
 
     # Add commit hash in staging environment
     if settings.ENVIRONMENT == "staging":
+        import os
+        # Container images have no git; they bake GIT_COMMIT in (Render sets RENDER_GIT_COMMIT).
+        baked = os.environ.get("GIT_COMMIT") or os.environ.get("RENDER_GIT_COMMIT")
+        if baked:
+            return f"{version_str}+{baked[:7]}"
         try:
             # Get short commit hash (7 characters)
             commit_hash = subprocess.check_output(

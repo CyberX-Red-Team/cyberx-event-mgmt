@@ -93,6 +93,9 @@ class EmailEvent(Base):
         Index('idx_email_events_user_id', 'user_id'),
         Index('idx_email_events_type', 'event_type'),
         Index('idx_email_events_processed', 'processed'),
+        # SendGrid retries deliveries; ingest relies on this for
+        # ON CONFLICT (sendgrid_event_id) DO NOTHING. NULLs stay distinct.
+        Index('uq_email_events_sendgrid_event_id', 'sendgrid_event_id', unique=True),
     )
 
     def __repr__(self):

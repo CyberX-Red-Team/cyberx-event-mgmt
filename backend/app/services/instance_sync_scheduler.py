@@ -31,11 +31,13 @@ class InstanceSyncScheduler:
         settings = get_settings()
 
         # Create async engine for background tasks
-        engine = create_async_engine(
-            settings.async_database_url,
-            echo=False,
-            pool_pre_ping=True,
-        )
+        # Same TLS/PgBouncer options as the app engine, but a small pool:
+        # this engine only serves one job that runs every 2 minutes.
+        from app.db_engine import build_engine_options
+        url, kwargs = build_engine_options(settings)
+        if "pool_size" in kwargs:
+            kwargs["pool_size"], kwargs["max_overflow"] = 2, 3
+        engine = create_async_engine(url, **kwargs)
         self.session_maker = async_sessionmaker(
             engine,
             class_=AsyncSession,

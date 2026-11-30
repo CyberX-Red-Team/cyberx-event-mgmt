@@ -1,0 +1,11 @@
+{
+  "name": "@cyberx/worker-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "wrangler deploy --env production"
+  },
+  "dependencies": { "postgres": "4.1.1" }
+}
