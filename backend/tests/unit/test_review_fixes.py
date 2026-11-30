@@ -31,21 +31,11 @@ def test_scheduler_mode_typo_fails_at_startup(value):
 
 # -------------------------------------------------------- #8 SIDECAR_PROVIDER
 
-def test_sidecar_provider_cloudflare_refused_until_implemented():
-    with pytest.raises(ValidationError, match="not implemented"):
-        _settings(SIDECAR_PROVIDER="cloudflare")
+def test_sidecar_provider_validated():
+    assert _settings(SIDECAR_PROVIDER="cloudflare").SIDECAR_PROVIDER == "cloudflare"
+    assert _settings(SIDECAR_PROVIDER=" Render ").SIDECAR_PROVIDER == "render"
     with pytest.raises(ValidationError):
         _settings(SIDECAR_PROVIDER="rendr")
-    assert _settings(SIDECAR_PROVIDER=" Render ").SIDECAR_PROVIDER == "render"
-
-
-async def test_cloudflare_stub_never_reports_fake_success():
-    from app.services.sidecar_manager import CloudflareSidecarManager
-
-    mgr = CloudflareSidecarManager()
-    for call in (mgr.stop_gotenberg(), mgr.stop_service("x")):
-        with pytest.raises(NotImplementedError):
-            await call
 
 
 # ------------------------------------------------ #4 jobs that swallow errors

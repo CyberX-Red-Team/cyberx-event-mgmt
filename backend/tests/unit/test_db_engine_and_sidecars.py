@@ -92,11 +92,15 @@ def test_sqlite_url_untouched():
 
 # ------------------------------------------------------------------ sidecars
 
-def test_sidecar_factory_returns_render():
-    """Settings rejects SIDECAR_PROVIDER=cloudflare until it is implemented (test_review_fixes)."""
-    from app.services.sidecar_manager import RenderSidecarManager, get_sidecar_manager
+def test_sidecar_factory(monkeypatch):
+    from app.config import get_settings
+    from app.services.sidecar_manager import (
+        CloudflareSidecarManager, RenderSidecarManager, get_sidecar_manager,
+    )
 
     assert isinstance(get_sidecar_manager(), RenderSidecarManager)
+    monkeypatch.setattr(get_settings(), "SIDECAR_PROVIDER", "cloudflare")
+    assert isinstance(get_sidecar_manager(), CloudflareSidecarManager)
 
 
 async def test_render_sidecar_delegates():
@@ -128,13 +132,6 @@ async def test_stepca_uses_sidecar_manager(monkeypatch):
     svc.sidecars.get_service_status = AsyncMock(return_value="running")
     chain = MagicMock(render_service_id="srv-9")
     assert await svc.get_instance_status(chain) == "running"
-
-
-async def test_cloudflare_sidecar_is_a_stub():
-    from app.services.sidecar_manager import CloudflareSidecarManager
-
-    with pytest.raises(NotImplementedError):
-        await CloudflareSidecarManager().start_gotenberg()
 
 
 # ----------------------------------------------------------- edge downloads

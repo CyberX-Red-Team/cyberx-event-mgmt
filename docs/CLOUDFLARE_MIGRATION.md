@@ -273,8 +273,7 @@ Follow-up: the admin "Scheduler" page reads only the `web-service` row. Add the 
 
 1. Provision PlanetScale (see [Database](#database-planetscale-postgres)), create roles, run `scripts/db/apply_roles.sh`.
 2. Deploy staging via `deploy-cloudflare-staging.yml`; test through the `workers.dev` edge URL.
-3. Implement `CloudflareSidecarManager` (Gotenberg and step-ca containers). **Until then, CPE PDF generation and step-ca don't work on the Cloudflare
-   staging portal**: Render's private network isn't reachable from Cloudflare.
+3. Sidecars are implemented (see [Sidecars](#sidecars)); verify CPE issuance and one step-ca chain on the first staging deploy.
 4. Cutover (separate PR), following the [checklist](#cutover-checklist).
 
 Rollback: switch the edge Worker's route off (or set DNS back to Render),
@@ -333,25 +332,41 @@ runtime, and the 1-minute keep-alive brings the container back.
 
 ## Sidecars
 
-`SidecarManager` (`app/services/sidecar_manager.py`) abstracts
-start/stop/create/status/delete. `RenderSidecarManager` wraps the unchanged
-`RenderServiceManager`; `stepca_service.py` and `admin_cpe.py` use the
-interface. Phase 3 plan for `CloudflareSidecarManager`:
+Implemented in the portal Worker (`cloudflare/workers/portal/src/sidecars.ts`,
+`index.ts`) and `CloudflareSidecarManager` (`backend/app/services/sidecar_manager.py`).
+Render keeps using `RenderSidecarManager`; only the Cloudflare portal config sets
+`SIDECAR_PROVIDER=cloudflare`.
 
-* A sidecar control Worker owns `GotenbergContainer` (one named instance,
-  inactivity timeout about 5 min) and `StepCAContainer` (named
-  `stepca-<chain id>`; CA material passed per instance through the `env`
-  option of `ctx.container.start()`). Both use the same supervisor pattern as
-  the portal. Calls are authenticated with `INTERNAL_API_SECRET`.
-* The portal container reaches them without the public internet through
-  outbound interception: the portal Durable Object registers
-  `ctx.container.interceptOutboundHttp("gotenberg.internal", handler)`, where
-  the handler is a `WorkerEntrypoint` with a binding to the sidecar
-  namespace. The hostname needn't exist in DNS. Intercepts must be
-  re-registered each time the container starts, and need a compatibility date
-  of 2025-11-17 or later. There is no direct container-to-container
-  networking.
-* `ca_chains.render_service_id` keeps its name and holds the platform's id.
+```
+portal container --http://gotenberg.cyberx.internal-------------+
+                 --http://cyberx-stepca-<x>.cyberx.internal-----+  outbound interception
+                 --http://sidecars.cyberx.internal (control)----+  (same machine, not the internet)
+                                       v
+                        SidecarRouter (WorkerEntrypoint)
+                         |- GotenbergContainer   one instance, basic, sleeps after 10 idle min
+                         |- StepCAContainer      one per CA chain, lite, sleeps after 30 idle min
+                         '- control API          create / status / stop / delete a step-ca
+```
+
+* The portal Durable Object registers `*.cyberx.internal` with
+  `ctx.container.interceptOutboundHttp()` before every start (intercepts
+  reset with each start). Default port 80 only, so sidecar URLs have no port.
+* Sidecar containers start on first request, wait for `/health`, and have
+  **no internet access** (`enableInternet: false`).
+* **step-ca** only speaks HTTPS. It listens on 10000 (the app derives the JWT
+  audience port from a portless URL as 10000), and a `socat` relay inside the
+  image (started only when `STEPCA_PLAIN_PROXY_PORT` is set, i.e. never on
+  Render) turns the Worker's plain HTTP into TLS on localhost. Verified
+  locally: the app's `sign_certificate()` signed a certificate through the
+  relay with a throwaway CA.
+* step-ca's CA material arrives once through the control API and is kept in
+  that chain's Durable Object storage (encrypted at rest), as Render kept it
+  in service env vars. New material restarts the container.
+* `ca_chains.render_service_id` keeps its name and holds `cyberx-stepca-<slug>`.
+
+**Not yet verified:** interception itself (it only exists on Cloudflare's
+runtime). First staging deploy of the portal: issue one CPE certificate and
+initialize/sign with one test CA chain.
 
 ## Outbound email design (later phase)
 

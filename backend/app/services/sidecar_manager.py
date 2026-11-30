@@ -6,14 +6,17 @@
 Cloudflare Containers that start on first request and sleep when idle
 (see docs/CLOUDFLARE_MIGRATION.md, "Sidecars").
 
-SIDECAR_PROVIDER accepts only "render" until the Cloudflare manager is
-implemented; app/config.py rejects anything else at startup.
+Pick one with SIDECAR_PROVIDER=render|cloudflare (default render; app/config.py
+rejects anything else at startup). Only the Cloudflare portal sets "cloudflare".
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from typing import Optional
+
+import httpx
 
 from app.config import get_settings
 
@@ -121,58 +124,118 @@ class RenderSidecarManager(SidecarManager):
 
 
 class CloudflareSidecarManager(SidecarManager):
-    """Phase 3 stub: sidecars as Cloudflare Containers.
+    """Sidecars as Cloudflare Containers, managed by the portal Worker.
 
-    Planned design (not implemented): a sidecar control Worker at
-    CLOUDFLARE_SIDECAR_URL owns a Container class per sidecar type.
-    Gotenberg is a single named instance that wakes on the first conversion
-    request and sleeps after a few idle minutes, so start/stop become no-ops
-    plus a warm-up health check. Each step-ca chain is a named instance
-    ("stepca-<chain id>") whose CA material is passed as env vars when the
-    instance starts. Every call authenticates with INTERNAL_API_SECRET.
+    The portal container reaches them through outbound interception on
+    ``*.cyberx.internal`` (cloudflare/workers/portal/src/sidecars.ts), so these
+    URLs only work from inside the Cloudflare portal container:
+
+    * Gotenberg: GOTENBERG_URL (``http://gotenberg.cyberx.internal``). It starts
+      on the first request and sleeps after 10 idle minutes, so "start" is a
+      warm-up health check and "stop" just lets it go idle.
+    * step-ca: one container per CA chain named after its service name
+      (``cyberx-stepca-<slug>``), reachable at ``http://<name>.cyberx.internal``.
+      Its CA material is handed over once through the control API at
+      CLOUDFLARE_SIDECAR_URL (``http://sidecars.cyberx.internal``).
     """
 
     provider = "cloudflare"
 
-    def __init__(self):
-        self.base_url = get_settings().CLOUDFLARE_SIDECAR_URL
+    def __init__(self, *, client_factory=None, sleep=None):
+        settings = get_settings()
+        self.base_url = (settings.CLOUDFLARE_SIDECAR_URL or "").rstrip("/")
+        self.gotenberg_url = (settings.GOTENBERG_URL or "").rstrip("/")
+        # Injectable for tests (httpx.MockTransport) and to avoid real sleeps.
+        self._client_factory = client_factory or (lambda: httpx.AsyncClient(timeout=30.0))
+        self._sleep = sleep or asyncio.sleep
 
     @property
     def enabled(self) -> bool:
         return bool(self.base_url)
 
-    def _todo(self, op: str):
-        raise NotImplementedError(
-            f"CloudflareSidecarManager.{op} is not implemented yet (Phase 3). "
-            "Set SIDECAR_PROVIDER=render."
-        )
+    async def _wait_healthy(self, url: str, timeout: int, interval: int = 3) -> bool:
+        """Poll ``url`` until it answers 2xx. The first request wakes the container."""
+        elapsed = 0
+        async with self._client_factory() as client:
+            while elapsed < timeout:
+                try:
+                    resp = await client.get(url, timeout=10.0)
+                    if resp.status_code < 300:
+                        logger.info("Sidecar ready after %ss: %s", elapsed, url)
+                        return True
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                    pass
+                await self._sleep(interval)
+                elapsed += interval
+        logger.error("Sidecar not ready after %ss: %s", timeout, url)
+        return False
 
     async def start_gotenberg(self) -> bool:
-        self._todo("start_gotenberg")
+        if not self.gotenberg_url:
+            logger.error("GOTENBERG_URL is not set")
+            return False
+        # LibreOffice cold start can take a while on a small instance.
+        return await self._wait_healthy(f"{self.gotenberg_url}/health", timeout=180)
 
     async def stop_gotenberg(self) -> bool:
-        self._todo("stop_gotenberg")
+        # Nothing to suspend: the container stops itself after 10 idle minutes.
+        return True
 
-    async def create_service(self, name, dockerfile_path, env_vars):
-        self._todo("create_service")
+    async def create_service(self, name: str, dockerfile_path: str, env_vars: list[dict]) -> Optional[dict]:
+        # dockerfile_path is Render-specific; the step-ca image is part of the portal Worker.
+        env = {e["key"]: e["value"] for e in env_vars}
+        try:
+            async with self._client_factory() as client:
+                resp = await client.post(f"{self.base_url}/stepca/{name}", json={"env": env})
+        except httpx.HTTPError as e:
+            logger.error("Sidecar control API unreachable creating %s: %s", name, e)
+            return None
+        if resp.status_code != 200:
+            logger.error("Creating step-ca %s failed: HTTP %s %s", name, resp.status_code, resp.text[:200])
+            return None
+        data = resp.json()
+        return {"id": data["id"], "url": data["url"]}
 
-    async def wait_until_ready(self, service_id, health_url, *, deploy_timeout=300):
-        self._todo("wait_until_ready")
+    async def wait_until_ready(self, service_id: str, health_url: str, *, deploy_timeout: int = 300) -> bool:
+        return await self._wait_healthy(health_url, timeout=min(deploy_timeout, 180), interval=5)
 
-    async def start_service(self, service_id, health_url):
-        self._todo("start_service")
+    async def start_service(self, service_id: str, health_url: str) -> bool:
+        return await self._wait_healthy(health_url, timeout=120)
 
-    async def stop_service(self, service_id):
-        self._todo("stop_service")
+    async def stop_service(self, service_id: str) -> bool:
+        try:
+            async with self._client_factory() as client:
+                resp = await client.post(f"{self.base_url}/stepca/{service_id}/stop")
+        except httpx.HTTPError as e:
+            logger.error("Sidecar control API unreachable stopping %s: %s", service_id, e)
+            return False
+        return resp.status_code == 200
 
-    async def get_service_status(self, service_id):
-        self._todo("get_service_status")
+    async def get_service_status(self, service_id: str) -> str:
+        try:
+            async with self._client_factory() as client:
+                resp = await client.get(f"{self.base_url}/stepca/{service_id}/status")
+        except httpx.HTTPError:
+            return "error"
+        if resp.status_code != 200:
+            return "error"
+        data = resp.json()
+        if not data.get("configured"):
+            return "error"
+        # Not running just means it's idle: it starts on the next request.
+        return "running" if data.get("running") else "stopped"
 
-    async def delete_service(self, service_id):
-        self._todo("delete_service")
+    async def delete_service(self, service_id: str) -> bool:
+        try:
+            async with self._client_factory() as client:
+                resp = await client.delete(f"{self.base_url}/stepca/{service_id}")
+        except httpx.HTTPError as e:
+            logger.error("Sidecar control API unreachable deleting %s: %s", service_id, e)
+            return False
+        return resp.status_code == 200
 
 
 def get_sidecar_manager() -> SidecarManager:
-    # Settings only accepts "render" until CloudflareSidecarManager is
-    # implemented (app/config.py); select it here once it is.
+    if get_settings().SIDECAR_PROVIDER == "cloudflare":
+        return CloudflareSidecarManager()
     return RenderSidecarManager()
