@@ -84,6 +84,38 @@ export function parseInstance(value: string | undefined): InstanceSpec {
   return spec;
 }
 
+/**
+ * Cloudflare connects to containers over plain HTTP only ("Connecting to a
+ * container using HTTPS is not currently supported"; the hop is already
+ * private), so incoming https:// requests are rewritten to http:// with the
+ * same host, path and query. The edge Worker sends X-Forwarded-Proto: https,
+ * which uvicorn (--proxy-headers) uses, so the app still sees HTTPS.
+ */
+export function toContainerRequest(request: Request): Request {
+  const url = new URL(request.url);
+  if (url.protocol === "http:") return request;
+  url.protocol = "http:";
+  // Build the request explicitly: passing the old Request as the init object
+  // kept the https:// URL in workerd.
+  const hasBody = request.method !== "GET" && request.method !== "HEAD";
+  return new Request(url.toString(), {
+    method: request.method,
+    headers: request.headers,
+    body: hasBody ? request.body : null,
+    redirect: "manual",
+    // Required by Node (tests) for streamed bodies; ignored by workerd.
+    ...(hasBody ? { duplex: "half" } : {}),
+  } as RequestInit);
+}
+
+/**
+ * Container label holding the fingerprint. Cloudflare rejects label names
+ * longer than 16 bytes ("Label names cannot exceed 16 bytes"), found on the
+ * first real deploy; keep every label name short.
+ */
+export const FINGERPRINT_LABEL = "cx-fp";
+export const APP_LABEL = "app";
+
 /** Stable fingerprint of what the container was started with. */
 export async function fingerprint(image: string, instance: InstanceSpec, env: Record<string, string>): Promise<string> {
   const sorted = Object.keys(env).sort().map((k) => [k, env[k]]);
@@ -128,9 +160,9 @@ export class ContainerSupervisor {
     if (!this.container.running) return "none";
     const want = await this.fp;
     const info = await this.container.inspect();
-    if (info && info.labels?.["cyberx-fingerprint"] === want) return "none";
+    if (info && info.labels?.[FINGERPRINT_LABEL] === want) return "none";
     this.log("info", "portal container config changed; restarting", {
-      running: info?.labels?.["cyberx-fingerprint"] ?? "unknown", want,
+      running: info?.labels?.[FINGERPRINT_LABEL] ?? "unknown", want,
     });
     this.readyPromise = null;
     await this.container.destroy(new Error("configuration changed"));
@@ -165,7 +197,7 @@ export class ContainerSupervisor {
         env: this.opts.env,
         // Portal: SendGrid, Keycloak, OpenStack, DigitalOcean, R2, PlanetScale. Sidecars: none.
         enableInternet: this.opts.internet ?? true,
-        labels: { "cyberx-fingerprint": await this.fp, app: this.opts.app ?? "cyberx-portal" },
+        labels: { [FINGERPRINT_LABEL]: await this.fp, [APP_LABEL]: this.opts.app ?? "cyberx-portal" },
       });
       this.log("info", "container starting", { app: this.opts.app ?? "cyberx-portal" });
       this.container.monitor().then(
@@ -196,7 +228,13 @@ export class ContainerSupervisor {
   async fetch(request: Request): Promise<Response> {
     await this.ensureRunning();
     await this.armInactivity();
-    return this.container.getTcpPort(this.port).fetch(request);
+    const forwarded = toContainerRequest(request);
+    try {
+      return await this.container.getTcpPort(this.port).fetch(forwarded);
+    } catch (err) {
+      this.log("error", "forward to container failed", { url: forwarded.url, error: String(err) });
+      throw err;
+    }
   }
 }
 

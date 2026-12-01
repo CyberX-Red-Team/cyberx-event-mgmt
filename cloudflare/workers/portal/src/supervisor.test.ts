@@ -154,3 +154,33 @@ describe("fingerprint and env", () => {
     expect(env).toEqual({ SECRET_KEY: "s", GIT_COMMIT: "abc" });
   });
 });
+
+describe("container labels (Cloudflare: names <= 16 bytes)", () => {
+  it("every label the supervisor sets has a short enough name", async () => {
+    const c = new FakeContainer(0);
+    await base(c, { app: "cyberx-stepca" }).fetch(new Request("https://e/"));
+    const names = Object.keys(c.starts[0]!.labels ?? {});
+    expect(names.length).toBeGreaterThan(0);
+    for (const n of names) expect(new TextEncoder().encode(n).length).toBeLessThanOrEqual(16);
+  });
+});
+
+describe("requests to the container (Cloudflare: plain HTTP only)", () => {
+  it("rewrites https to http, keeping host, path, query, method, headers and body", async () => {
+    const { toContainerRequest } = await import("./supervisor");
+    const r = toContainerRequest(new Request("https://events.example.org/api/x?y=1", {
+      method: "POST", headers: { "X-Forwarded-Proto": "https", Cookie: "a=b" }, body: "payload",
+    }));
+    expect(r.url).toBe("http://events.example.org/api/x?y=1");
+    expect(r.method).toBe("POST");
+    expect(r.headers.get("X-Forwarded-Proto")).toBe("https");
+    expect(r.headers.get("Cookie")).toBe("a=b");
+    expect(await r.text()).toBe("payload");
+  });
+
+  it("the supervisor forwards http:// URLs to the container", async () => {
+    const c = new FakeContainer(0);
+    await base(c).fetch(new Request("https://events.example.org/dashboard"));
+    expect(c.forwarded).toEqual(["http://events.example.org/dashboard"]);
+  });
+});

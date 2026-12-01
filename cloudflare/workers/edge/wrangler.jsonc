@@ -24,7 +24,8 @@
       // "routes": [{ "pattern": "staging.events.cyberxredteam.org", "custom_domain": true }],
       "workers_dev": true,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
-      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-files-staging" }],
+      // The bucket Render staging uses (R2_BUCKET); it is the only file bucket in the account.
+      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-tools" }],
       "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 10, "period": 60 } }],
       "vars": { "MAINTENANCE_MODE": "false" }
     },
