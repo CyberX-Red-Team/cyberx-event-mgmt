@@ -612,7 +612,13 @@ Separate PR. Do staging first, then production about a week later.
 - [ ] `STAGING_DATABASE_URL` → PlanetScale staging **migrator** URL (reset/seed run DDL; default privileges keep the app role working after a reset). These workflows need no other change.
 
 **Traffic**
-- [ ] Uncomment the `routes` in `edge/wrangler.jsonc` for the env; deploy. Move DNS for `[staging.]events.cyberxredteam.org` to the Worker custom domain (remove the Render CNAME).
+- [ ] Move `[staging.]events.cyberxredteam.org` to the edge Worker, in this order (learned on the staging cutover, 2026-12-01):
+  1. Note the Render CNAME for rollback (staging: `cyberx-event-mgmt-staging.onrender.com`, production: `cyberx-event-mgmt-production.onrender.com`, both **DNS only**).
+  2. **Render → the service → Settings → Custom Domains → delete the hostname.** Render serves custom domains through its own Cloudflare for SaaS zone; that claim wins over our Worker custom domain even after the DNS record is gone (requests keep returning Render's `rndr-id` header and never reach the Worker).
+  3. Delete the DNS record. Check the name in full: `events` (production) and `staging.events` sit next to each other in the dashboard list, and production was deleted by mistake once.
+  4. `wrangler deploy --env <env>` in `workers/edge` (the route is already in the config). It fails with code 100117 while any DNS record for the hostname exists.
+  5. Expect about 1–2 minutes of TLS errors while the certificate is issued; then `/health` returns the Cloudflare portal's commit with no `rndr-id` header.
+  - Rollback: remove the Worker custom domain, re-add the CNAME (DNS only) and the Render custom domain.
 - [ ] SendGrid Event Webhook and the Keycloak plugin → webhooks Worker hostname (if not done in Phase 1).
 - [ ] Event VMs: cloud-init download links switch automatically with `DOWNLOAD_LINK_MODE=edge`. Links in VMs that are already running keep working until they expire.
 
