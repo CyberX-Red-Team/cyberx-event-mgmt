@@ -20,8 +20,8 @@
   "vars": { "MAINTENANCE_MODE": "false" },
   "env": {
     "staging": {
-      // Uncomment at staging cutover (the hostname is served by Render until then):
-      // "routes": [{ "pattern": "staging.events.cyberxredteam.org", "custom_domain": true }],
+      // Staging cutover: the edge Worker serves the staging hostname (Render staging retired).
+      "routes": [{ "pattern": "staging.events.cyberxredteam.org", "custom_domain": true }],
       "workers_dev": true,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
       // The bucket Render staging uses (R2_BUCKET); it is the only file bucket in the account.

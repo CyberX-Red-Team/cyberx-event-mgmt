@@ -83,8 +83,8 @@
         "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "5", "DB_POOL_RECYCLE_SECONDS": "1800",
         // TEST PHASE: Supabase's certificate isn't from a public CA; "verify-full" for PlanetScale.
         "DB_SSL_MODE": "require", "DB_APPLICATION_NAME": "cyberx-portal-staging",
-        // TEST PHASE: "edge" once staging.events.cyberxredteam.org points at the edge Worker.
-        "DOWNLOAD_LINK_MODE": "r2", "DOWNLOAD_BASE_URL": "https://staging.events.cyberxredteam.org",
+        // Downloads are served by the edge Worker from R2 (needs DOWNLOAD_SECRET on portal + edge).
+        "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://staging.events.cyberxredteam.org",
         "AGENT_TRUST_PROXY_HEADERS": "true",
         "SIDECAR_PROVIDER": "cloudflare", "GOTENBERG_URL": "http://gotenberg.cyberx.internal",
         "CLOUDFLARE_SIDECAR_URL": "http://sidecars.cyberx.internal"

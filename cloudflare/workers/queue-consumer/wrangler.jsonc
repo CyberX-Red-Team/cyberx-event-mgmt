@@ -28,14 +28,11 @@
   "env": {
     "staging": {
       "vars": {
-        "SENDGRID_SINK": "hyperdrive",
-        // Pre-cutover: the portal is still on Render. PORTAL_URL wins over the
-        // PORTAL binding below; at cutover, delete PORTAL_URL.
-        "PORTAL_URL": "https://staging.events.cyberxredteam.org"
+        "SENDGRID_SINK": "hyperdrive"
       },
       "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "450766cbdb1747668ce418a100edd20b" }],
-      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }]
-      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
+      // Staging cutover done: the portal runs on Cloudflare, reached through the service binding.
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
       "queues": {
         "consumers": [{
           "queue": "cyberx-webhook-events-staging", "max_batch_size": 10, "max_batch_timeout": 5,
