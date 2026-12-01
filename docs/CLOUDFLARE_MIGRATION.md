@@ -502,6 +502,35 @@ role, then an owner part as the migrator (table grants and default privileges).
 | `cyberx_app` | portal container, queue consumer (Hyperdrive) | `SELECT/INSERT/UPDATE/DELETE` + sequence usage; no DDL, no TRUNCATE; `statement_timeout=120s`, `idle_in_transaction_session_timeout=120s` |
 | `cyberx_readonly` | nightly backup, edge session checks, reporting | `SELECT` only, `default_transaction_read_only=on` |
 
+**Creating the roles on a branch (as done for staging, 2026-12-01):**
+
+```
+pscale role create cyberx <branch> cyberx_admin_tmp --inherited-roles postgres --ttl 3h
+pscale role create cyberx <branch> cyberx_migrator     # no inherited roles
+pscale role create cyberx <branch> cyberx_app          # no inherited roles
+pscale role create cyberx <branch> cyberx_readonly     # no inherited roles
+```
+
+* The name is only a dashboard label. The login is `pscale_api_<id>.<branchid>`,
+  and the role name inside Postgres is `pscale_api_<id>` (no suffix): pass that
+  as `APP_ROLE` / `MIGRATOR_ROLE` / `READONLY_ROLE`.
+* Never give `cyberx_app` or `cyberx_readonly` an inherited role:
+  `pg_write_all_data` or `postgres` would bypass the grants below.
+* The admin can't `ALTER ROLE … SET` on these roles: PlanetScale creates them
+  with its own account, so the admin has no ADMIN option (Postgres 16+). Pass
+  `APP_DATABASE_URL` and `READONLY_DATABASE_URL` too, and `apply_roles.sh` runs a
+  "self" part in which each role sets its own defaults.
+* Running `psql` from the `postgres:18` image: it has no CA bundle, so
+  `sslrootcert=system` fails. Mount one: `-v /etc/ssl/cert.pem:/host-ca.pem:ro -e SSL_CERT_FILE=/host-ca.pem`.
+* `max_connections` is **25** on the PS-DEV staging branch. Budget: portal 10
+  (pool 5 + overflow 5) + Hyperdrive (set `--origin-connection-limit 5`) + CI
+  migrations and backups. Check `main` again after creating its roles.
+
+Verified on the staging branch: the app role can insert and update but can't
+create, truncate or drop tables; the read-only role can select but can't write
+even with `default_transaction_read_only` turned off; tables the migrator
+creates later get the grants automatically.
+
 Default privileges mean tables that future migrations create are covered
 automatically. Tested on Postgres 18 with a non-superuser admin set up like
 PlanetScale's: the app role can write rows but can't create tables or
