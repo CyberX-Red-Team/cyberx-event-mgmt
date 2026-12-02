@@ -22,7 +22,7 @@
     "staging": {
       // Staging cutover: the edge Worker serves the staging hostname (Render staging retired).
       "routes": [{ "pattern": "staging.events.cyberxredteam.org", "custom_domain": true }],
-      "workers_dev": true,
+      "workers_dev": false,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
       // The bucket Render staging uses (R2_BUCKET); it is the only file bucket in the account.
       "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-tools" }],
@@ -32,8 +32,8 @@
     "production": {
       // Production cutover (Phase C): the edge Worker serves the production hostname.
       "routes": [{ "pattern": "events.cyberxredteam.org", "custom_domain": true }],
-      // workers.dev lets us test production before DNS moves (Phase C step B2).
-      "workers_dev": true,
+      // workers.dev was on only for testing before the DNS switch (Phase C step B2).
+      "workers_dev": false,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
       "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-tools" }],
       "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 10, "period": 60 } }],
