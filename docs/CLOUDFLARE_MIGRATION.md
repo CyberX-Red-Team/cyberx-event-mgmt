@@ -468,7 +468,7 @@ flowchart LR
 
 | Client | Path | Settings |
 |---|---|---|
-| Portal container | direct `:5432` | `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=5`, `DB_POOL_RECYCLE_SECONDS=1800`, `DB_SSL_MODE=verify-full`, `DB_APPLICATION_NAME=cyberx-portal-<env>` (set in `portal/wrangler.jsonc`) |
+| Portal container | direct `:5432` | `DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=3` (8 max; two containers overlapping in a deploy + Hyperdrive 5 stay under the 25-connection limit), `DB_POOL_RECYCLE_SECONDS=1800`, `DB_SSL_MODE=verify-full`, `DB_APPLICATION_NAME=cyberx-portal-<env>` (set in `portal/wrangler.jsonc`) |
 | If using PlanetScale's PgBouncer `:6432` | | transaction pooling only (`default_pool_size` 20, `max_client_conn` 100); add `DB_PGBOUNCER_MODE=true`. Temp tables, `LISTEN/NOTIFY`, session advisory locks and session-level `SET` don't work there; the app uses none of them. Run DDL and `pg_dump` over 5432. |
 | Queue consumer / edge | Hyperdrive | postgres.js `max: 5`, `fetch_types: false`. Hyperdrive does its own pooling. |
 | CI migrations | direct | migrator role, NullPool |
