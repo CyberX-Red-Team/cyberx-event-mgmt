@@ -60,6 +60,9 @@ SELECT set_config('cyberx.app_role', :'app_role', false),
 -- ===================== self part (run as app_role, then readonly_role) =========
 -- Any role may set its own session defaults; used when the admin lacks ADMIN on
 -- the role (PlanetScale API roles). Same values as the admin part.
+-- Re-runs: the read-only role already defaults to read-only transactions, which
+-- would refuse ALTER ROLE. Session-only; its grants still block writes.
+SET default_transaction_read_only = off;
 SELECT (current_user = :'app_role') AS self_is_app,
        (current_user = :'readonly_role') AS self_is_readonly \gset
 \if :self_is_app

@@ -73,7 +73,17 @@ def build_engine_options(settings, *, for_migrations: bool = False) -> tuple[str
             connect_args["ssl"] = _ssl_arg(mode, settings.DB_SSL_ROOT_CERT or url_root_cert or "")
             # libpq's sslnegotiation=direct (TLS without the SSLRequest round trip,
             # as in PlanetScale's connection strings) is asyncpg's direct_tls.
-            if (url_negotiation or "").lower() == "direct":
+            # Postgres 17+ requires ALPN "postgresql" on a direct TLS connection
+            # and closes it otherwise; libpq sends it, asyncpg doesn't, so set it
+            # on the context (building one for allow/prefer/require).
+            if (url_negotiation or "").lower() == "direct" and connect_args["ssl"] is not False:
+                ctx = connect_args["ssl"]
+                if not isinstance(ctx, ssl_lib.SSLContext):
+                    ctx = ssl_lib.create_default_context()
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl_lib.CERT_NONE
+                ctx.set_alpn_protocols(["postgresql"])
+                connect_args["ssl"] = ctx
                 connect_args["direct_tls"] = True
 
         if settings.DB_PGBOUNCER_MODE:
