@@ -26,9 +26,8 @@
       // Reaches the portal Worker directly (deploy the portal first: a binding to a Worker that
       // doesn't exist yet fails the deploy).
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
-      // Stays "false" until Phase C step B7, after Render production is suspended: both
-      // schedulers running would run every job twice against the same database.
-      "vars": { "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+      // On since Phase C step B7 (Render production suspended; the portal runs SCHEDULER_MODE=external).
+      "vars": { "SCHEDULER_ENABLED": "true", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
     }
   }
 }

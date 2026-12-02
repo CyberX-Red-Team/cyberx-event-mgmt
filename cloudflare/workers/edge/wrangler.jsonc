@@ -30,8 +30,8 @@
       "vars": { "MAINTENANCE_MODE": "false" }
     },
     "production": {
-      // Phase C step B5 adds the custom domain (see docs/CLOUDFLARE_MIGRATION.md, "Phase C runbook"):
-      // "routes": [{ "pattern": "events.cyberxredteam.org", "custom_domain": true }],
+      // Production cutover (Phase C): the edge Worker serves the production hostname.
+      "routes": [{ "pattern": "events.cyberxredteam.org", "custom_domain": true }],
       // workers.dev lets us test production before DNS moves (Phase C step B2).
       "workers_dev": true,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
