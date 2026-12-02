@@ -55,6 +55,42 @@ def test_planetscale_connection_string():
     assert {"sslmode", "sslrootcert", "sslnegotiation"}.isdisjoint(ca)
 
 
+class _RecordingContext(ssl.SSLContext):
+    """SSLContext that remembers the ALPN protocols set on it (no getter exists)."""
+    alpn = None
+
+    def set_alpn_protocols(self, protocols):
+        self.alpn = list(protocols)
+        super().set_alpn_protocols(protocols)
+
+
+def _recording_default_context(monkeypatch):
+    def factory(*args, **kwargs):
+        ctx = _RecordingContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_default_certs()
+        return ctx
+    monkeypatch.setattr("app.db_engine.ssl_lib.create_default_context", factory)
+
+
+@pytest.mark.parametrize("sslmode", ["verify-full", "require"])
+def test_direct_tls_sets_postgresql_alpn(monkeypatch, sslmode):
+    """Postgres 17+ closes a direct TLS connection without ALPN "postgresql" (staging, 2026-12-02)."""
+    _recording_default_context(monkeypatch)
+    _, kw = build_engine_options(_settings(
+        f"postgresql://u:p@h:5432/db?sslmode={sslmode}&sslrootcert=system&sslnegotiation=direct"
+    ))
+    ca = kw["connect_args"]
+    assert ca["direct_tls"] is True
+    assert isinstance(ca["ssl"], ssl.SSLContext) and ca["ssl"].alpn == ["postgresql"]
+    assert ca["ssl"].check_hostname is (sslmode == "verify-full")
+
+
+def test_no_alpn_without_direct_tls(monkeypatch):
+    _recording_default_context(monkeypatch)
+    _, kw = build_engine_options(_settings("postgresql://u:p@h:5432/db?sslmode=verify-full"))
+    assert "direct_tls" not in kw["connect_args"] and kw["connect_args"]["ssl"].alpn is None
+
+
 def test_setting_overrides_url_sslmode():
     _, kw = build_engine_options(_settings("postgresql://u:p@h/db?sslmode=require", DB_SSL_MODE="verify-full"))
     assert isinstance(kw["connect_args"]["ssl"], ssl.SSLContext)
@@ -92,11 +128,15 @@ def test_sqlite_url_untouched():
 
 # ------------------------------------------------------------------ sidecars
 
-def test_sidecar_factory_returns_render():
-    """Settings rejects SIDECAR_PROVIDER=cloudflare until it is implemented (test_review_fixes)."""
-    from app.services.sidecar_manager import RenderSidecarManager, get_sidecar_manager
+def test_sidecar_factory(monkeypatch):
+    from app.config import get_settings
+    from app.services.sidecar_manager import (
+        CloudflareSidecarManager, RenderSidecarManager, get_sidecar_manager,
+    )
 
     assert isinstance(get_sidecar_manager(), RenderSidecarManager)
+    monkeypatch.setattr(get_settings(), "SIDECAR_PROVIDER", "cloudflare")
+    assert isinstance(get_sidecar_manager(), CloudflareSidecarManager)
 
 
 async def test_render_sidecar_delegates():
@@ -128,13 +168,6 @@ async def test_stepca_uses_sidecar_manager(monkeypatch):
     svc.sidecars.get_service_status = AsyncMock(return_value="running")
     chain = MagicMock(render_service_id="srv-9")
     assert await svc.get_instance_status(chain) == "running"
-
-
-async def test_cloudflare_sidecar_is_a_stub():
-    from app.services.sidecar_manager import CloudflareSidecarManager
-
-    with pytest.raises(NotImplementedError):
-        await CloudflareSidecarManager().start_gotenberg()
 
 
 # ----------------------------------------------------------- edge downloads

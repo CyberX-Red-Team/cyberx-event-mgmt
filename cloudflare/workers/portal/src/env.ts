@@ -42,6 +42,8 @@ export const CONTAINER_ENV_KEYS = [
   "RUN_MIGRATIONS_ON_START", // docker-entrypoint.sh: run alembic before uvicorn
   "FORWARDED_ALLOW_IPS", // docker-entrypoint.sh: uvicorn --forwarded-allow-ips
   "GIT_COMMIT", // `wrangler deploy --var GIT_COMMIT:<sha>`, reported by /health
+  // read directly with os.getenv, not through Settings:
+  "STAGING_STUB_EXTERNALS", // app/utils/external_stubs.py: stubs destructive external calls on staging
 ] as const;
 
 export type ContainerEnvVars = Partial<Record<(typeof CONTAINER_ENV_KEYS)[number], string>>;

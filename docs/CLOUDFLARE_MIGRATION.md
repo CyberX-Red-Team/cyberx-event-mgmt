@@ -273,8 +273,7 @@ Follow-up: the admin "Scheduler" page reads only the `web-service` row. Add the 
 
 1. Provision PlanetScale (see [Database](#database-planetscale-postgres)), create roles, run `scripts/db/apply_roles.sh`.
 2. Deploy staging via `deploy-cloudflare-staging.yml`; test through the `workers.dev` edge URL.
-3. Implement `CloudflareSidecarManager` (Gotenberg and step-ca containers). **Until then, CPE PDF generation and step-ca don't work on the Cloudflare
-   staging portal**: Render's private network isn't reachable from Cloudflare.
+3. Sidecars are implemented (see [Sidecars](#sidecars)); verify CPE issuance and one step-ca chain on the first staging deploy.
 4. Cutover (separate PR), following the [checklist](#cutover-checklist).
 
 Rollback: switch the edge Worker's route off (or set DNS back to Render),
@@ -333,25 +332,79 @@ runtime, and the 1-minute keep-alive brings the container back.
 
 ## Sidecars
 
-`SidecarManager` (`app/services/sidecar_manager.py`) abstracts
-start/stop/create/status/delete. `RenderSidecarManager` wraps the unchanged
-`RenderServiceManager`; `stepca_service.py` and `admin_cpe.py` use the
-interface. Phase 3 plan for `CloudflareSidecarManager`:
+Implemented in the portal Worker (`cloudflare/workers/portal/src/sidecars.ts`,
+`index.ts`) and `CloudflareSidecarManager` (`backend/app/services/sidecar_manager.py`).
+Render keeps using `RenderSidecarManager`; only the Cloudflare portal config sets
+`SIDECAR_PROVIDER=cloudflare`.
 
-* A sidecar control Worker owns `GotenbergContainer` (one named instance,
-  inactivity timeout about 5 min) and `StepCAContainer` (named
-  `stepca-<chain id>`; CA material passed per instance through the `env`
-  option of `ctx.container.start()`). Both use the same supervisor pattern as
-  the portal. Calls are authenticated with `INTERNAL_API_SECRET`.
-* The portal container reaches them without the public internet through
-  outbound interception: the portal Durable Object registers
-  `ctx.container.interceptOutboundHttp("gotenberg.internal", handler)`, where
-  the handler is a `WorkerEntrypoint` with a binding to the sidecar
-  namespace. The hostname needn't exist in DNS. Intercepts must be
-  re-registered each time the container starts, and need a compatibility date
-  of 2025-11-17 or later. There is no direct container-to-container
-  networking.
-* `ca_chains.render_service_id` keeps its name and holds the platform's id.
+```
+portal container --http://gotenberg.cyberx.internal-------------+
+                 --http://cyberx-stepca-<x>.cyberx.internal-----+  outbound interception
+                 --http://sidecars.cyberx.internal (control)----+  (same machine, not the internet)
+                                       v
+                        SidecarRouter (WorkerEntrypoint)
+                         |- GotenbergContainer   one instance, basic, sleeps after 10 idle min
+                         |- StepCAContainer      one per CA chain, lite, sleeps after 30 idle min
+                         '- control API          create / status / stop / delete a step-ca
+```
+
+* The portal Durable Object registers `*.cyberx.internal` with
+  `ctx.container.interceptOutboundHttp()` before every start (intercepts
+  reset with each start). Default port 80 only, so sidecar URLs have no port.
+* Sidecar containers start on first request, wait for `/health`, and have
+  **no internet access** (`enableInternet: false`).
+* **step-ca** only speaks HTTPS. It listens on 10000 (the app derives the JWT
+  audience port from a portless URL as 10000), and a `socat` relay inside the
+  image (started only when `STEPCA_PLAIN_PROXY_PORT` is set, i.e. never on
+  Render) turns the Worker's plain HTTP into TLS on localhost. Verified
+  locally: the app's `sign_certificate()` signed a certificate through the
+  relay with a throwaway CA.
+* step-ca's CA material arrives once through the control API and is kept in
+  that chain's Durable Object storage (encrypted at rest), as Render kept it
+  in service env vars. New material restarts the container.
+* `ca_chains.render_service_id` keeps its name and holds `cyberx-stepca-<slug>`.
+
+**Not yet verified:** interception itself (it only exists on Cloudflare's
+runtime). First staging deploy of the portal: issue one CPE certificate and
+initialize/sign with one test CA chain.
+
+## Amazon SES (planned, before the next event)
+
+Status 2026-11-30: planning only; nothing created in AWS yet. Guidance level
+for AWS work is **high** (explain each step, flag trade-offs).
+
+What we know (read-only checks, 2026-11-30):
+
+| Item | State |
+|---|---|
+| AWS project | 066523631965, **paid** plan, selected Region **us-east-2** (confirmed) |
+| SES in us-east-2 | Sandbox (verified recipients only; 200/day, 1/s), sending enabled, healthy, no production-access request yet |
+| SES identities | none |
+| Account suppression list | on for bounces and complaints (keep it) |
+| DNS for `cyberxredteam.org` | Cloudflare, so SES records are added in the Cloudflare dashboard, not Route 53 |
+
+Proposed (to confirm before the first change):
+
+| Setting | Proposal |
+|---|---|
+| Domain identity | `cyberxredteam.org` (Easy DKIM: 3 CNAMEs; coexists with SendGrid's records) |
+| Custom MAIL FROM | `bounce.cyberxredteam.org` (1 MX + 1 SPF TXT; check the name is free in Cloudflare) |
+| DMARC | add `_dmarc` only if none exists |
+| From address | same as SendGrid today (`noreply@cyberxredteam.org` per the examples); consider a monitored `events@` |
+
+Order of work:
+1. Create the domain identity; add all DNS records in Cloudflare in one batch;
+   wait for DKIM and MAIL FROM `SUCCESS` and `VerifiedForSendingStatus: true`.
+2. Request production access (explicit consent first; opens an AWS review,
+   usually answered within a day). Start early.
+3. App branch: an `EmailProvider` interface (SendGrid / SES) selected by a
+   setting; SES events via a configuration set to SNS (HTTPS) into the
+   existing webhooks Worker (SNS signature check), queue and consumer, mapped
+   onto the same `email_status` rules.
+4. Credentials for the app (runs outside AWS): least-privilege access key
+   limited to `ses:SendEmail` on the identity with a `ses:FromAddress`
+   condition, stored as a secret and rotated; IAM Roles Anywhere is the
+   heavier, keyless alternative. Decide at step 4.
 
 ## Outbound email design (later phase)
 
@@ -449,6 +502,35 @@ role, then an owner part as the migrator (table grants and default privileges).
 | `cyberx_app` | portal container, queue consumer (Hyperdrive) | `SELECT/INSERT/UPDATE/DELETE` + sequence usage; no DDL, no TRUNCATE; `statement_timeout=120s`, `idle_in_transaction_session_timeout=120s` |
 | `cyberx_readonly` | nightly backup, edge session checks, reporting | `SELECT` only, `default_transaction_read_only=on` |
 
+**Creating the roles on a branch (as done for staging, 2026-12-01):**
+
+```
+pscale role create cyberx <branch> cyberx_admin_tmp --inherited-roles postgres --ttl 3h
+pscale role create cyberx <branch> cyberx_migrator     # no inherited roles
+pscale role create cyberx <branch> cyberx_app          # no inherited roles
+pscale role create cyberx <branch> cyberx_readonly     # no inherited roles
+```
+
+* The name is only a dashboard label. The login is `pscale_api_<id>.<branchid>`,
+  and the role name inside Postgres is `pscale_api_<id>` (no suffix): pass that
+  as `APP_ROLE` / `MIGRATOR_ROLE` / `READONLY_ROLE`.
+* Never give `cyberx_app` or `cyberx_readonly` an inherited role:
+  `pg_write_all_data` or `postgres` would bypass the grants below.
+* The admin can't `ALTER ROLE … SET` on these roles: PlanetScale creates them
+  with its own account, so the admin has no ADMIN option (Postgres 16+). Pass
+  `APP_DATABASE_URL` and `READONLY_DATABASE_URL` too, and `apply_roles.sh` runs a
+  "self" part in which each role sets its own defaults.
+* Running `psql` from the `postgres:18` image: it has no CA bundle, so
+  `sslrootcert=system` fails. Mount one: `-v /etc/ssl/cert.pem:/host-ca.pem:ro -e SSL_CERT_FILE=/host-ca.pem`.
+* `max_connections` is **25** on the PS-DEV staging branch. Budget: portal 10
+  (pool 5 + overflow 5) + Hyperdrive (set `--origin-connection-limit 5`) + CI
+  migrations and backups. Check `main` again after creating its roles.
+
+Verified on the staging branch: the app role can insert and update but can't
+create, truncate or drop tables; the read-only role can select but can't write
+even with `default_transaction_read_only` turned off; tables the migrator
+creates later get the grants automatically.
+
 Default privileges mean tables that future migrations create are covered
 automatically. Tested on Postgres 18 with a non-superuser admin set up like
 PlanetScale's: the app role can write rows but can't create tables or
@@ -479,7 +561,7 @@ WAL is kept as long as the oldest backup. Configure:
    API token scoped to it only). R2 lifecycle rule: delete `*/nightly/` after 35
    days (lifecycle rules can be scoped by prefix). About 30 MB × 35 ≈ 1 GB,
    within R2's free 10 GB-month.
-4. **Restore drill** once before cutover and once a year: restore a backup to a new branch, run the
+4. **Restore drill** once before cutover (done on staging 2026-12-02: ~2 minutes) and once a year: restore a backup to a new branch, run the
    steps below, and time them.
 
 ### Restore runbook
@@ -488,10 +570,19 @@ A PlanetScale backup restores to a **new branch**. Roles and object ownership
 carry over, but **role passwords are reset**. Whether extensions carry over
 isn't documented; the app uses none.
 
-1. Restore the backup to a new branch (e.g. `restore-YYYYMMDD`).
-2. On the new branch, reset the passwords for `cyberx_app`, `cyberx_migrator` and `cyberx_readonly` (dashboard).
-3. `ADMIN_DATABASE_URL=… MIGRATOR_DATABASE_URL=… scripts/db/apply_roles.sh` (use the new passwords; role names carry the new branch's `.<branchid>` suffix, so pass `APP_ROLE` etc. if they changed).
-4. Check: `select version_num from alembic_version;` and row counts for `users`, `event_participations` and `email_events`.
+Drilled on staging 2026-12-02 (point-in-time restore to a minute 25 minutes
+earlier): **about 2 minutes end to end** (restore 72 s, roles 2 s, checks 10 s) for a 31 MB database.
+
+1. Restore to a new branch: `pscale branch create cyberx restore-YYYYMMDD --from <branch> --restore-point <UTC time>`
+   (point in time, at least 5 minutes ago), or `--restore <backup id>`. It comes up as a **production**
+   branch on PS-10 single node (weekly maintenance window; resize down if it stays).
+2. **Delete every `cyberx_admin_tmp*` role on the new branch** (`pscale role list`, then `pscale role delete … --force`).
+   A restore brings roles back **without their expiry**, so a temporary admin would live forever.
+3. Reset the passwords: `pscale role reset cyberx <new branch> <role id> --force` for `cyberx_app`,
+   `cyberx_migrator` and `cyberx_readonly`. Logins keep the same `pscale_api_<id>` name with the new branch's suffix.
+   Grants, default privileges and role settings survive the restore: **`apply_roles.sh` is not needed** (verified).
+4. Check: `select version_num from alembic_version;`, row counts per table, and the newest
+   `scheduler_status.last_heartbeat` (should be just before the restore point).
 5. Repoint the apps. `wrangler secret put DATABASE_URL --env production` (portal Worker), update both Hyperdrive configs
    (`wrangler hyperdrive update <id> --connection-string=…`), and update the GitHub secrets
    `PLANETSCALE_MIGRATION_DATABASE_URL` and `BACKUP_DATABASE_URL`. Then redeploy the portal so the container restarts.
@@ -559,7 +650,13 @@ Separate PR. Do staging first, then production about a week later.
 - [ ] `STAGING_DATABASE_URL` → PlanetScale staging **migrator** URL (reset/seed run DDL; default privileges keep the app role working after a reset). These workflows need no other change.
 
 **Traffic**
-- [ ] Uncomment the `routes` in `edge/wrangler.jsonc` for the env; deploy. Move DNS for `[staging.]events.cyberxredteam.org` to the Worker custom domain (remove the Render CNAME).
+- [ ] Move `[staging.]events.cyberxredteam.org` to the edge Worker, in this order (learned on the staging cutover, 2026-12-01):
+  1. Note the Render CNAME for rollback (staging: `cyberx-event-mgmt-staging.onrender.com`, production: `cyberx-event-mgmt-production.onrender.com`, both **DNS only**).
+  2. **Render → the service → Settings → Custom Domains → delete the hostname.** Render serves custom domains through its own Cloudflare for SaaS zone; that claim wins over our Worker custom domain even after the DNS record is gone (requests keep returning Render's `rndr-id` header and never reach the Worker).
+  3. Delete the DNS record. Check the name in full: `events` (production) and `staging.events` sit next to each other in the dashboard list, and production was deleted by mistake once.
+  4. `wrangler deploy --env <env>` in `workers/edge` (the route is already in the config). It fails with code 100117 while any DNS record for the hostname exists.
+  5. Expect about 1–2 minutes of TLS errors while the certificate is issued; then `/health` returns the Cloudflare portal's commit with no `rndr-id` header.
+  - Rollback: remove the Worker custom domain, re-add the CNAME (DNS only) and the Render custom domain.
 - [ ] SendGrid Event Webhook and the Keycloak plugin → webhooks Worker hostname (if not done in Phase 1).
 - [ ] Event VMs: cloud-init download links switch automatically with `DOWNLOAD_LINK_MODE=edge`. Links in VMs that are already running keep working until they expire.
 
@@ -578,6 +675,9 @@ Separate PR. Do staging first, then production about a week later.
 
 **Scheduler**
 - [ ] `SCHEDULER_MODE=external` on the portal **and** `SCHEDULER_ENABLED=true` on cron, together.
+
+**Service bindings (Phase 3 cutover)**
+- [ ] Once `cyberx-portal-<env>` exists, add the `PORTAL` service binding back to the queue consumer and cron Worker configs (commented in their `wrangler.jsonc`), and delete `PORTAL_URL` there. A binding to a Worker that doesn't exist yet makes the deploy fail, so they stay commented until then.
 
 ---
 

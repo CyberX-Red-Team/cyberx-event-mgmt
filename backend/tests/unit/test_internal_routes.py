@@ -7,6 +7,7 @@ import pytest
 
 from app.api.routes import internal
 from app.config import get_settings
+from app.models.scheduler_status import SchedulerStatus  # registers the table
 from app.tasks.registry import JOBS
 
 SECRET = "internal-test-secret"
@@ -170,3 +171,33 @@ async def test_apscheduler_mode_registers_all_jobs(monkeypatch):
         assert set(JOBS) - {"instance_full_sync"} <= ids
     finally:
         await sched_mod.stop_scheduler()
+
+
+@pytest.mark.asyncio
+async def test_record_run_keeps_every_job(async_engine, monkeypatch):
+    """Each job's status survives other jobs recording (no lost updates).
+
+    On Postgres (TEST_DATABASE_URL) the runs are recorded concurrently, as the
+    cron Worker does; the row lock keeps every entry. SQLite runs them in turn.
+    """
+    import app.database as database
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    monkeypatch.setattr(database, "AsyncSessionLocal", factory)
+    names = sorted(JOBS)
+
+    if async_engine.dialect.name == "postgresql":
+        await asyncio.gather(*(internal._record_run(n, True, 1, None) for n in names))
+    else:
+        for n in names:
+            await internal._record_run(n, True, 1, None)
+    await internal._record_run(names[0], False, 2, "boom")  # update in place
+
+    async with factory() as s:
+        row = (await s.execute(select(SchedulerStatus).where(
+            SchedulerStatus.service_name == internal.EXTERNAL_STATUS_SERVICE))).scalar_one()
+    by_id = {j["id"]: j for j in row.jobs}
+    assert sorted(by_id) == names
+    assert by_id[names[0]]["ok"] is False and by_id[names[0]]["error"] == "boom"

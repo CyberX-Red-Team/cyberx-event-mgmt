@@ -31,21 +31,11 @@ def test_scheduler_mode_typo_fails_at_startup(value):
 
 # -------------------------------------------------------- #8 SIDECAR_PROVIDER
 
-def test_sidecar_provider_cloudflare_refused_until_implemented():
-    with pytest.raises(ValidationError, match="not implemented"):
-        _settings(SIDECAR_PROVIDER="cloudflare")
+def test_sidecar_provider_validated():
+    assert _settings(SIDECAR_PROVIDER="cloudflare").SIDECAR_PROVIDER == "cloudflare"
+    assert _settings(SIDECAR_PROVIDER=" Render ").SIDECAR_PROVIDER == "render"
     with pytest.raises(ValidationError):
         _settings(SIDECAR_PROVIDER="rendr")
-    assert _settings(SIDECAR_PROVIDER=" Render ").SIDECAR_PROVIDER == "render"
-
-
-async def test_cloudflare_stub_never_reports_fake_success():
-    from app.services.sidecar_manager import CloudflareSidecarManager
-
-    mgr = CloudflareSidecarManager()
-    for call in (mgr.stop_gotenberg(), mgr.stop_service("x")):
-        with pytest.raises(NotImplementedError):
-            await call
 
 
 # ------------------------------------------------ #4 jobs that swallow errors
@@ -103,6 +93,23 @@ def test_container_env_keys_cover_every_setting():
     block = src.split("CONTAINER_ENV_KEYS = [", 1)[1].split("] as const", 1)[0]
     keys = set(re.findall(r'"([A-Z][A-Z0-9_]*)"', block))
     fields = set(Settings.model_fields)
-    container_only = {"RUN_MIGRATIONS_ON_START", "GIT_COMMIT", "FORWARDED_ALLOW_IPS"}
+    container_only = {"RUN_MIGRATIONS_ON_START", "GIT_COMMIT", "FORWARDED_ALLOW_IPS", "STAGING_STUB_EXTERNALS"}
     assert fields - keys == set(), f"settings missing from CONTAINER_ENV_KEYS: {sorted(fields - keys)}"
     assert keys - fields - container_only == set(), f"unknown keys: {sorted(keys - fields - container_only)}"
+
+
+def test_direct_env_reads_reach_the_container():
+    """Variables the app reads with os.getenv/os.environ (not via Settings) must also
+    be passed through by the portal Worker, or they silently vanish on Cloudflare."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    src = (root.parent / "cloudflare" / "workers" / "portal" / "src" / "env.ts").read_text()
+    keys = set(re.findall(r'"([A-Z][A-Z0-9_]*)"', src.split("CONTAINER_ENV_KEYS = [", 1)[1].split("] as const", 1)[0]))
+    direct = set()
+    for py in (root / "app").rglob("*.py"):
+        direct |= set(re.findall(r'os\.(?:getenv|environ\.get)\(\s*["\']([A-Z][A-Z0-9_]*)["\']', py.read_text()))
+    platform_set = {"RENDER_GIT_COMMIT"}  # set by Render itself; GIT_COMMIT is the Cloudflare equivalent
+    missing = direct - keys - platform_set
+    assert not missing, f"read via os.getenv but not passed to the container: {sorted(missing)}"

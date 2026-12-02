@@ -10,12 +10,16 @@
 -- PlanetScale carry a branch suffix (e.g. cyberx_app.<branchid>); pass the role
 -- name as it appears in pg_roles.
 --
--- Two parts, because PlanetScale's default `postgres` role is NOT a superuser:
--- it can't GRANT on, or set default privileges for, objects it doesn't own.
+-- Three parts, because PlanetScale's default `postgres` role is NOT a superuser:
+-- it can't GRANT on, or set default privileges for, objects it doesn't own, and
+-- it can't change settings of roles PlanetScale created (no ADMIN option).
 --
---   admin part  (run as the default role): schema/database grants, role settings
+--   admin part  (run as the default role): schema/database grants (and role
+--               settings when it has ADMIN on the roles)
 --   owner part  (run as the migrator, which owns every table): table/sequence
 --               grants and default privileges for future migrations
+--   self part   (run as the app role, then the read-only role): each sets its
+--               own session defaults
 --
 -- Use scripts/db/apply_roles.sh, which runs both in the right order:
 --   ADMIN_DATABASE_URL=... MIGRATOR_DATABASE_URL=... scripts/db/apply_roles.sh
@@ -52,7 +56,27 @@ SELECT set_config('cyberx.app_role', :'app_role', false),
        set_config('cyberx.migrator_role', :'migrator_role', false),
        set_config('cyberx.readonly_role', :'readonly_role', false);
 
-\if :{?as_owner}
+\if :{?as_self}
+-- ===================== self part (run as app_role, then readonly_role) =========
+-- Any role may set its own session defaults; used when the admin lacks ADMIN on
+-- the role (PlanetScale API roles). Same values as the admin part.
+-- Re-runs: the read-only role already defaults to read-only transactions, which
+-- would refuse ALTER ROLE. Session-only; its grants still block writes.
+SET default_transaction_read_only = off;
+SELECT (current_user = :'app_role') AS self_is_app,
+       (current_user = :'readonly_role') AS self_is_readonly \gset
+\if :self_is_app
+ALTER ROLE CURRENT_USER SET statement_timeout = '120s';
+ALTER ROLE CURRENT_USER SET idle_in_transaction_session_timeout = '120s';
+\elif :self_is_readonly
+ALTER ROLE CURRENT_USER SET default_transaction_read_only = on;
+\else
+  \echo 'roles.sql: the self part must run as' :app_role 'or' :readonly_role '(connected as' :USER ')'
+  SELECT 1/0 AS must_run_as_app_or_readonly;
+\endif
+\echo 'roles.sql (self part): role settings applied for' :USER
+
+\elif :{?as_owner}
 -- ===================== owner part (run as migrator_role) =====================
 SELECT (current_user = :'migrator_role') AS is_migrator \gset
 \if :is_migrator
@@ -114,12 +138,28 @@ BEGIN
 END $$;
 \endif
 
--- Sane per-role limits (tune after observing Insights). Requires the admin to
--- have ADMIN on these roles (Postgres 16+ CREATEROLE rules).
-ALTER ROLE :"app_role" SET statement_timeout = '120s';
-ALTER ROLE :"app_role" SET idle_in_transaction_session_timeout = '120s';
-ALTER ROLE :"readonly_role" SET default_transaction_read_only = on;
+-- Per-role limits (tune after observing Insights). Postgres 16+ only lets the
+-- admin set these when it holds ADMIN on the role. PlanetScale creates API roles
+-- with its own internal account, so the admin usually doesn't; the self part
+-- below (each role setting its own defaults) covers that case.
+DO $$
+DECLARE r text;
+BEGIN
+  FOREACH r IN ARRAY ARRAY[current_setting('cyberx.app_role'), current_setting('cyberx.readonly_role')] LOOP
+    IF NOT pg_has_role(current_user, r, 'MEMBER WITH ADMIN OPTION')
+       AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+      RAISE NOTICE 'roles.sql: no ADMIN option on %, leaving its settings to the self part', r;
+      CONTINUE;
+    END IF;
+    IF r = current_setting('cyberx.app_role') THEN
+      EXECUTE format('ALTER ROLE %I SET statement_timeout = %L', r, '120s');
+      EXECUTE format('ALTER ROLE %I SET idle_in_transaction_session_timeout = %L', r, '120s');
+    ELSE
+      EXECUTE format('ALTER ROLE %I SET default_transaction_read_only = on', r);
+    END IF;
+  END LOOP;
+END $$;
 COMMIT;
-\echo 'roles.sql (admin part): schema/database grants and role settings applied'
+\echo 'roles.sql (admin part): schema/database grants applied'
 \endif
 

@@ -99,12 +99,24 @@ async def _record_run(name: str, ok: bool, duration_ms: int, error: str | None) 
     now = datetime.now(timezone.utc)
     try:
         async with AsyncSessionLocal() as session:
+            # Jobs finish concurrently (the cron Worker fires several per minute),
+            # and each rewrites the whole jobs list. Create the row race-free, then
+            # lock it so one job's update can't overwrite another's (lost update).
+            if session.bind.dialect.name == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert as dialect_insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert as dialect_insert
+            await session.execute(
+                dialect_insert(SchedulerStatus)
+                .values(service_name=EXTERNAL_STATUS_SERVICE, is_running=True, jobs=[],
+                        last_heartbeat=now, updated_at=now)
+                .on_conflict_do_nothing(index_elements=["service_name"])
+            )
             row = (await session.execute(
-                select(SchedulerStatus).where(SchedulerStatus.service_name == EXTERNAL_STATUS_SERVICE)
-            )).scalar_one_or_none()
-            if row is None:
-                row = SchedulerStatus(service_name=EXTERNAL_STATUS_SERVICE, is_running=True, jobs=[])
-                session.add(row)
+                select(SchedulerStatus)
+                .where(SchedulerStatus.service_name == EXTERNAL_STATUS_SERVICE)
+                .with_for_update()
+            )).scalar_one()
             jobs = [j for j in (row.jobs or []) if j.get("id") != name]
             jobs.append({
                 "id": name,

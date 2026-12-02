@@ -4,3 +4,9 @@ export declare class DurableObject<Env = unknown> {
   env: Env;
   constructor(ctx: DurableObjectState, env: Env);
 }
+export declare class WorkerEntrypoint<Env = unknown> {
+  ctx: ExecutionContext;
+  env: Env;
+  constructor(ctx: ExecutionContext, env: Env);
+  fetch?(request: Request): Response | Promise<Response>;
+}

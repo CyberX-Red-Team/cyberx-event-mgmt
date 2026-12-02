@@ -2,11 +2,12 @@ FROM smallstep/step-ca:latest
 
 USER root
 
+# socat: plain-HTTP relay used only on Cloudflare (STEPCA_PLAIN_PROXY_PORT; see stepca-entrypoint.sh).
 # Strip Linux capabilities from step-ca binary — Render's container runtime
 # blocks execution of capability-enhanced binaries (causes "Operation not permitted").
 # The step CLI works fine because only step-ca has caps set (cap_net_bind_service).
 # We listen on :9000 (>1024) so binding to privileged ports isn't needed.
-RUN apk add --no-cache libcap jq 2>/dev/null || true; \
+RUN apk add --no-cache libcap jq socat 2>/dev/null || true; \
     setcap -r /usr/local/bin/step-ca 2>/dev/null || true
 
 COPY stepca-entrypoint.sh /entrypoint.sh

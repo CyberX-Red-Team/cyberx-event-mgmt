@@ -16,14 +16,15 @@
     "staging": {
       "triggers": { "crons": ["* * * * *"] },
       "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
+      // Staging cutover done: the portal runs on Cloudflare, reached through the service binding.
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
-      // PORTAL_URL wins over the binding: Render until cutover, then delete it.
-      "vars": { "PORTAL_URL": "https://staging.events.cyberxredteam.org", "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+      "vars": { "SCHEDULER_ENABLED": "true", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
     },
     "production": {
       "triggers": { "crons": ["* * * * *"] },
       "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
-      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
+      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }]
+      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
       // PORTAL_URL wins over the binding: Render until cutover, then delete it.
       "vars": { "PORTAL_URL": "https://events.cyberxredteam.org", "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
     }
