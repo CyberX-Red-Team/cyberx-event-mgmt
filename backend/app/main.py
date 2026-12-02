@@ -1,4 +1,5 @@
 """FastAPI application entry point."""
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.config import get_settings
 from app.middleware.csrf import CSRFMiddleware
@@ -344,8 +346,48 @@ async def health_check():
     return {
         "status": "healthy",
         "version": VERSION,
-        "commit": (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT", ""))[:7],
+        # "unknown" rather than "": a deploy that forgot GIT_COMMIT should be obvious.
+        "commit": (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "unknown")[:7],
+        # Reported, not enforced: /health stays 200 so a database blip (e.g. the
+        # weekly PlanetScale maintenance restart) doesn't stop the container from
+        # being marked ready. Use /health/ready to fail on it.
+        "database": await _database_status(),
     }
+
+
+# A public endpoint must not turn into a database load generator: reuse the
+# last answer for a few seconds.
+_DB_STATUS_TTL_SECONDS = 5.0
+_DB_STATUS_TIMEOUT_SECONDS = 2.0
+_db_status_cache: tuple[float, str] | None = None
+
+
+async def _database_status() -> str:
+    """"ok" or "unreachable" (SELECT 1 within 2 s), cached for 5 s."""
+    global _db_status_cache
+    now = asyncio.get_running_loop().time()
+    if _db_status_cache and now - _db_status_cache[0] < _DB_STATUS_TTL_SECONDS:
+        return _db_status_cache[1]
+    from app.database import engine
+    try:
+        async def _ping():
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        await asyncio.wait_for(_ping(), timeout=_DB_STATUS_TIMEOUT_SECONDS)
+        result = "ok"
+    except Exception as exc:  # timeout, refused, TLS, auth: all mean "can't serve"
+        logger.warning("Health check: database unreachable (%s)", type(exc).__name__)
+        result = "unreachable"
+    _db_status_cache = (now, result)
+    return result
+
+
+@app.get("/health/ready")
+async def readiness_check():
+    """503 unless the database answers. For deploy checks and uptime monitors."""
+    db = await _database_status()
+    body = {"status": "ready" if db == "ok" else "not ready", "database": db}
+    return JSONResponse(body, status_code=200 if db == "ok" else 503)
 
 
 # Redirect unauthenticated browser requests to login
