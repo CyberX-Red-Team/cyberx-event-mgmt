@@ -102,6 +102,32 @@ async def send_invitations_to_unknown_participants(event_id: int, event_name: st
             result = await session.execute(query)
             participants = result.scalars().all()
 
+            # Future-contact consent: automatic invitations to a new event only
+            # go to people who asked for them (plus new referrals, staff, and,
+            # during the transition, records that predate consent collection).
+            from app.services.consent_service import auto_invite_allowed
+            prior_result = await session.execute(
+                select(EventParticipation.user_id)
+                .where(EventParticipation.event_id != event.id)
+                .distinct()
+            )
+            invited_elsewhere = set(prior_result.scalars().all())
+            from app.services.minor_service import optional_email_allowed
+            allowed = []
+            for p in participants:
+                if not auto_invite_allowed(p, p.id in invited_elsewhere):
+                    continue
+                # A minor's future invitations also need their guardian's agreement
+                if p.is_minor and p.id in invited_elsewhere and not await optional_email_allowed(session, p):
+                    continue
+                allowed.append(p)
+            if len(allowed) != len(participants):
+                logger.info(
+                    "Skipped %d automatic invitation(s) without future-contact consent "
+                    "for event %s", len(participants) - len(allowed), event_name
+                )
+            participants = allowed
+
             if not participants:
                 logger.info(f"No unconfirmed participants found for event {event_name} ({role_desc})")
                 return
@@ -158,6 +184,8 @@ async def send_invitations_to_unknown_participants(event_id: int, event_name: st
             queued_count = 0
             duplicate_count = 0
             failed_count = 0
+            suppressed_count = 0
+            from app.services.invite_suppression_service import InvitationSuppressed
 
             for participant in participants:
                 try:
@@ -176,6 +204,8 @@ async def send_invitations_to_unknown_participants(event_id: int, event_name: st
                     else:
                         duplicate_count += 1
 
+                except InvitationSuppressed:
+                    suppressed_count += 1
                 except Exception as e:
                     failed_count += 1
                     logger.error(
@@ -189,6 +219,7 @@ async def send_invitations_to_unknown_participants(event_id: int, event_name: st
                 f"Invitation queueing complete for event {event_name}: "
                 f"{queued_count} new emails queued, "
                 f"{duplicate_count} duplicates skipped, "
+                f"{suppressed_count} on the do-not-invite list skipped, "
                 f"{failed_count} failed"
             )
 

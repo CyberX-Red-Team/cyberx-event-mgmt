@@ -1,0 +1,71 @@
+{
+  "_comment": "Generated with Python cryptography (DER ECDSA signatures, as SendGrid sends). Test-only key.",
+  "sendgrid": {
+    "public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2HVEayaDsTEIARbzlPFGWdTizms6DPARZOhUsNf1nek0J3IfBkf1HplgMxWNl7oZ0gfQnkpxljecABRzAOkLdg==",
+    "cases": [
+      {
+        "timestamp": "1700000000",
+        "body": "[{\"email\":\"a@example.com\",\"event\":\"delivered\",\"sg_event_id\":\"e1\",\"timestamp\":1700000000}]",
+        "signature": "MEUCIDwQAtmOm0XVtEqwT3gDO46y1mXP/0yQbmTHYwNb4ojvAiEAlIX7uTIQlf9B1ff8MuQ1H1AP9O3rKos5XS2j0Hs1sac=",
+        "valid": true
+      },
+      {
+        "timestamp": "1700000123",
+        "body": "[{\"email\":\"b@example.com\",\"event\":\"bounce\",\"sg_event_id\":\"e2\",\"reason\":\"550 \\u00e9\"}]",
+        "signature": "MEUCIQCIq9TIlFHh+YWvjUMZoMhAdbJXriEsObEBhmFaif+mEQIgHesgoHKwLskQY3CRNdzp99+xlGvHndsjD438fKhwb0k=",
+        "valid": true
+      },
+      {
+        "timestamp": "1700000000",
+        "body": "[{\"email\":\"a@example.com\",\"event\":\"delivered\",\"sg_event_id\":\"e1\",\"timestamp\":1700000000}] ",
+        "signature": "MEUCIDwQAtmOm0XVtEqwT3gDO46y1mXP/0yQbmTHYwNb4ojvAiEAlIX7uTIQlf9B1ff8MuQ1H1AP9O3rKos5XS2j0Hs1sac=",
+        "valid": false,
+        "_why": "body changed"
+      },
+      {
+        "timestamp": "1700000001",
+        "body": "[{\"email\":\"a@example.com\",\"event\":\"delivered\",\"sg_event_id\":\"e1\",\"timestamp\":1700000000}]",
+        "signature": "MEUCIDwQAtmOm0XVtEqwT3gDO46y1mXP/0yQbmTHYwNb4ojvAiEAlIX7uTIQlf9B1ff8MuQ1H1AP9O3rKos5XS2j0Hs1sac=",
+        "valid": false,
+        "_why": "timestamp changed"
+      },
+      {
+        "timestamp": "1700000000",
+        "body": "[{\"email\":\"a@example.com\",\"event\":\"delivered\",\"sg_event_id\":\"e1\",\"timestamp\":1700000000}]",
+        "signature": "not-base64!!",
+        "valid": false,
+        "_why": "garbage signature"
+      }
+    ]
+  },
+  "keycloak": {
+    "secret": "kc-test-secret",
+    "cases": [
+      {
+        "body": "{\"type\":\"access.LOGIN\",\"authDetails\":{\"username\":\"user1\"}}",
+        "signature": "958bd3abfe1e27a66ab01724c61327431cee8a11b5c73ac81d388ed513b74f0a",
+        "valid": true
+      },
+      {
+        "body": "{\"type\":\"access.LOGIN\",\"authDetails\":{\"username\":\"user1\"}}",
+        "signature": "sha256=958bd3abfe1e27a66ab01724c61327431cee8a11b5c73ac81d388ed513b74f0a",
+        "valid": true
+      },
+      {
+        "body": "{\"type\":\"access.LOGIN\",\"authDetails\":{\"username\":\"user1\"}}",
+        "signature": "lYvTq/4eJ6ZqsBckxhMnQxzuihG1xzrIHTiO1RO3Two=",
+        "valid": true
+      },
+      {
+        "body": "{\"type\":\"access.LOGIN\",\"authDetails\":{\"username\":\"user1\"}} ",
+        "signature": "958bd3abfe1e27a66ab01724c61327431cee8a11b5c73ac81d388ed513b74f0a",
+        "valid": false
+      },
+      {
+        "body": "{\"type\":\"access.LOGIN\",\"authDetails\":{\"username\":\"user1\"}}",
+        "signature": "",
+        "valid": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "@cyberx/worker-webhooks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy:staging": "wrangler deploy --env staging",
+    "deploy:production": "wrangler deploy --env production"
+  },
+  "dependencies": {}
+}

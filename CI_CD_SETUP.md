@@ -4,6 +4,7 @@ Complete guide for setting up Continuous Integration and Continuous Deployment f
 
 ## Table of Contents
 
+- [Pre-cutover: Cloudflare + PlanetScale workflows](#pre-cutover-cloudflare--planetscale-workflows)
 - [Overview](#overview)
 - [Prerequisites](#prerequisites)
 - [GitHub Actions Workflows](#github-actions-workflows)
@@ -13,6 +14,31 @@ Complete guide for setting up Continuous Integration and Continuous Deployment f
 - [Monitoring and Rollback](#monitoring-and-rollback)
 
 ---
+
+## Pre-cutover: Cloudflare + PlanetScale workflows
+
+> **PRE-CUTOVER.** These workflows exist alongside the Render ones but do not
+> run automatically. Render (`deploy-staging.yml`, `deploy-production.yml`)
+> is still how staging and production are deployed. Design, inventories and the
+> cutover checklist: [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md).
+
+| Workflow | Trigger (now) | What it does | GitHub environment / secrets |
+|---|---|---|---|
+| `test.yml` → job **cloudflare** | same as the rest of `test.yml` | Vitest for `cloudflare/`, including the queue consumer's SQL against Postgres 15 at Alembic head. Like any job here, a failure blocks the Render staging deploy. | – |
+| `lint.yml` → jobs **cloudflare**, **backend-image** | PRs | typecheck + ESLint, `wrangler deploy --dry-run` for every Worker/env, build-only `backend/Dockerfile` image (no push; asserts no `.env`/dumps inside) | – |
+| `deploy-cloudflare-staging.yml` | **manual only** | tests → `alembic upgrade head` (PlanetScale migration role) → `wrangler deploy --env staging` (portal, queue-consumer, webhooks, cron, edge) → `/health` via the edge must report the commit | env `cloudflare-staging`: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `PLANETSCALE_MIGRATION_DATABASE_URL`; var `CLOUDFLARE_EDGE_URL` |
+| `deploy-cloudflare-production.yml` | **manual only**, from `main` or a `v*` tag | same with `--env production` | env `cloudflare-production` (**set Required reviewers**), same names |
+| `db-backup-to-r2.yml` | **manual only** (nightly schedule commented out) | `pg_dump` (read-only role) → AES-256 → R2 backup bucket; optional snapshot label | envs `db-backup-staging` / `db-backup-production`: `BACKUP_DATABASE_URL`, `BACKUP_PASSPHRASE`, `R2_BACKUP_ACCESS_KEY_ID`, `R2_BACKUP_SECRET_ACCESS_KEY`, `CLOUDFLARE_ACCOUNT_ID`; var `R2_BACKUP_BUCKET` |
+
+At cutover: the Cloudflare deploys switch to push-based triggers
+(`workflow_run` after "Run Tests" on `staging`; `v*` tags for production),
+`deploy-staging.yml`, `deploy-production.yml` and the legacy `deploy.yml` are
+removed, and `STAGING_DATABASE_URL` (used by `reset-staging-db.yml` /
+`seed-staging-data.yml`) points at PlanetScale staging. The full list of secrets
+added and removed is in the design doc's cutover checklist.
+
+> Note: the sections below predate the Render move and still describe the
+> legacy SSH `deploy.yml` (manual-only, disabled).
 
 ## Overview
 

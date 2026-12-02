@@ -7,7 +7,7 @@ from typing import Optional, List, Tuple, Dict, Any
 from sqlalchemy import select, func, or_, desc, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sendgrid import SendGridAPIClient
-from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode
+from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode, Header
 
 from app.models.user import User
 from app.models.audit_log import EmailEvent
@@ -85,6 +85,73 @@ def build_event_template_vars(event) -> Dict[str, str]:
     }
 
 
+# Reserved custom_vars key: append the privacy footer when rendering locally.
+# (SendGrid dynamic templates get {{privacy_policy_url}} and must link it themselves.)
+PRIVACY_FOOTER_FLAG = "__privacy_footer"
+# Reserved custom_vars keys: deliver to a different address than the user's own
+# (a parent/guardian's copy of a minor's essential email).
+RECIPIENT_EMAIL_KEY = "__recipient_email"
+RECIPIENT_NAME_KEY = "__recipient_name"
+
+
+def privacy_email_vars(user: User) -> Dict[str, Any]:
+    """Privacy link for invitations/reminders, plus the consent-withdrawal link for
+    people who asked for future invitations (GDPR Art. 14 notice at first contact)."""
+    from app.services.consent_service import withdraw_url
+    vars: Dict[str, Any] = {
+        "privacy_policy_url": settings.PRIVACY_POLICY_URL,
+        PRIVACY_FOOTER_FLAG: True,
+    }
+    if user.future_contact_consent is True:
+        vars["future_contact_withdraw_url"] = withdraw_url(user.id)
+    return vars
+
+
+def optional_email_vars(user: User) -> Dict[str, Any]:
+    """Announcements / future-event emails always carry the consent-withdrawal link."""
+    from app.services.consent_service import withdraw_url
+    return {
+        "privacy_policy_url": settings.PRIVACY_POLICY_URL,
+        "future_contact_withdraw_url": withdraw_url(user.id),
+        PRIVACY_FOOTER_FLAG: True,
+    }
+
+
+def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> None:
+    """RFC 8058 one-click unsubscribe headers, for optional emails only (those that
+    carry a consent-withdrawal link). The mail client POSTs to the URL itself."""
+    if not withdraw_url:
+        return
+    message.add_header(Header("List-Unsubscribe", f"<{withdraw_url}>"))
+    message.add_header(Header("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"))
+
+
+def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
+    """Add the Privacy Policy (and consent-withdrawal) links unless the template has them."""
+    import html as html_lib
+    privacy_url = vars.get("privacy_policy_url") or settings.PRIVACY_POLICY_URL
+    withdraw = vars.get("future_contact_withdraw_url")
+    if privacy_url not in (html or ""):
+        links = (
+            f'<a href="{html_lib.escape(privacy_url, quote=True)}">Privacy Policy</a>'
+        )
+        if withdraw:
+            links += (
+                f' &middot; <a href="{html_lib.escape(withdraw, quote=True)}">'
+                "Stop future invitations and announcements</a>"
+            )
+        footer = (
+            '<p style="font-size: 11px; color: #94a3b8; text-align: center; margin: 16px 0 0 0;">'
+            f"How we use your information: {links}</p>"
+        )
+        html = html.replace("</body>", footer + "</body>", 1) if "</body>" in (html or "") else (html or "") + footer
+    if text and privacy_url not in text:
+        text += f"\n\nHow we use your information: {privacy_url}"
+        if withdraw:
+            text += f"\nStop future invitations and announcements: {withdraw}"
+    return html, text
+
+
 async def queue_invitation_email_for_user(
     user: User,
     event,
@@ -116,6 +183,14 @@ async def queue_invitation_email_for_user(
     import secrets
     from sqlalchemy import update
     from app.services.email_queue_service import EmailQueueService
+    from app.services.invite_suppression_service import (
+        InvitationSuppressed, InviteSuppressionService,
+    )
+
+    # Every invitation (new referral, resend, workflow reset, automatic run)
+    # passes through here: never invite someone who asked not to be invited.
+    if await InviteSuppressionService(session).is_suppressed(user.email):
+        raise InvitationSuppressed()
 
     # Generate confirmation code
     confirmation_code = secrets.token_urlsafe(32)
@@ -241,6 +316,7 @@ async def queue_invitation_email_for_user(
             "confirmation_url": confirmation_url,
             **event_vars,
             **sponsor_vars,
+            **privacy_email_vars(user),
         }
     )
 
@@ -431,6 +507,7 @@ class EmailService:
             "announcement_body": "",
             "start_date": "TBD",
             "start_time": "TBD",
+            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
         }
 
         # Merge custom variables (these will override defaults if provided)
@@ -515,6 +592,7 @@ class EmailService:
             "login_url": f"{settings.FRONTEND_URL}/login",
             "survey_url": f"{settings.FRONTEND_URL}/survey",
             "support_email": settings.SENDGRID_FROM_EMAIL or "",
+            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
         }
 
         # Merge custom variables (override defaults with workflow/trigger vars)
@@ -667,6 +745,7 @@ class EmailService:
         Returns:
             Tuple of (success, message, message_id)
         """
+        delivered_to = user.email  # updated below for a guardian's copy
         try:
             # Extract sender overrides from custom_vars (reserved keys)
             # These are injected by workflow_service / queue helpers and should
@@ -683,6 +762,10 @@ class EmailService:
 
             override_from_email = send_vars.pop("__from_email", None)
             override_from_name = send_vars.pop("__from_name", None)
+            privacy_footer = bool(send_vars.pop(PRIVACY_FOOTER_FLAG, False))
+            recipient_override = send_vars.pop(RECIPIENT_EMAIL_KEY, None)
+            recipient_name_override = send_vars.pop(RECIPIENT_NAME_KEY, None)
+            delivered_to = recipient_override or user.email
             custom_vars = send_vars if send_vars else None
 
             # Resolve sender address (workflow override → env default)
@@ -698,8 +781,8 @@ class EmailService:
                 )
 
             # Determine recipient email (with test override support)
-            recipient_email = user.email
-            recipient_name = f"{user.first_name} {user.last_name}"
+            recipient_email = recipient_override or user.email
+            recipient_name = recipient_name_override or f"{user.first_name} {user.last_name}"
 
             if settings.TEST_EMAIL_OVERRIDE:
                 # Override recipient for testing
@@ -727,6 +810,11 @@ class EmailService:
                     template, user, custom_vars
                 )
 
+                if privacy_footer:
+                    html_content, text_content = append_privacy_footer(
+                        html_content, text_content, custom_vars or {}
+                    )
+
                 # Use custom subject if provided
                 if custom_subject:
                     subject = custom_subject
@@ -743,6 +831,8 @@ class EmailService:
                     html_content=Content("text/html", html_content),
                     plain_text_content=Content("text/plain", text_content)
                 )
+
+            add_one_click_unsubscribe(message, (custom_vars or {}).get("future_contact_withdraw_url"))
 
             # Enable sandbox mode if configured (emails validated but not delivered)
             if settings.SENDGRID_SANDBOX_MODE:
@@ -780,7 +870,7 @@ class EmailService:
 
             # Log the email event
             await self._log_email_event(
-                email=user.email,
+                email=delivered_to,
                 user_id=user.id,
                 event_type="sent",
                 message_id=message_id,
@@ -802,7 +892,7 @@ class EmailService:
 
             # Log failed attempt
             await self._log_email_event(
-                email=user.email,
+                email=delivered_to,
                 user_id=user.id,
                 event_type="failed",
                 message_id=None,
@@ -812,23 +902,53 @@ class EmailService:
 
             return False, f"Failed to send email: {error_msg}", None
 
+    async def send_guardian_copy(
+        self,
+        user: User,
+        template: EmailTemplate,
+        custom_subject: Optional[str] = None,
+        custom_vars: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Send the linked guardian a separate copy of an essential email to a
+        participant under 18 (see minor_service.guardian_for_copies). True if sent."""
+        from app.services.minor_service import guardian_for_copies
+        guardian = await guardian_for_copies(self.session, user, custom_vars)
+        if guardian is None:
+            return False
+        vars = {
+            **(custom_vars or {}),
+            RECIPIENT_EMAIL_KEY: guardian.email,
+            RECIPIENT_NAME_KEY: f"{guardian.first_name} {guardian.last_name}",
+        }
+        ok, _, _ = await self._send_email_with_template(
+            user=user, template=template, custom_subject=custom_subject, custom_vars=vars,
+        )
+        return ok
+
     async def send_custom_email(
         self,
         user: User,
         subject: str,
         html_body: str,
-        text_body: Optional[str] = None
+        text_body: Optional[str] = None,
+        list_unsubscribe_url: Optional[str] = None,
+        recipient: Optional[User] = None,
     ) -> Tuple[bool, str, Optional[str]]:
         """
         Send a custom freeform email.
+
+        list_unsubscribe_url: for optional emails, adds one-click unsubscribe headers.
+        recipient: deliver to this person instead of `user` (a guardian's copy);
+        the record stays attached to `user`.
 
         Returns:
             Tuple of (success, message, message_id)
         """
         try:
             # Determine recipient email (with test override support)
-            recipient_email = user.email
-            recipient_name = f"{user.first_name} {user.last_name}"
+            to = recipient or user
+            recipient_email = to.email
+            recipient_name = f"{to.first_name} {to.last_name}"
             email_subject = subject
 
             if settings.TEST_EMAIL_OVERRIDE:
@@ -847,6 +967,8 @@ class EmailService:
                 plain_text_content=Content("text/plain", text_body or "")
             )
 
+            add_one_click_unsubscribe(message, list_unsubscribe_url)
+
             # Enable sandbox mode if configured
             if settings.SENDGRID_SANDBOX_MODE:
                 message.mail_settings = MailSettings()
@@ -862,7 +984,7 @@ class EmailService:
 
             # Log the email event
             await self._log_email_event(
-                email=user.email,
+                email=(recipient or user).email,
                 user_id=user.id,
                 event_type="sent",
                 message_id=message_id,
@@ -877,7 +999,7 @@ class EmailService:
 
             # Log failed attempt
             await self._log_email_event(
-                email=user.email,
+                email=(recipient or user).email,
                 user_id=user.id,
                 event_type="failed",
                 message_id=None,
@@ -1028,10 +1150,14 @@ From: CyberX Red Team"""
         users: List[User],
         template_id: int,
         custom_subject: Optional[str] = None,
-        custom_vars: Optional[Dict[str, Any]] = None
+        custom_vars: Optional[Dict[str, Any]] = None,
+        optional_email: bool = False,
     ) -> Tuple[int, int, List[int], List[str]]:
         """
         Send emails to multiple users using template ID.
+
+        optional_email adds the Privacy Policy and consent-withdrawal links
+        (callers filter recipients to those with consent first).
 
         Returns:
             Tuple of (sent_count, failed_count, failed_ids, errors)
@@ -1046,14 +1172,18 @@ From: CyberX Red Team"""
         errors = []
 
         for user in users:
+            user_vars = custom_vars
+            if optional_email:
+                user_vars = {**(custom_vars or {}), **optional_email_vars(user)}
             success, message, _ = await self._send_email_with_template(
                 user=user,
                 template=template,
                 custom_subject=custom_subject,
-                custom_vars=custom_vars
+                custom_vars=user_vars
             )
 
             if success:
+                await self.send_guardian_copy(user, template, custom_subject, user_vars)
                 sent_count += 1
             else:
                 failed_count += 1
@@ -1107,104 +1237,6 @@ From: CyberX Red Team"""
         await self.session.commit()
 
     # Map SendGrid event types → User.email_status values
-    _EMAIL_STATUS_MAP = {
-        "bounce": "BOUNCED",
-        "dropped": "BOUNCED",
-        "spamreport": "SPAM_REPORTED",
-        "unsubscribe": "UNSUBSCRIBED",
-        "group_unsubscribe": "UNSUBSCRIBED",
-        "delivered": "GOOD",
-        "group_resubscribe": "GOOD",
-    }
-
-    async def process_webhook_event(self, event_data: Dict[str, Any]) -> bool:
-        """
-        Process a SendGrid webhook event.
-
-        Handles: processed, deferred, delivered, open, click, bounce,
-        dropped, spamreport, unsubscribe, group_unsubscribe, group_resubscribe.
-
-        Updates User.email_status to the appropriate granular value
-        (GOOD / BOUNCED / SPAM_REPORTED / UNSUBSCRIBED) and records every
-        event in the email_events table for auditing.
-
-        Uses event timestamps to prevent stale out-of-order events from
-        overriding more recent status changes.
-
-        Returns:
-            True if processed successfully
-        """
-        try:
-            email = event_data.get("email")
-            event_type = event_data.get("event")
-            sg_message_id = event_data.get("sg_message_id")
-            sg_event_id = event_data.get("sg_event_id")
-            reason = event_data.get("reason")
-            event_timestamp = event_data.get("timestamp")
-
-            if not email or not event_type:
-                return False
-
-            # Look up user by normalized email (handles case / Gmail alias differences)
-            from app.api.utils.validation import normalize_email
-            normalized = normalize_email(email)
-            result = await self.session.execute(
-                select(User).where(User.email_normalized == normalized)
-            )
-            user = result.scalar_one_or_none()
-
-            # Record the event (pass dict directly — column is JSON type)
-            event = EmailEvent(
-                user_id=user.id if user else None,
-                email_to=email,
-                event_type=event_type,
-                sendgrid_event_id=sg_event_id,
-                sendgrid_message_id=sg_message_id,
-                payload=event_data
-            )
-            self.session.add(event)
-
-            # Update user email_status based on event type
-            if user:
-                new_status = self._EMAIL_STATUS_MAP.get(event_type)
-                if new_status:
-                    event_ts = event_timestamp or int(
-                        datetime.now(timezone.utc).timestamp()
-                    )
-                    current_ts = user.email_status_timestamp or 0
-
-                    # Only apply if this event is newer than the last status change
-                    if event_ts >= current_ts:
-                        old_status = user.email_status
-                        user.email_status = new_status
-                        user.email_status_timestamp = event_ts
-
-                        if new_status == "GOOD":
-                            logger.info(
-                                f"Email status for user {user.id} ({email}) "
-                                f"changed {old_status} → GOOD via {event_type}"
-                            )
-                        else:
-                            logger.warning(
-                                f"Email status for user {user.id} ({email}) "
-                                f"changed {old_status} → {new_status} due to "
-                                f"{event_type}{f': {reason}' if reason else ''}"
-                            )
-                    else:
-                        logger.debug(
-                            f"Skipping stale {event_type} event for user "
-                            f"{user.id} ({email}): event_ts={event_ts} < "
-                            f"current_ts={current_ts}"
-                        )
-
-            await self.session.commit()
-            return True
-
-        except Exception as e:
-            logger.error(f"Error processing webhook event: {e}", exc_info=True)
-            await self.session.rollback()
-            return False
-
     async def get_email_stats(self) -> Dict[str, int]:
         """Get email statistics."""
         stats = {

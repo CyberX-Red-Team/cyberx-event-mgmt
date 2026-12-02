@@ -24,7 +24,7 @@ from jose import jwt as jose_jwt
 from jose.constants import Algorithms
 
 from app.config import get_settings
-from app.services.render_service import RenderServiceManager
+from app.services.sidecar_manager import get_sidecar_manager
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +110,9 @@ class StepCAService:
 
     def __init__(self):
         self.settings = get_settings()
-        self.render = RenderServiceManager()
+        # Sidecar platform (Render today, Cloudflare Containers later).
+        # ca_chain.render_service_id holds the platform's service id either way.
+        self.sidecars = get_sidecar_manager()
 
     # -------------------------------------------------------------------------
     # CSR and Key Generation
@@ -407,12 +409,11 @@ class StepCAService:
         ca_chain.step_ca_status = "starting"
         await db.commit()
 
-        # Create the Render service
-        service = await self.render.create_private_service(
+        # Create the sidecar service
+        service = await self.sidecars.create_service(
             name=service_name,
             dockerfile_path="./Dockerfile.stepca",
             env_vars=env_vars,
-            plan="starter",
         )
 
         if not service:
@@ -422,21 +423,12 @@ class StepCAService:
 
         service_id = service.get("id")
         ca_chain.render_service_id = service_id
-        # Render private services use the PORT env var (default 10000 for Docker)
-        # and are accessible via https://{service-name}:{port} on the private network
-        ca_chain.step_ca_url = f"https://{service_name}:10000"
+        ca_chain.step_ca_url = service["url"]
         await db.commit()
 
-        # Wait for deploy
-        deploy_live = await self.render.wait_for_deploy_live(service_id, timeout=300, interval=10)
-        if not deploy_live:
-            ca_chain.step_ca_status = "error"
-            await db.commit()
-            return False
-
-        # Wait for step-ca health
+        # Wait for deploy, then step-ca health
         health_url = f"{ca_chain.step_ca_url}/health"
-        healthy = await self.render.wait_for_service_health(health_url, timeout=120, interval=5)
+        healthy = await self.sidecars.wait_until_ready(service_id, health_url, deploy_timeout=300)
 
         ca_chain.step_ca_status = "running" if healthy else "error"
         await db.commit()
@@ -451,10 +443,9 @@ class StepCAService:
         ca_chain.step_ca_status = "starting"
         await db.commit()
 
-        success = await self.render.start_service(
+        success = await self.sidecars.start_service(
             service_id=ca_chain.render_service_id,
             health_url=f"{ca_chain.step_ca_url}/health",
-            plan="starter",
         )
 
         ca_chain.step_ca_status = "running" if success else "error"
@@ -467,7 +458,7 @@ class StepCAService:
             logger.error(f"CA chain {ca_chain.id} has no Render service ID")
             return False
 
-        success = await self.render.stop_service(ca_chain.render_service_id)
+        success = await self.sidecars.stop_service(ca_chain.render_service_id)
         ca_chain.step_ca_status = "stopped" if success else "error"
         await db.commit()
         return success
@@ -477,20 +468,12 @@ class StepCAService:
         if not ca_chain.render_service_id:
             return "stopped"
 
-        info = await self.render.get_service_info(ca_chain.render_service_id)
-        if not info:
-            return "error"
-
-        service = info.get("service", info)
-        suspended = service.get("suspended", "not_suspended")
-        if suspended == "suspended":
-            return "stopped"
-        return "running"
+        return await self.sidecars.get_service_status(ca_chain.render_service_id)
 
     async def delete_instance(self, ca_chain, db) -> bool:
         """Delete the Render service for this CA chain."""
         if ca_chain.render_service_id:
-            await self.render.delete_service(ca_chain.render_service_id)
+            await self.sidecars.delete_service(ca_chain.render_service_id)
             ca_chain.render_service_id = None
             ca_chain.step_ca_url = None
 

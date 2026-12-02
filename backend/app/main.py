@@ -1,4 +1,5 @@
 """FastAPI application entry point."""
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import HTTPException as FastAPIHTTPException
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from app.config import get_settings
 from app.middleware.csrf import CSRFMiddleware
@@ -22,6 +24,9 @@ from app.api.routes import bot as bot_routes, admin_api_keys
 from app.api.routes import redirectors as redirectors_routes
 from app.api.routes import redirectors_pages
 from app.api.routes import admin_pages
+from app.api.routes import admin_privacy
+from app.api.routes import guardian as guardian_routes
+from app.api.routes import internal as internal_routes
 from app.tasks import start_scheduler, stop_scheduler
 from app.utils.encryption import init_encryptor
 import base64
@@ -169,17 +174,21 @@ async def lifespan(app: FastAPI):
         # Don't fail startup if scheduler fails
 
     # Start the instance sync scheduler
-    # Runs scheduled jobs for syncing instance status from cloud providers
-    logger.info("  Instance sync scheduler: Starting...")
-    try:
-        from app.services.instance_sync_scheduler import get_scheduler
-        instance_scheduler = get_scheduler()
-        instance_scheduler.initialize()
-        instance_scheduler.start()
-        logger.info("  Instance sync scheduler: Started successfully")
-    except Exception as e:
-        logger.error("  Instance sync scheduler: Failed to start - %s", e)
-        # Don't fail startup if scheduler fails
+    # Runs scheduled jobs for syncing instance status from cloud providers.
+    # In external mode the cron Worker calls the "instance_full_sync" job instead.
+    if settings.SCHEDULER_MODE == "external":
+        logger.info("  Instance sync scheduler: Skipped (SCHEDULER_MODE=external)")
+    else:
+        logger.info("  Instance sync scheduler: Starting...")
+        try:
+            from app.services.instance_sync_scheduler import get_scheduler
+            instance_scheduler = get_scheduler()
+            instance_scheduler.initialize()
+            instance_scheduler.start()
+            logger.info("  Instance sync scheduler: Started successfully")
+        except Exception as e:
+            logger.error("  Instance sync scheduler: Failed to start - %s", e)
+            # Don't fail startup if scheduler fails
 
     yield  # Application runs
 
@@ -195,7 +204,8 @@ async def lifespan(app: FastAPI):
     try:
         from app.services.instance_sync_scheduler import get_scheduler
         instance_scheduler = get_scheduler()
-        instance_scheduler.shutdown()
+        if instance_scheduler.scheduler is not None:
+            instance_scheduler.shutdown()
         logger.info("  Instance sync scheduler: Stopped")
     except Exception as e:
         logger.error("  Instance sync scheduler: Error during shutdown - %s", e)
@@ -225,6 +235,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["X-Permitted-Cross-Domain-Policies"] = "none"
+        # Lets the Cloudflare edge Worker tell the app's own 503s (e.g.
+        # "Gotenberg not ready") from "container unreachable".
+        response.headers["X-CyberX-App"] = "1"
         return response
 
 
@@ -247,12 +260,14 @@ csrf_exempt_urls = [
     "/api/webhooks/keycloak",  # Keycloak event listener webhook
     "/api/public/confirm",     # Public confirmation endpoint
     "/api/public/decline",     # Public decline endpoint
+    "/future-contact/withdraw",  # Consent withdrawal: signed token; mail clients' one-click POST has no CSRF cookie
     "/health",                 # Health check
     "/api/license/blob",       # VM-facing license endpoint (Bearer token auth)
     "/api/license/queue/acquire",  # VM-facing queue acquire (Bearer token auth)
     "/api/license/queue/release",  # VM-facing queue release (Bearer token auth)
     "/api/agent/*",                # Agent endpoints (Bearer token auth)
     "/api/bot/*",                  # Bot endpoints (Bearer token auth)
+    "/api/internal/*",             # Cron/queue Workers (shared-secret header auth)
 ]
 
 app.add_middleware(
@@ -307,6 +322,10 @@ app.include_router(admin_api_keys.router)  # Admin API key management
 app.include_router(redirectors_routes.router)   # Redirector REST API
 app.include_router(redirectors_pages.router)    # Redirector web UI pages
 app.include_router(admin_pages.router)           # Admin pages (logs, etc.)
+app.include_router(admin_privacy.router)         # Admin privacy: retention, deletion requests, do-not-invite
+app.include_router(guardian_routes.router)       # Parent/guardian pages for linked minors (relationship-based)
+app.include_router(guardian_routes.admin_router) # Admin minors view and guardian linking
+app.include_router(internal_routes.router)       # Cloudflare cron/queue Workers (secret header; 404 when unset)
 
 # Include view routes (HTML pages)
 app.include_router(views.router)
@@ -318,7 +337,8 @@ async def health_check():
     """Health check endpoint.
 
     Reports the app version and the deployed git commit (Render sets
-    RENDER_GIT_COMMIT) so deploy workflows can confirm the new build is live.
+    RENDER_GIT_COMMIT; the Docker image bakes in GIT_COMMIT) so deploy
+    workflows can confirm the new build is live.
     Both are already public: the version is in the page footer and the
     repository is public.
     """
@@ -326,8 +346,48 @@ async def health_check():
     return {
         "status": "healthy",
         "version": VERSION,
-        "commit": os.environ.get("RENDER_GIT_COMMIT", "")[:7],
+        # "unknown" rather than "": a deploy that forgot GIT_COMMIT should be obvious.
+        "commit": (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "unknown")[:7],
+        # Reported, not enforced: /health stays 200 so a database blip (e.g. the
+        # weekly PlanetScale maintenance restart) doesn't stop the container from
+        # being marked ready. Use /health/ready to fail on it.
+        "database": await _database_status(),
     }
+
+
+# A public endpoint must not turn into a database load generator: reuse the
+# last answer for a few seconds.
+_DB_STATUS_TTL_SECONDS = 5.0
+_DB_STATUS_TIMEOUT_SECONDS = 2.0
+_db_status_cache: tuple[float, str] | None = None
+
+
+async def _database_status() -> str:
+    """"ok" or "unreachable" (SELECT 1 within 2 s), cached for 5 s."""
+    global _db_status_cache
+    now = asyncio.get_running_loop().time()
+    if _db_status_cache and now - _db_status_cache[0] < _DB_STATUS_TTL_SECONDS:
+        return _db_status_cache[1]
+    from app.database import engine
+    try:
+        async def _ping():
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+        await asyncio.wait_for(_ping(), timeout=_DB_STATUS_TIMEOUT_SECONDS)
+        result = "ok"
+    except Exception as exc:  # timeout, refused, TLS, auth: all mean "can't serve"
+        logger.warning("Health check: database unreachable (%s)", type(exc).__name__)
+        result = "unreachable"
+    _db_status_cache = (now, result)
+    return result
+
+
+@app.get("/health/ready")
+async def readiness_check():
+    """503 unless the database answers. For deploy checks and uptime monitors."""
+    db = await _database_status()
+    body = {"status": "ready" if db == "ok" else "not ready", "database": db}
+    return JSONResponse(body, status_code=200 if db == "ok" else 503)
 
 
 # Redirect unauthenticated browser requests to login

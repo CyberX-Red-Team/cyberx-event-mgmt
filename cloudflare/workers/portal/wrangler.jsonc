@@ -1,0 +1,142 @@
+// Portal Worker: the FastAPI container plus its on-demand sidecars (Gotenberg,
+// step-ca). Holds ALL app secrets (wrangler secret put <NAME> --env <env>); see
+// CONTAINER_ENV_KEYS in src/env.ts and docs/CLOUDFLARE_MIGRATION.md §"Secrets".
+// No routes: reached only via service bindings from edge / cron / queue-consumer.
+// The portal container reaches the sidecars at http://*.cyberx.internal through
+// outbound interception (src/sidecars.ts); nothing about them is public.
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-portal",
+  "main": "src/index.ts",
+  // ctx.exports (used to register the sidecar router) needs 2025-11-17 or later.
+  "compatibility_date": "2026-11-20",
+  "observability": { "enabled": true },
+  "workers_dev": false,
+  "triggers": { "crons": ["* * * * *"] },
+  "containers": [
+    {
+      // Durable Object scheduling (default is deprecated; the policy can't change after creation). Size/env are set at start(): see src/supervisor.ts.
+      "name": "cyberx-portal-dev", "class_name": "PortalContainer", "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
+    },
+    {
+      // On demand: starts on first PDF conversion, sleeps after 10 idle minutes.
+      "name": "cyberx-gotenberg-dev", "class_name": "GotenbergContainer", "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../../../Dockerfile.gotenberg", "build_context": "../../.." } }
+    },
+    {
+      // One instance per CA chain, created through the sidecar control API.
+      "name": "cyberx-stepca-dev", "class_name": "StepCAContainer", "scheduling_policy": "durable_object",
+      "images": { "base": { "dockerfile": "../../../Dockerfile.stepca", "build_context": "../../.." } }
+    }
+  ],
+  "durable_objects": { "bindings": [
+    { "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" },
+    { "name": "GOTENBERG_CONTAINER", "class_name": "GotenbergContainer" },
+    { "name": "STEPCA_CONTAINER", "class_name": "StepCAContainer" }
+  ] },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PortalContainer"] },
+    { "tag": "v2", "new_sqlite_classes": ["GotenbergContainer", "StepCAContainer"] }
+  ],
+  "vars": { "ENVIRONMENT": "development", "SCHEDULER_MODE": "apscheduler", "RUN_MIGRATIONS_ON_START": "false" },
+  "env": {
+    "staging": {
+      "triggers": { "crons": ["* * * * *"] },
+      "containers": [
+        {
+          // Durable Object scheduling (default is deprecated; the policy can't change after creation). Size/env are set at start(): see src/supervisor.ts.
+          "name": "cyberx-portal-staging", "class_name": "PortalContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
+        },
+        {
+          // On demand: starts on first PDF conversion, sleeps after 10 idle minutes.
+          "name": "cyberx-gotenberg-staging", "class_name": "GotenbergContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../Dockerfile.gotenberg", "build_context": "../../.." } }
+        },
+        {
+          // One instance per CA chain, created through the sidecar control API.
+          "name": "cyberx-stepca-staging", "class_name": "StepCAContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../Dockerfile.stepca", "build_context": "../../.." } }
+        }
+      ],
+      "durable_objects": { "bindings": [
+        { "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" },
+        { "name": "GOTENBERG_CONTAINER", "class_name": "GotenbergContainer" },
+        { "name": "STEPCA_CONTAINER", "class_name": "StepCAContainer" }
+      ] },
+      "vars": {
+        "ENVIRONMENT": "staging",
+        // "false" = sleep after 30 min idle (~$4-6/month cheaper; first request
+        // after sleep waits for a cold start). Set "true" to mirror production.
+        "KEEP_AWAKE": "true",
+        // 0.25 vCPU / 512 MiB / 2 GB disk (measured 140 MiB RSS; see docs/CLOUDFLARE_MIGRATION.md).
+        "PORTAL_INSTANCE": "custom:0.25:512:2000",
+        "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
+        "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
+        "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
+        "SENDGRID_SANDBOX_MODE": "true",
+        // TEST PHASE (Render staging shares this database and runs the jobs):
+        // "external" with the cron Worker off means this portal runs no periodic jobs.
+        "SCHEDULER_MODE": "external",
+        "RUN_MIGRATIONS_ON_START": "false",
+        // At most 8 connections per container (PlanetScale PS-5/PS-DEV allow 25): two containers
+        // overlapping during a deploy (16) + Hyperdrive (origin limit 5) + CI/backup still fit.
+        "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "3", "DB_POOL_RECYCLE_SECONDS": "1800",
+        // PlanetScale staging branch (rehearsal 2026-12-01). Rolling back to Supabase needs
+        // "require" again: Supabase's certificate isn't from a public CA.
+        "DB_SSL_MODE": "verify-full", "DB_APPLICATION_NAME": "cyberx-portal-staging",
+        // Downloads are served by the edge Worker from R2 (needs DOWNLOAD_SECRET on portal + edge).
+        "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://staging.events.cyberxredteam.org",
+        "AGENT_TRUST_PROXY_HEADERS": "true",
+        "SIDECAR_PROVIDER": "cloudflare", "GOTENBERG_URL": "http://gotenberg.cyberx.internal",
+        "CLOUDFLARE_SIDECAR_URL": "http://sidecars.cyberx.internal"
+      }
+    },
+    "production": {
+      "triggers": { "crons": ["* * * * *"] },
+      "containers": [
+        {
+          // Durable Object scheduling (default is deprecated; the policy can't change after creation). Size/env are set at start(): see src/supervisor.ts.
+          "name": "cyberx-portal-production", "class_name": "PortalContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../backend/Dockerfile", "build_context": "../../.." } }
+        },
+        {
+          // On demand: starts on first PDF conversion, sleeps after 10 idle minutes.
+          "name": "cyberx-gotenberg-production", "class_name": "GotenbergContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../Dockerfile.gotenberg", "build_context": "../../.." } }
+        },
+        {
+          // One instance per CA chain, created through the sidecar control API.
+          "name": "cyberx-stepca-production", "class_name": "StepCAContainer", "scheduling_policy": "durable_object",
+          "images": { "base": { "dockerfile": "../../../Dockerfile.stepca", "build_context": "../../.." } }
+        }
+      ],
+      "durable_objects": { "bindings": [
+        { "name": "PORTAL_CONTAINER", "class_name": "PortalContainer" },
+        { "name": "GOTENBERG_CONTAINER", "class_name": "GotenbergContainer" },
+        { "name": "STEPCA_CONTAINER", "class_name": "StepCAContainer" }
+      ] },
+      "vars": {
+        "ENVIRONMENT": "production",
+        "KEEP_AWAKE": "true",
+        // Start on basic (1 GiB) until a staging bulk-CPE run confirms 512 MiB is enough.
+        "PORTAL_INSTANCE": "basic",
+        "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
+        "FRONTEND_URL": "https://events.cyberxredteam.org",
+        "ALLOWED_HOSTS": "events.cyberxredteam.org",
+        "SENDGRID_SANDBOX_MODE": "false",
+        "SCHEDULER_MODE": "apscheduler",
+        "RUN_MIGRATIONS_ON_START": "false",
+        // At most 8 connections per container (PlanetScale PS-5/PS-DEV allow 25): two containers
+        // overlapping during a deploy (16) + Hyperdrive (origin limit 5) + CI/backup still fit.
+        "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "3", "DB_POOL_RECYCLE_SECONDS": "1800",
+        "DB_SSL_MODE": "verify-full", "DB_APPLICATION_NAME": "cyberx-portal-production",
+        "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://events.cyberxredteam.org",
+        "AGENT_TRUST_PROXY_HEADERS": "true",
+        "SIDECAR_PROVIDER": "cloudflare", "GOTENBERG_URL": "http://gotenberg.cyberx.internal",
+        "CLOUDFLARE_SIDECAR_URL": "http://sidecars.cyberx.internal"
+      }
+    }
+  }
+}

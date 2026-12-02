@@ -1,0 +1,32 @@
+// Cron Worker: drives portal jobs when SCHEDULER_MODE=external.
+// Secrets (per env): INTERNAL_API_SECRET.
+// SCHEDULER_ENABLED stays "false" until the portal runs with SCHEDULER_MODE=external,
+// otherwise jobs would run twice (APScheduler + cron).
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-cron",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "observability": { "enabled": true },
+  "triggers": { "crons": ["* * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobLock"] }],
+  "vars": { "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "PORTAL_URL": "http://localhost:8000" },
+  "env": {
+    "staging": {
+      "triggers": { "crons": ["* * * * *"] },
+      "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
+      // Staging cutover done: the portal runs on Cloudflare, reached through the service binding.
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
+      "vars": { "SCHEDULER_ENABLED": "true", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+    },
+    "production": {
+      "triggers": { "crons": ["* * * * *"] },
+      "durable_objects": { "bindings": [{ "name": "JOB_LOCK", "class_name": "JobLock" }] },
+      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }]
+      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
+      // PORTAL_URL wins over the binding: Render until cutover, then delete it.
+      "vars": { "PORTAL_URL": "https://events.cyberxredteam.org", "SCHEDULER_ENABLED": "false", "PAUSE_EVENT_JOBS": "false", "REMINDER_HOUR_UTC": "15", "DISABLED_JOBS": "" }
+    }
+  }
+}

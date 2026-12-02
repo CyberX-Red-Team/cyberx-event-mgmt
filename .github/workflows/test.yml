@@ -1,18 +1,16 @@
 name: Run Tests
 
 on:
-  # No push trigger for main: merges into main already passed these checks on
-  # their PR, and tagging a release re-runs them on the exact commit via
-  # workflow_call from deploy-production.yml. A push trigger here ran the full
-  # suite twice in parallel on every release.
-  push:
-    branches: [ staging ]   # gates the automatic staging deploy
+  # No push triggers: merges already passed these checks on their PR, and the
+  # deploy workflows re-run them on the exact commit via workflow_call
+  # (deploy-cloudflare-staging.yml on every push to staging, the production
+  # deploy on release). A push trigger here ran the full suite twice per merge.
   pull_request:
     branches: [ main, staging ]
   workflow_call:  # Allow this workflow to be called by other workflows
 
 # A new push to a PR supersedes its in-flight run. Only PR runs are cancelled:
-# staging pushes gate deploys, and release (workflow_call) runs gate production.
+# workflow_call runs gate the staging and production deploys.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -136,6 +134,73 @@ jobs:
           MINIMUM_GREEN: 70
           MINIMUM_ORANGE: 50
           COVERAGE_PATH: backend/
+
+  # Cloudflare Workers (cloudflare/). Pre-cutover: tests only, nothing deploys.
+  # Postgres + Alembic so the queue consumer's SQL (pgStore) runs against the
+  # real schema, not just the in-memory store.
+  cloudflare:
+    name: Cloudflare Workers (Vitest)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: cyberx_workers_test
+          POSTGRES_USER: cyberx
+          POSTGRES_PASSWORD: testpassword
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements*.txt'
+
+      - name: Migrate the test database to Alembic head
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+asyncpg://cyberx:testpassword@localhost:5432/cyberx_workers_test
+          SECRET_KEY: test-secret-key-for-ci-cd-testing-only
+        run: |
+          pip install -r requirements.txt
+          alembic upgrade head
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'cloudflare/package-lock.json'
+
+      - name: Install
+        working-directory: cloudflare
+        run: npm ci
+
+      - name: Vitest
+        working-directory: cloudflare
+        env:
+          TEST_PG_URL: postgres://cyberx:testpassword@localhost:5432/cyberx_workers_test
+        run: npx vitest run --reporter=default --reporter=junit --outputFile.junit=vitest-results.xml
+
+      - name: Upload Vitest results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vitest-results
+          path: cloudflare/vitest-results.xml
+          retention-days: 30
 
   test-integration:
     name: Integration Tests

@@ -1,4 +1,5 @@
 """Application configuration management."""
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 import subprocess
@@ -21,6 +22,51 @@ class Settings(BaseSettings):
         if self.DATABASE_URL.startswith("postgresql://"):
             return self.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
         return self.DATABASE_URL
+
+    # Database engine tuning (defaults reproduce the pre-migration engine exactly;
+    # see docs/CLOUDFLARE_MIGRATION.md for the PlanetScale values)
+    DB_POOL_SIZE: int = 20
+    DB_MAX_OVERFLOW: int = 50
+    DB_POOL_RECYCLE_SECONDS: int = -1  # -1 = never recycle (SQLAlchemy default)
+    DB_POOL_TIMEOUT_SECONDS: int = 30
+    # "" = leave TLS to the URL/driver default (current behaviour);
+    # "require" = encrypt, no certificate check; "verify-full" = verify CA + hostname
+    DB_SSL_MODE: str = ""
+    DB_SSL_ROOT_CERT: str = ""  # CA bundle path for verify-full; "" = system trust store
+    # True when connecting through a transaction-mode pooler (PgBouncer):
+    # disables asyncpg's own statement cache and uses unique prepared-statement names
+    DB_PGBOUNCER_MODE: bool = False
+    DB_APPLICATION_NAME: str = ""  # shown in pg_stat_activity / PlanetScale Insights
+
+    # Scheduling: "apscheduler" runs all periodic jobs in-process (current behaviour);
+    # "external" registers none of them and expects the Cloudflare cron Worker to call
+    # /api/internal/jobs/{name}. One-shot jobs (invitation emails) stay in-process either way.
+    SCHEDULER_MODE: str = "apscheduler"
+    # Shared secret for /api/internal/* (cron Worker, queue consumer). Empty = endpoints disabled (404).
+    INTERNAL_API_SECRET: str = ""
+
+    # Sidecar containers (Gotenberg, step-ca): "render" (Render API) or "cloudflare"
+    # (Cloudflare Containers via the portal Worker; only valid inside the Cloudflare portal)
+    SIDECAR_PROVIDER: str = "render"
+    CLOUDFLARE_SIDECAR_URL: str = ""  # sidecar control API, http://sidecars.cyberx.internal on the Cloudflare portal
+
+    @field_validator("SCHEDULER_MODE", mode="before")
+    @classmethod
+    def _check_scheduler_mode(cls, v):
+        # A typo must not silently fall back to APScheduler while the cron
+        # Worker also runs the jobs (everything would run twice).
+        mode = str(v).strip().lower()
+        if mode not in ("apscheduler", "external"):
+            raise ValueError(f"SCHEDULER_MODE must be 'apscheduler' or 'external', got {v!r}")
+        return mode
+
+    @field_validator("SIDECAR_PROVIDER", mode="before")
+    @classmethod
+    def _check_sidecar_provider(cls, v):
+        provider = str(v).strip().lower()
+        if provider not in ("render", "cloudflare"):
+            raise ValueError(f"SIDECAR_PROVIDER must be 'render' or 'cloudflare', got {v!r}")
+        return provider
 
     # Application
     ENVIRONMENT: str = "development"  # development, staging, or production
@@ -119,7 +165,7 @@ class Settings(BaseSettings):
     # Download Link Generation - nginx secure_link alternative (optional)
     DOWNLOAD_SECRET: str = ""
     DOWNLOAD_BASE_URL: str = ""
-    DOWNLOAD_LINK_MODE: str = "r2"     # "r2" or "nginx"
+    DOWNLOAD_LINK_MODE: str = "r2"     # "r2", "nginx", or "edge" (Cloudflare edge Worker serves from R2)
     DOWNLOAD_LINK_EXPIRY: int = 3600   # Default 1 hour
     CLOUD_INIT_LINK_EXPIRY: int = 14400  # Default 4 hours (cloud-init may run late)
 
@@ -172,6 +218,33 @@ class Settings(BaseSettings):
     REMINDER_3_DAYS_BEFORE_EVENT: int = 3  # Final reminder: 3 days before event starts
     REMINDER_CHECK_INTERVAL_HOURS: int = 24  # How often to check for reminders to send
 
+    # Data retention (periods match the public Privacy Policy; change both together)
+    RETENTION_ENABLED: bool = False  # False = the daily job runs as a dry run (counts only)
+    RETENTION_INVITEE_MONTHS: int = 12  # Never-registered invitees, after their latest invitation
+    RETENTION_INACTIVE_ACCOUNT_MONTHS: int = 24  # Accounts without taking part in an event
+    RETENTION_INACTIVE_WARNING_DAYS: int = 30  # Notice sent this long before an inactive account is deleted
+    RETENTION_LOG_DAYS: int = 365  # Security logs and email records
+    RETENTION_EVENT_CLOSEOUT_DAYS: int = 30  # Remind admins to close out an event this long after it ends
+    RETENTION_JOB_HOUR_UTC: int = 3  # Daily retention job time (off-hours)
+    RETENTION_BATCH_SIZE: int = 5000  # Rows per DELETE statement for log purges
+
+    # Privacy / consent
+    PRIVACY_POLICY_URL: str = "https://cyberxredteam.org/privacy"
+    PRIVACY_CONTACT_EMAIL: str = "hello@cyberxredteam.org"
+    # Transition for the 2027 event: people whose records predate consent collection
+    # (no future-contact choice recorded) still get automatic next-event invitations.
+    # Turn off once those people have had a chance to record a choice.
+    LEGACY_FUTURE_INVITES_ENABLED: bool = True
+    # Optional dedicated key for the do-not-invite list hashes. Empty = derived from SECRET_KEY.
+    # Changing it (or SECRET_KEY when this is empty) makes existing entries unmatchable.
+    INVITE_SUPPRESSION_KEY: str = ""
+
+    # Personal-data export (access requests)
+    DATA_EXPORT_LINK_EXPIRY_DAYS: int = 7  # Emailed download links (R2 presigned URLs max out at 7 days)
+    DATA_EXPORT_R2_PREFIX: str = "exports/"  # Where emailed export ZIPs are stored
+    DATA_EXPORT_RETENTION_DAYS: int = 30  # Stored export ZIPs are deleted after this
+    DATA_EXPORT_SELF_SERVICE_HOURS: int = 24  # One self-service (or guardian) export per this many hours
+
     class Config:
         env_file = ".env"
         case_sensitive = True
@@ -197,6 +270,11 @@ def get_version() -> str:
 
     # Add commit hash in staging environment
     if settings.ENVIRONMENT == "staging":
+        import os
+        # Container images have no git; they bake GIT_COMMIT in (Render sets RENDER_GIT_COMMIT).
+        baked = os.environ.get("GIT_COMMIT") or os.environ.get("RENDER_GIT_COMMIT")
+        if baked:
+            return f"{version_str}+{baked[:7]}"
         try:
             # Get short commit hash (7 characters)
             commit_hash = subprocess.check_output(

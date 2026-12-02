@@ -210,6 +210,13 @@ async def create_participant(
     - Admins can create participants with any role and sponsor
     - Sponsors can only create participants with themselves as sponsor
     """
+    # Do-not-invite list first, so nothing else about the person is revealed
+    from app.services.invite_suppression_service import (
+        InviteSuppressionService, SUPPRESSED_MESSAGE,
+    )
+    if await InviteSuppressionService(db).is_suppressed(data.email):
+        raise conflict(SUPPRESSED_MESSAGE)
+
     # Check if email already exists
     existing = await service.get_participant_by_email(data.email)
     if existing:
@@ -544,24 +551,16 @@ async def delete_participant(
     # Check permission to delete this participant
     permissions.can_delete_participant(current_user, participant)
 
-    # Store details before deletion
-    deleted_user_email = participant.email
-    deleted_user_name = f"{participant.first_name} {participant.last_name}"
-
     success = await service.delete_participant(participant_id)
     if not success:
         raise not_found("Participant")
 
-    # Audit log
+    # Audit log: IDs only, so the entry doesn't re-store the deleted person's identity
     ip_address, user_agent = extract_client_metadata(request)
     audit_service = AuditService(db)
     await audit_service.log_user_delete(
         user_id=current_user.id,
         deleted_user_id=participant_id,
-        details={
-            "email": deleted_user_email,
-            "name": deleted_user_name
-        },
         ip_address=ip_address,
         user_agent=user_agent
     )
@@ -748,6 +747,7 @@ async def resend_participant_invitation(
 
     # Queue invitation email with force=True to bypass 24-hour duplicate check
     from app.services.email_service import queue_invitation_email_for_user
+    from app.services.invite_suppression_service import InvitationSuppressed, SUPPRESSED_MESSAGE
     try:
         queue_entry = await queue_invitation_email_for_user(
             user=participant,
@@ -761,6 +761,8 @@ async def resend_participant_invitation(
             f"Resent invitation to participant {participant_id} ({participant.email}) "
             f"by user {current_user.id} ({current_user.email}) [queue_id: {queue_entry.id}]"
         )
+    except InvitationSuppressed:
+        raise conflict(SUPPRESSED_MESSAGE)
     except Exception as e:
         logger.error(f"Failed to queue resend invitation for participant {participant_id}: {str(e)}")
         raise server_error(f"Failed to queue invitation email: {str(e)}")

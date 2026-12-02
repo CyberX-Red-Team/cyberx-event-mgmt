@@ -148,6 +148,13 @@ async def create_my_invitee(
         f"({data.email})"
     )
 
+    # Do-not-invite list first, so nothing else about the person is revealed
+    from app.services.invite_suppression_service import (
+        InviteSuppressionService, SUPPRESSED_MESSAGE,
+    )
+    if await InviteSuppressionService(db).is_suppressed(data.email):
+        raise conflict(SUPPRESSED_MESSAGE)
+
     # Check if user already exists
     from app.api.utils.validation import normalize_email
     normalized_email = normalize_email(data.email)
@@ -217,6 +224,19 @@ async def create_my_invitee(
         confirmed=data.confirmed,
         discord_username=data.discord_username
     )
+
+    if data.referrer_is_guardian:
+        # `invitee` belongs to the participant service's session, not `db`:
+        # write the link through `db` so the commit below saves it.
+        from sqlalchemy import update
+        from app.models.guardian_consent import GuardianLinkStatus
+        await db.execute(
+            update(User).where(User.id == invitee.id).values(
+                guardian_user_id=current_user.id,
+                guardian_link_status=GuardianLinkStatus.PENDING.value,
+            )
+        )
+        await db.commit()
 
     # Reload with relationships
     invitee = await service.get_participant(invitee.id)
@@ -388,10 +408,6 @@ async def delete_my_invitee(
             "Please contact an administrator."
         )
 
-    # Store details before deletion
-    deleted_user_email = invitee.email
-    deleted_user_name = f"{invitee.first_name} {invitee.last_name}"
-
     success = await service.delete_participant(invitee_id)
     if not success:
         raise not_found("Invitee not found")
@@ -403,11 +419,8 @@ async def delete_my_invitee(
     await audit_service.log_user_delete(
         user_id=current_user.id,
         deleted_user_id=invitee_id,
-        details={
-            "email": deleted_user_email,
-            "name": deleted_user_name,
-            "sponsor_id": current_user.id
-        },
+        # IDs only, so the entry doesn't re-store the deleted person's identity
+        details={"sponsor_id": current_user.id},
         ip_address=ip_address,
         user_agent=user_agent
     )
@@ -564,6 +577,7 @@ async def resend_invitee_invitation(
 
     # Queue invitation email with force=True to bypass 24-hour duplicate check
     from app.services.email_service import queue_invitation_email_for_user
+    from app.services.invite_suppression_service import InvitationSuppressed, SUPPRESSED_MESSAGE
     try:
         queue_entry = await queue_invitation_email_for_user(
             user=invitee,
@@ -577,6 +591,8 @@ async def resend_invitee_invitation(
             f"Sponsor {current_user.id} queued resend invitation for invitee {invitee_id} "
             f"({invitee.email}) [queue_id: {queue_entry.id}]"
         )
+    except InvitationSuppressed:
+        raise conflict(SUPPRESSED_MESSAGE)
     except Exception as e:
         logger.error(f"Failed to queue resend invitation for invitee {invitee_id}: {str(e)}")
         raise server_error(f"Failed to queue invitation email: {str(e)}")

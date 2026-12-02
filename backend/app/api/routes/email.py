@@ -13,7 +13,7 @@ from app.api.utils.dependencies import (
     get_vpn_service
 )
 from app.models.user import User
-from app.services.email_service import EmailService
+from app.services.email_service import EmailService, append_privacy_footer, optional_email_vars
 from app.services.participant_service import ParticipantService
 from app.services.vpn_service import VPNService
 from app.services.audit_service import AuditService
@@ -93,6 +93,11 @@ async def send_email(
         custom_subject=data.custom_subject,
         custom_vars=data.custom_variables
     )
+    if success:
+        # Participant under 18: their guardian gets a separate copy
+        await email_service.send_guardian_copy(
+            participant, template, data.custom_subject, data.custom_variables
+        )
 
     # Log email send to audit log
     if success:
@@ -163,6 +168,20 @@ async def send_vpn_config_email(
     )
 
 
+async def _filter_optional_recipients(db, users, optional_email: bool):
+    """Announcements / future-event emails only go to people who asked for them
+    (for a participant under 18, their guardian must have agreed too)."""
+    if not optional_email:
+        return users, 0
+    from app.services.minor_service import optional_email_allowed
+    kept = [u for u in users if await optional_email_allowed(db, u)]
+    return kept, len(users) - len(kept)
+
+
+def _skipped_note(skipped: int) -> str:
+    return f"; {skipped} skipped (no consent to announcements)" if skipped else ""
+
+
 @router.post("/bulk", response_model=BulkEmailResponse)
 async def send_bulk_emails(
     data: BulkEmailRequest,
@@ -197,12 +216,17 @@ async def send_bulk_emails(
     # Validate bulk email permissions (test mode, registration open, etc.)
     await validate_bulk_email_permissions(users, db, "bulk emails")
 
+    users, skipped = await _filter_optional_recipients(db, users, data.optional_email)
+    if not users:
+        raise bad_request("None of the selected people asked for announcements or future invitations")
+
     # Send emails
     sent, failed, failed_ids, errors = await email_service.send_bulk_emails_with_template_id(
         users=users,
         template_id=data.template_id,
         custom_subject=data.custom_subject,
-        custom_vars=data.custom_variables
+        custom_vars=data.custom_variables,
+        optional_email=data.optional_email,
     )
 
     # Log email send to audit log
@@ -217,7 +241,7 @@ async def send_bulk_emails(
 
     return BulkEmailResponse(
         success=sent > 0,
-        message=f"Sent {sent} emails, {failed} failed",
+        message=f"Sent {sent} emails, {failed} failed" + _skipped_note(skipped),
         sent_count=sent,
         failed_count=failed,
         failed_ids=failed_ids,
@@ -249,6 +273,10 @@ async def send_custom_emails(
     # Validate bulk email permissions (test mode, registration open, etc.)
     await validate_bulk_email_permissions(users, db, "custom emails")
 
+    users, skipped = await _filter_optional_recipients(db, users, data.optional_email)
+    if not users:
+        raise bad_request("None of the selected people asked for announcements or future invitations")
+
     # Send emails
     sent_count = 0
     failed_count = 0
@@ -256,12 +284,28 @@ async def send_custom_emails(
     errors = []
 
     for user in users:
+        html_body, text_body = data.html_body, data.text_body
+        unsubscribe_url = None
+        if data.optional_email:
+            vars = optional_email_vars(user)
+            unsubscribe_url = vars["future_contact_withdraw_url"]
+            html_body, text_body = append_privacy_footer(html_body, text_body or "", vars)
         success, message, _ = await email_service.send_custom_email(
             user=user,
             subject=data.subject,
-            html_body=data.html_body,
-            text_body=data.text_body
+            html_body=html_body,
+            text_body=text_body,
+            list_unsubscribe_url=unsubscribe_url,
         )
+        if success and not data.optional_email:
+            # Participant under 18: their guardian gets a separate copy
+            from app.services.minor_service import guardian_for_copies
+            guardian = await guardian_for_copies(db, user)
+            if guardian is not None:
+                await email_service.send_custom_email(
+                    user=user, subject=data.subject, html_body=html_body,
+                    text_body=text_body, recipient=guardian,
+                )
 
         if success:
             sent_count += 1
@@ -282,7 +326,7 @@ async def send_custom_emails(
 
     return BulkEmailResponse(
         success=sent_count > 0,
-        message=f"Sent {sent_count} emails, {failed_count} failed",
+        message=f"Sent {sent_count} emails, {failed_count} failed" + _skipped_note(skipped),
         sent_count=sent_count,
         failed_count=failed_count,
         failed_ids=failed_ids,

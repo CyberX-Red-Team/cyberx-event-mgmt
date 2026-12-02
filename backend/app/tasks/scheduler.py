@@ -44,18 +44,7 @@ def get_scheduler() -> AsyncIOScheduler:
 
 async def start_scheduler():
     """Start the scheduler and register all jobs."""
-    from app.tasks.bulk_email import schedule_bulk_email_job
-    from app.tasks.session_cleanup import schedule_session_cleanup_job
-    from app.tasks.invitation_reminders import schedule_invitation_reminder_job
-    from app.tasks.instance_status_sync import schedule_instance_status_sync_job
-    from app.tasks.redirector_status_sync import schedule_redirector_status_sync_job
-    from app.tasks.license_slot_reaper import schedule_license_slot_reaper_job
-    from app.tasks.keycloak_sync import schedule_keycloak_sync_job
-    from app.tasks.agent_task_timeout import schedule_agent_task_timeout_job
-    from app.tasks.vpn_import import schedule_vpn_import_job
-    from app.tasks.vpn_import_cleanup import schedule_vpn_import_cleanup_job
-    from app.tasks.vpn_delete import schedule_vpn_delete_job
-    from app.tasks.vpn_delete_cleanup import schedule_vpn_delete_cleanup_job
+    from app.config import get_settings
 
     sched = get_scheduler()
 
@@ -63,19 +52,14 @@ async def start_scheduler():
         logger.warning("Scheduler is already running")
         return
 
-    # Register jobs
-    schedule_bulk_email_job(sched)
-    schedule_session_cleanup_job(sched)
-    schedule_invitation_reminder_job(sched)
-    schedule_instance_status_sync_job(sched)
-    schedule_redirector_status_sync_job(sched)
-    schedule_license_slot_reaper_job(sched)
-    schedule_keycloak_sync_job(sched)
-    schedule_agent_task_timeout_job(sched)
-    schedule_vpn_import_job(sched)
-    schedule_vpn_import_cleanup_job(sched)
-    schedule_vpn_delete_job(sched)
-    schedule_vpn_delete_cleanup_job(sched)
+    external = get_settings().SCHEDULER_MODE == "external"
+    if external:
+        # Periodic jobs are driven by the Cloudflare cron Worker through
+        # /api/internal/jobs/{name}. The scheduler still runs for one-shot
+        # jobs added at runtime (invitation emails) and the heartbeat.
+        logger.info("SCHEDULER_MODE=external: not registering periodic jobs")
+    else:
+        _register_periodic_jobs(sched)
 
     # Register status heartbeat job (updates database every 60 seconds)
     sched.add_job(
@@ -97,6 +81,37 @@ async def start_scheduler():
     # Log registered jobs
     for job in sched.get_jobs():
         logger.info("  - Job: %s, Next run: %s", job.id, job.next_run_time)
+
+
+def _register_periodic_jobs(sched):
+    """APScheduler-mode registration (unchanged from before SCHEDULER_MODE)."""
+    from app.tasks.bulk_email import schedule_bulk_email_job
+    from app.tasks.session_cleanup import schedule_session_cleanup_job
+    from app.tasks.invitation_reminders import schedule_invitation_reminder_job
+    from app.tasks.instance_status_sync import schedule_instance_status_sync_job
+    from app.tasks.redirector_status_sync import schedule_redirector_status_sync_job
+    from app.tasks.license_slot_reaper import schedule_license_slot_reaper_job
+    from app.tasks.keycloak_sync import schedule_keycloak_sync_job
+    from app.tasks.agent_task_timeout import schedule_agent_task_timeout_job
+    from app.tasks.vpn_import import schedule_vpn_import_job
+    from app.tasks.vpn_import_cleanup import schedule_vpn_import_cleanup_job
+    from app.tasks.vpn_delete import schedule_vpn_delete_job
+    from app.tasks.vpn_delete_cleanup import schedule_vpn_delete_cleanup_job
+    from app.tasks.data_retention import schedule_data_retention_job
+
+    schedule_bulk_email_job(sched)
+    schedule_session_cleanup_job(sched)
+    schedule_invitation_reminder_job(sched)
+    schedule_instance_status_sync_job(sched)
+    schedule_redirector_status_sync_job(sched)
+    schedule_license_slot_reaper_job(sched)
+    schedule_keycloak_sync_job(sched)
+    schedule_agent_task_timeout_job(sched)
+    schedule_vpn_import_job(sched)
+    schedule_vpn_import_cleanup_job(sched)
+    schedule_vpn_delete_job(sched)
+    schedule_vpn_delete_cleanup_job(sched)
+    schedule_data_retention_job(sched)
 
 
 async def stop_scheduler():

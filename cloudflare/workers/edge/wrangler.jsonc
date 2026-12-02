@@ -1,0 +1,42 @@
+// Edge Worker on the events hostname. See docs/CLOUDFLARE_MIGRATION.md §"Edge".
+// Secrets (per env): DOWNLOAD_SECRET (same value as the portal's).
+// The routes below take over the hostname: deploying production IS the cutover
+// for web traffic (deploy-cloudflare-production.yml is manual + approval-gated).
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "cyberx-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "assets": { "directory": "../../../frontend/static", "binding": "ASSETS", "run_worker_first": true },
+  "services": [{ "binding": "PORTAL", "service": "cyberx-portal" }],
+  // Placeholder bucket names: set each to that environment's existing R2_BUCKET.
+  "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-files-dev" }],
+  // Workers Rate Limiting binding (GA; period must be 10 or 60; limits are
+  // approximate and per Cloudflare location). namespace_id is any
+  // account-unique integer string you choose.
+  "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }],
+  "vars": { "MAINTENANCE_MODE": "false" },
+  "env": {
+    "staging": {
+      // Staging cutover: the edge Worker serves the staging hostname (Render staging retired).
+      "routes": [{ "pattern": "staging.events.cyberxredteam.org", "custom_domain": true }],
+      "workers_dev": true,
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-staging" }],
+      // The bucket Render staging uses (R2_BUCKET); it is the only file bucket in the account.
+      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-tools" }],
+      "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 10, "period": 60 } }],
+      "vars": { "MAINTENANCE_MODE": "false" }
+    },
+    "production": {
+      // Uncomment at production cutover:
+      // "routes": [{ "pattern": "events.cyberxredteam.org", "custom_domain": true }],
+      "workers_dev": false,
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
+      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-files-production" }],
+      "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 10, "period": 60 } }],
+      "vars": { "MAINTENANCE_MODE": "false" }
+    }
+  }
+}

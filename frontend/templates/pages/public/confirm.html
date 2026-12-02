@@ -92,6 +92,56 @@
                             </label>
                         </div>
 
+                        <div class="confirm-option-box mb-3 d-block">
+                            <div class="fw-bold mb-2" style="color: #e0e0e0;">Are you 18 or older?</div>
+                            <div class="d-flex gap-4">
+                                <label class="d-flex align-items-center gap-2" style="cursor: pointer; color: #e0e0e0;">
+                                    <input class="form-check-input mt-0" type="radio" name="isAdult" value="yes"> Yes
+                                </label>
+                                <label class="d-flex align-items-center gap-2" style="cursor: pointer; color: #e0e0e0;">
+                                    <input class="form-check-input mt-0" type="radio" name="isAdult" value="no"> No
+                                </label>
+                            </div>
+                            <div id="minorFields" class="d-none mt-3">
+                                <p class="small mb-2" style="color: rgba(255,255,255,0.6);">
+                                    People aged 16 or 17 can take part with consent from a parent or guardian who is also taking part in this event.
+                                </p>
+                                <div class="row g-2 mb-2">
+                                    <div class="col-7">
+                                        <label class="form-label small" for="birthMonth" style="color: rgba(255,255,255,0.6);">Birth month</label>
+                                        <select class="form-select form-select-sm" id="birthMonth">
+                                            <option value="">Month</option>
+                                            <option value="1">January</option><option value="2">February</option>
+                                            <option value="3">March</option><option value="4">April</option>
+                                            <option value="5">May</option><option value="6">June</option>
+                                            <option value="7">July</option><option value="8">August</option>
+                                            <option value="9">September</option><option value="10">October</option>
+                                            <option value="11">November</option><option value="12">December</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-5">
+                                        <label class="form-label small" for="birthYear" style="color: rgba(255,255,255,0.6);">Birth year</label>
+                                        <input type="number" class="form-control form-control-sm" id="birthYear" min="1900" max="2100" placeholder="YYYY">
+                                    </div>
+                                </div>
+                                <label class="form-label small" for="guardianEmail" style="color: rgba(255,255,255,0.6);">Email address of your parent or guardian taking part in the event</label>
+                                <input type="email" class="form-control form-control-sm" id="guardianEmail" autocomplete="off">
+                                <p class="small mt-2 mb-0" style="color: rgba(255,255,255,0.5);">We only use your birth month and year to work out when you turn 18.</p>
+                            </div>
+                        </div>
+
+                        <div class="confirm-option-box mb-4">
+                            <input class="form-check-input mt-0 flex-shrink-0" type="checkbox" id="futureContact" style="width: 1.5em; height: 1.5em; margin-right: 0.75rem;">
+                            <label for="futureContact" style="cursor: pointer; user-select: none; color: #e0e0e0;">
+                                Invite me to future CyberX events and send me announcements.
+                                <span class="d-block small mt-1" style="color: rgba(255,255,255,0.5);">Optional. You can change your mind any time.</span>
+                            </label>
+                        </div>
+
+                        <p class="small mb-4" style="color: rgba(255,255,255,0.5);">
+                            How we use your information: <a href="https://cyberxredteam.org/privacy" target="_blank" rel="noopener">Privacy Policy</a>
+                        </p>
+
                         <div class="row g-2">
                             <div class="col-md-6">
                                 <button type="button" class="btn btn-confirm-accept btn-lg w-100" id="confirmBtn" disabled>
@@ -108,14 +158,66 @@
                         </div>
                     </div>
 
+                    <!-- Decline form -->
+                    <div id="declineForm" class="d-none">
+                        <h5 class="mb-3" style="color: #e0e0e0;">Not taking part this time</h5>
+                        <p class="mb-3" style="color: rgba(255,255,255,0.6);">Choose what happens next:</p>
+
+                        <div class="decline-choices mb-3" role="radiogroup">
+                            <label class="decline-choice">
+                                <input class="form-check-input" type="radio" name="futureContactChoice" value="not_this_time" checked>
+                                <span>
+                                    <strong>Just not this time</strong>
+                                    <span class="decline-outcome">We'll delete your invitation details in 12 months (if you already have a portal account, it's kept until you've gone two years without taking part). A referrer can invite you again later.</span>
+                                </span>
+                            </label>
+                            <label class="decline-choice">
+                                <input class="form-check-input" type="radio" name="futureContactChoice" value="future_events">
+                                <span>
+                                    <strong>Invite me to future events</strong>
+                                    <span class="decline-outcome">We'll keep your contact details and invite you next time. You can change your mind any time.</span>
+                                </span>
+                            </label>
+                            <label class="decline-choice">
+                                <input class="form-check-input" type="radio" name="futureContactChoice" value="do_not_invite">
+                                <span>
+                                    <strong>Don't invite me again</strong>
+                                    <span class="decline-outcome">We'll delete your details in 12 months (or after two years without taking part, if you already have a portal account) and keep only a scrambled copy of your email address to block future invitations.</span>
+                                </span>
+                            </label>
+                        </div>
+
+                        <div class="mb-3">
+                            <label for="declineReason" class="form-label small" style="color: rgba(255,255,255,0.6);">Optional: why can't you take part?</label>
+                            <textarea id="declineReason" class="form-control" rows="2" maxlength="500"></textarea>
+                        </div>
+
+                        <p class="small mb-4" style="color: rgba(255,255,255,0.5);">
+                            Details: <a href="https://cyberxredteam.org/privacy" target="_blank" rel="noopener">Privacy Policy</a>
+                        </p>
+
+                        <div class="row g-2">
+                            <div class="col-md-6">
+                                <button type="button" class="btn btn-confirm-decline btn-lg w-100" id="declineBackBtn">
+                                    Back
+                                </button>
+                            </div>
+                            <div class="col-md-6">
+                                <button type="button" class="btn btn-confirm-accept btn-lg w-100" id="declineSubmitBtn">
+                                    Submit
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Success state -->
                     <div id="successState" class="d-none">
                         <div class="alert alert-success" role="alert">
                             <i data-feather="check-circle" class="me-2"></i>
-                            <strong>Participation Confirmed!</strong>
-                            <p class="mb-0 mt-2">Thank you for confirming your participation. You will receive an email with your login credentials shortly.</p>
+                            <strong id="successTitle">Participation Confirmed!</strong>
+                            <p class="mb-0 mt-2" id="successMessage">Thank you for confirming your participation. You will receive an email with your login credentials shortly.</p>
                         </div>
-                        <div class="text-center mt-4">
+                        <div class="text-center mt-4" id="successLoginLink">
                             <a href="/login" class="btn btn-cyber btn-lg">
                                 <i data-feather="log-in" class="me-2"></i>
                                 Go to Login
@@ -128,7 +230,7 @@
                         <div class="alert alert-success" role="alert">
                             <i data-feather="info" class="me-2"></i>
                             <strong>Participation Declined</strong>
-                            <p class="mb-0 mt-2">Thank you for letting us know. We hope to see you at future events!</p>
+                            <p class="mb-0 mt-2">Thank you for letting us know. We&apos;ve saved your choice.</p>
                         </div>
                         <div class="text-center mt-4">
                             <a href="/" class="btn btn-cyber btn-lg">
@@ -245,6 +347,38 @@
         box-shadow: 0 0 0 0.2rem rgba(255, 23, 68, 0.25);
     }
 
+    .confirm-option-box {
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        display: flex;
+        align-items: flex-start;
+    }
+
+    /* ── Decline choices ── */
+    .decline-choice {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.75rem;
+        padding: 0.75rem 1rem;
+        margin-bottom: 0.5rem;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        background: rgba(255, 255, 255, 0.03);
+        color: #e0e0e0;
+        cursor: pointer;
+    }
+
+    .decline-choice input { margin-top: 0.2rem; flex-shrink: 0; }
+
+    .decline-choice .decline-outcome {
+        display: block;
+        font-size: 0.85rem;
+        color: rgba(255, 255, 255, 0.55);
+        margin-top: 0.15rem;
+    }
+
     /* ── Confirm button (green) ── */
     .btn-confirm-accept {
         background: linear-gradient(135deg, #1b5e20, #2e7d32);
@@ -310,11 +444,20 @@
     const alreadyDeclinedState = document.getElementById('alreadyDeclinedState');
     const noActiveEventState = document.getElementById('noActiveEventState');
     const confirmationForm = document.getElementById('confirmationForm');
+    const declineForm = document.getElementById('declineForm');
     const successState = document.getElementById('successState');
     const declinedState = document.getElementById('declinedState');
 
     // Form elements
     const acceptTermsCheckbox = document.getElementById('acceptTerms');
+    const minorFields = document.getElementById('minorFields');
+    function isAdultChoice() {
+        const el = document.querySelector('input[name="isAdult"]:checked');
+        return el ? el.value : null;
+    }
+    const futureContactCheckbox = document.getElementById('futureContact');
+    const declineSubmitBtn = document.getElementById('declineSubmitBtn');
+    const declineBackBtn = document.getElementById('declineBackBtn');
     const confirmBtn = document.getElementById('confirmBtn');
     const declineBtn = document.getElementById('declineBtn');
 
@@ -329,6 +472,7 @@
         alreadyDeclinedState.classList.add('d-none');
         noActiveEventState.classList.add('d-none');
         confirmationForm.classList.add('d-none');
+        declineForm.classList.add('d-none');
         successState.classList.add('d-none');
         declinedState.classList.add('d-none');
 
@@ -350,6 +494,9 @@
                 break;
             case 'form':
                 confirmationForm.classList.remove('d-none');
+                break;
+            case 'decline-form':
+                declineForm.classList.remove('d-none');
                 break;
             case 'success':
                 successState.classList.remove('d-none');
@@ -414,17 +561,26 @@
         }
     }
 
-    // Handle terms acceptance checkbox
-    acceptTermsCheckbox.addEventListener('change', function() {
-        confirmBtn.disabled = !this.checked;
-    });
+    // Both the terms and the age statement are required to confirm
+    function updateConfirmEnabled() {
+        confirmBtn.disabled = !(acceptTermsCheckbox.checked && isAdultChoice() !== null);
+        minorFields.classList.toggle('d-none', isAdultChoice() !== 'no');
+    }
+    acceptTermsCheckbox.addEventListener('change', updateConfirmEnabled);
+    document.querySelectorAll('input[name="isAdult"]').forEach(el => el.addEventListener('change', updateConfirmEnabled));
 
     // Handle confirmation submission
     confirmBtn.addEventListener('click', async function() {
-        if (!acceptTermsCheckbox.checked) {
-            alert('Please accept the terms and conditions to continue.');
+        if (!acceptTermsCheckbox.checked || isAdultChoice() === null) {
+            alert('Please accept the terms and tell us whether you are 18 or older.');
             return;
         }
+        const isAdult = isAdultChoice() === 'yes';
+        const ageFields = isAdult ? {} : {
+            birth_month: parseInt(document.getElementById('birthMonth').value || '0', 10),
+            birth_year: parseInt(document.getElementById('birthYear').value || '0', 10),
+            guardian_email: document.getElementById('guardianEmail').value.trim()
+        };
 
         confirmBtn.disabled = true;
         confirmBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Processing...';
@@ -435,7 +591,10 @@
                 body: {
                     confirmation_code: confirmationCode,
                     terms_accepted: true,
-                    terms_version: termsVersion
+                    terms_version: termsVersion,
+                    is_adult: isAdult,
+                    ...ageFields,
+                    future_contact_consent: futureContactCheckbox.checked
                 }
             });
 
@@ -445,6 +604,11 @@
                 throw new Error(data.detail || 'Failed to confirm participation');
             }
 
+            if (data.awaiting_guardian_consent) {
+                document.getElementById('successTitle').textContent = 'Almost there';
+                document.getElementById('successMessage').textContent = data.message;
+                document.getElementById('successLoginLink').classList.add('d-none');
+            }
             showState('success');
         } catch (error) {
             console.error('Error confirming participation:', error);
@@ -457,25 +621,30 @@
         }
     });
 
-    // Handle decline button
-    declineBtn.addEventListener('click', async function() {
-        const confirmed = confirm('Are you sure you want to decline participation in this event?');
-        if (!confirmed) {
-            return;
-        }
+    // Decline: show the choices panel
+    declineBtn.addEventListener('click', function() {
+        showState('decline-form');
+    });
 
-        const reason = prompt('Optional: Please let us know why you cannot participate (press Cancel to skip):');
+    declineBackBtn.addEventListener('click', function() {
+        showState('form');
+    });
 
-        declineBtn.disabled = true;
-        confirmBtn.disabled = true;
-        declineBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Processing...';
+    declineSubmitBtn.addEventListener('click', async function() {
+        const choice = document.querySelector('input[name="futureContactChoice"]:checked');
+        const reason = document.getElementById('declineReason').value.trim();
+
+        declineSubmitBtn.disabled = true;
+        declineBackBtn.disabled = true;
+        declineSubmitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Processing...';
 
         try {
             const response = await csrfFetch('/api/public/confirm/decline', {
                 method: 'POST',
                 body: {
                     confirmation_code: confirmationCode,
-                    reason: reason || ''
+                    reason: reason,
+                    future_contact_choice: choice ? choice.value : 'not_this_time'
                 }
             });
 
@@ -489,12 +658,9 @@
         } catch (error) {
             console.error('Error declining participation:', error);
             alert(error.message || 'Failed to decline participation. Please try again.');
-            declineBtn.disabled = false;
-            confirmBtn.disabled = acceptTermsCheckbox.checked ? false : true;
-            declineBtn.innerHTML = '<i data-feather="x" class="me-2"></i>Not Participating';
-            if (typeof feather !== 'undefined') {
-                feather.replace();
-            }
+            declineSubmitBtn.disabled = false;
+            declineBackBtn.disabled = false;
+            declineSubmitBtn.innerHTML = 'Submit';
         }
     });
 

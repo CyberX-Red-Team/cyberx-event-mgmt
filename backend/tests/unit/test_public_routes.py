@@ -293,6 +293,8 @@ class TestConfirmParticipationRoute:
         mock_user.pandas_username = None
         mock_user.pandas_password = None
         mock_user.get_effective_permissions.return_value = {"discord.view", "instances.view"}
+        mock_user.adult_on = None  # adult: no under-18 record
+        mock_user.guardian_email_pending = None
 
         mock_event = Mock()
         mock_event.id = 1
@@ -309,6 +311,7 @@ class TestConfirmParticipationRoute:
         # Mock services
         mock_audit = mocker.Mock()
         mock_audit.log_terms_acceptance = mocker.AsyncMock()
+        mock_audit.log = mocker.AsyncMock()
         mocker.patch('app.api.routes.public.AuditService', return_value=mock_audit)
 
         mock_event_service = mocker.Mock()
@@ -318,6 +321,9 @@ class TestConfirmParticipationRoute:
         mock_workflow = mocker.Mock()
         mock_workflow.trigger_workflow = mocker.AsyncMock()
         mocker.patch('app.api.routes.public.WorkflowService', return_value=mock_workflow)
+        mocker.patch('app.services.minor_service.link_waiting_minors', return_value=[])
+        # Activation (credentials email) lives in ParticipantService now
+        mocker.patch('app.services.workflow_service.WorkflowService', return_value=mock_workflow)
 
         # Mock username generation and encryption
         mocker.patch('app.api.routes.public.generate_username', return_value="tuser")
@@ -326,7 +332,8 @@ class TestConfirmParticipationRoute:
         data = {
             "confirmation_code": "code123",
             "terms_accepted": True,
-            "terms_version": "1.0"
+            "terms_version": "1.0",
+            "age_attested": True,
         }
 
         result = await confirm_participation(request=mock_request, data=data, db=mock_db)
@@ -353,6 +360,8 @@ class TestConfirmParticipationRoute:
         mock_user.pandas_username = "tsponsor"
         mock_user.pandas_password = "existing_password"
         mock_user.get_effective_permissions.return_value = {"discord.view", "participants.view"}
+        mock_user.adult_on = None  # adult: no under-18 record
+        mock_user.guardian_email_pending = None
 
         mock_event = Mock()
         mock_event.id = 1
@@ -369,6 +378,7 @@ class TestConfirmParticipationRoute:
         # Mock services
         mock_audit = mocker.Mock()
         mock_audit.log_terms_acceptance = mocker.AsyncMock()
+        mock_audit.log = mocker.AsyncMock()
         mocker.patch('app.api.routes.public.AuditService', return_value=mock_audit)
 
         mock_event_service = mocker.Mock()
@@ -378,11 +388,13 @@ class TestConfirmParticipationRoute:
         mock_workflow = mocker.Mock()
         mock_workflow.trigger_workflow = mocker.AsyncMock()
         mocker.patch('app.api.routes.public.WorkflowService', return_value=mock_workflow)
+        mocker.patch('app.services.minor_service.link_waiting_minors', return_value=[])
 
         data = {
             "confirmation_code": "code123",
             "terms_accepted": True,
-            "terms_version": "1.0"
+            "terms_version": "1.0",
+            "age_attested": True,
         }
 
         result = await confirm_participation(request=mock_request, data=data, db=mock_db)
@@ -480,6 +492,7 @@ class TestDeclineParticipationRoute:
         mock_workflow = mocker.Mock()
         mock_workflow.trigger_workflow = mocker.AsyncMock(return_value=0)
         mocker.patch('app.api.routes.public.WorkflowService', return_value=mock_workflow)
+        mocker.patch('app.services.minor_service.link_waiting_minors', return_value=[])
 
         data = {
             "confirmation_code": "code123",
@@ -533,6 +546,7 @@ class TestDeclineParticipationRoute:
         mock_workflow = mocker.Mock()
         mock_workflow.trigger_workflow = mocker.AsyncMock(return_value=0)
         mocker.patch('app.api.routes.public.WorkflowService', return_value=mock_workflow)
+        mocker.patch('app.services.minor_service.link_waiting_minors', return_value=[])
 
         data = {"confirmation_code": "code123"}
 

@@ -111,6 +111,61 @@ Multi-stage reminder system for participants who haven't confirmed. The backgrou
 
 ---
 
+## Data Retention
+
+A daily job (`app/tasks/data_retention.py`) applies the retention periods published in the [Privacy Policy](https://cyberxredteam.org/privacy). The defaults match the policy: change a period here only together with the policy.
+
+| Variable | Required | Web | Worker | Default | Description |
+|----------|----------|-----|--------|---------|-------------|
+| `RETENTION_ENABLED` | No | Yes | Yes | `false` | Master toggle. When `false` the job runs as a dry run: it records what it would delete (counts only) and changes nothing. |
+| `RETENTION_INVITEE_MONTHS` | No | Yes | Yes | `12` | Invitees who never registered are deleted this many months after their latest invitation, unless they asked to be invited to future events. |
+| `RETENTION_INACTIVE_ACCOUNT_MONTHS` | No | Yes | Yes | `24` | Accounts are deleted after this many months without taking part in an event. Admin and sponsor roles are exempt. Signing in or an admin retention hold also keeps the account. |
+| `RETENTION_INACTIVE_WARNING_DAYS` | No | Yes | Yes | `30` | Days between the deletion notice email and the inactive-account deletion. |
+| `RETENTION_LOG_DAYS` | No | Yes | Yes | `365` | Audit log entries, email delivery records, VPN requests, finished email queue rows and synced Keycloak sync rows older than this are deleted. |
+| `RETENTION_EVENT_CLOSEOUT_DAYS` | No | Yes | Yes | `30` | Admins get a weekly reminder (and a dashboard warning) for events that ended this many days ago and aren't archived yet. Events are never archived automatically. |
+| `RETENTION_JOB_HOUR_UTC` | No | Yes | Yes | `3` | Hour (UTC) the daily job runs, at minute 30. |
+| `RETENTION_BATCH_SIZE` | No | Yes | Yes | `5000` | Rows per `DELETE` statement when purging logs, to avoid long locks. |
+
+**Notes:**
+- Each run writes one `DATA_RETENTION_RUN` audit entry holding counts only, and each person it deletes gets a `RETENTION_DELETE` entry holding only their user ID and the rule (`never_registered_invitees` or `inactive_accounts`). Both are kept past `RETENTION_LOG_DAYS`. Admin > Settings > Privacy & Data Retention shows the latest run and has a "Dry run now" button (`POST /api/admin/retention/dry-run`).
+- Review a dry run against a copy of production data before setting `RETENTION_ENABLED=true`.
+- Participant deletion (manual, data-deletion request, or retention) always removes the person's email/name copies from other tables. CPE certificate records keep the printed name so certificates stay verifiable.
+
+---
+
+## Privacy & Consent
+
+| Variable | Required | Web | Worker | Default | Description |
+|----------|----------|-----|--------|---------|-------------|
+| `PRIVACY_POLICY_URL` | No | Yes | Yes | `https://cyberxredteam.org/privacy` | Linked from invitation and reminder emails (`{privacy_policy_url}` template variable; appended automatically to locally rendered templates). |
+| `PRIVACY_CONTACT_EMAIL` | No | Yes | Yes | `hello@cyberxredteam.org` | Contact address shown in deletion notices and on the consent-withdrawal page. |
+| `LEGACY_FUTURE_INVITES_ENABLED` | No | Yes | Yes | `true` | Transition toggle. When `true`, people with no recorded future-contact choice (records created before the choice was collected) still receive automatic next-event invitations. Set to `false` once they've had a chance to record a choice. People who chose "no" are never auto-invited, either way. |
+| `INVITE_SUPPRESSION_KEY` | No | Yes | Yes | `""` | Key for hashing do-not-invite list entries. Empty = derived from `SECRET_KEY`. Changing it (or `SECRET_KEY` while this is empty) makes existing entries unmatchable. |
+
+**Notes:**
+- SendGrid dynamic templates render on SendGrid's side, so add `{{privacy_policy_url}}` (and `{{future_contact_withdraw_url}}` for future-event invitations) to those templates in SendGrid.
+- Bulk/custom emails marked "Announcement or future-event invitation" go only to people who asked for them (admins and sponsors always included) and carry a one-click link to stop them.
+
+---
+
+## Personal-Data Export
+
+Access requests: admins export a person's data (Admin > Invitees > Export), people download their own from Profile > Privacy, and a parent/guardian downloads a linked minor's from the portal.
+
+| Variable | Required | Web | Worker | Default | Description |
+|----------|----------|-----|--------|---------|-------------|
+| `DATA_EXPORT_LINK_EXPIRY_DAYS` | No | Yes | Yes | `7` | Lifetime of the emailed download link. R2 presigned URLs can't exceed 7 days. |
+| `DATA_EXPORT_R2_PREFIX` | No | Yes | Yes | `exports/` | R2 prefix for emailed export ZIPs. |
+| `DATA_EXPORT_RETENTION_DAYS` | No | Yes | Yes | `30` | The daily retention job deletes stored export ZIPs older than this. |
+| `DATA_EXPORT_SELF_SERVICE_HOURS` | No | Yes | Yes | `24` | One self-service (or guardian) export per person per this many hours. |
+
+**Notes:**
+- The emailed link goes only to the address on file. It needs R2 configured and is refused when `STAGING_STUB_EXTERNALS` is set (staging shares production's bucket); "Download" still works there.
+- Export contents come from the personal-data registry's per-table allowlists (`app/services/personal_data_registry.py`); secrets and other people's data are never included.
+- Admin exports need the `participants.export_data` permission (system Admin role only by default).
+
+---
+
 ## VPN (WireGuard)
 
 | Variable | Required | Web | Worker | Default | Description |
@@ -536,3 +591,23 @@ POWERDNS_API_KEY=your-powerdns-api-key
 - [Supabase Setup](SUPABASE_SETUP.md)
 - [Testing Email Guide](TESTING_EMAIL_GUIDE.md)
 - [Keycloak Password Sync Design](backend/docs/keycloak-password-sync-design.md)
+
+
+## Cloudflare / PlanetScale migration settings (pre-cutover)
+
+All default to the current behaviour. Details: [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md#secrets-and-variables).
+
+| Variable | Default | Description |
+|---|---|---|
+| `SCHEDULER_MODE` | `apscheduler` | `external`: periodic jobs are triggered by the Cloudflare cron Worker via `/api/internal/jobs/{name}` |
+| `INTERNAL_API_SECRET` | empty | Shared secret (`X-Internal-Auth`) for `/api/internal/*`; empty = those routes return 404 |
+| `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | `20`, `50` | SQLAlchemy pool (PlanetScale: `5`, `5`) |
+| `DB_POOL_RECYCLE_SECONDS`, `DB_POOL_TIMEOUT_SECONDS` | `-1`, `30` | Pool recycle (PlanetScale: `1800`) and checkout timeout |
+| `DB_SSL_MODE` | empty | `require`, `verify-ca` or `verify-full`; `sslmode` in `DATABASE_URL` is also honoured |
+| `DB_SSL_ROOT_CERT` | empty | CA bundle for `verify-*` (empty = system trust store) |
+| `DB_PGBOUNCER_MODE` | `false` | Set when connecting through a transaction-mode PgBouncer |
+| `DB_APPLICATION_NAME` | empty | `application_name` for `pg_stat_activity` / Insights |
+| `SIDECAR_PROVIDER` | `render` | `cloudflare` selects the (not yet implemented) Cloudflare Containers sidecar manager |
+| `CLOUDFLARE_SIDECAR_URL` | empty | Sidecar control Worker URL (Phase 3) |
+| `DOWNLOAD_LINK_MODE` | `r2` | New value `edge`: links served by the edge Worker from R2 (`DOWNLOAD_SECRET`, `DOWNLOAD_BASE_URL`) |
+| `RUN_MIGRATIONS_ON_START` | `true` | Container image only: run `alembic upgrade head` before starting uvicorn |
