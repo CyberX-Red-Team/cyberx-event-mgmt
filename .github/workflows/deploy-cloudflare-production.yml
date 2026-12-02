@@ -1,13 +1,19 @@
-name: Deploy to Cloudflare (production, pre-cutover)
+name: Deploy to Cloudflare (production)
 
-# PRE-CUTOVER: manual only. Render (deploy-production.yml) remains the live
-# production deploy until the cutover checklist in docs/CLOUDFLARE_MIGRATION.md
-# flips this to run on v* tags.
+# Runs on release tags (v*) and on demand; every run waits for a reviewer on the
+# cloudflare-production environment. Replaced the Render production deploy
+# (deploy-production.yml, removed at the Phase C cutover).
 #
-# Order: tests -> migrations (PlanetScale, migration role) -> Workers + container
-# image -> smoke test /health through the edge Worker. Migrations run BEFORE
-# the new code (expand/contract: every migration must work with the old code).
+# Order: tests -> migrations (migration role; DB_SSL_MODE from the environment)
+# -> Workers + container image -> smoke test through the edge Worker (/health shows
+# the new commit, then /health/ready proves the database is reachable).
+# Migrations run BEFORE the new code (expand/contract: every migration must work
+# with the old code).
 on:
+  # Release tags deploy production; each run waits for a reviewer on the
+  # cloudflare-production environment.
+  push:
+    tags: [ 'v*' ]
   workflow_dispatch:
     inputs:
       run_migrations:
@@ -49,7 +55,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Python
-        if: inputs.run_migrations
+        if: github.event_name == 'push' || inputs.run_migrations
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -57,7 +63,7 @@ jobs:
           cache-dependency-path: 'backend/requirements*.txt'
 
       - name: Run migrations (migration role)
-        if: inputs.run_migrations
+        if: github.event_name == 'push' || inputs.run_migrations
         working-directory: backend
         env:
           # Owner of the schema; the app role has no DDL rights (scripts/db/roles.sql).
@@ -93,7 +99,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WRANGLER_SEND_METRICS: 'false'
-          WORKERS: ${{ inputs.workers }}
+          WORKERS: ${{ inputs.workers || 'portal cron edge' }}
           DOCKER_DEFAULT_PLATFORM: linux/amd64
         run: |
           # Same script as manual deploys (stamps GIT_COMMIT, validates names).
