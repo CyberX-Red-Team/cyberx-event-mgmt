@@ -17,7 +17,8 @@ on:
       workers:
         description: 'Workers to deploy, in order (space-separated)'
         type: string
-        default: 'portal queue-consumer webhooks cron edge'
+        # queue-consumer and webhooks join once production Phase 1 exists (queues, Hyperdrive).
+        default: 'portal cron edge'
 
 concurrency:
   group: deploy-cloudflare-production
@@ -61,7 +62,8 @@ jobs:
         env:
           # Owner of the schema; the app role has no DDL rights (scripts/db/roles.sql).
           DATABASE_URL: ${{ secrets.PLANETSCALE_MIGRATION_DATABASE_URL }}
-          DB_SSL_MODE: verify-full
+          # Environment variable DB_SSL_MODE overrides ("require" while production is on Supabase).
+          DB_SSL_MODE: ${{ vars.DB_SSL_MODE || 'verify-full' }}
           SECRET_KEY: migrations-only
         run: |
           test -n "$DATABASE_URL" || { echo "::error::PLANETSCALE_MIGRATION_DATABASE_URL is not set"; exit 1; }

@@ -281,6 +281,42 @@ resume the Render service, and set `DATABASE_URL` back. If writes already
 happened on PlanetScale, dump them back with the same script, swapping source
 and target. Keep Supabase and Render for **14 days** after cutover.
 
+### Phase C runbook: production portal to Cloudflare (database stays on Supabase)
+
+Same steps as the staging cutover (2026-12-01). Deploy the **same release tag** that Render
+production runs, so only the platform changes. The config this needs is in the repo from
+v1.8.1: portal `SCHEDULER_MODE=external` and `DB_SSL_MODE=require` (Supabase); edge on
+`cyberx-tools` with workers.dev on; cron bound to the portal with its scheduler off.
+
+**Before the switch**
+- A2. Portal Worker secrets: copy Render production's environment (`wrangler secret put … --env production`).
+  `DATABASE_URL` = Supabase production's **direct** connection (5432). New: `DOWNLOAD_SECRET`
+  (same value on the edge Worker) and `INTERNAL_API_SECRET` (same value on the cron Worker).
+- A3. GitHub environment `cloudflare-production`: secret `PLANETSCALE_MIGRATION_DATABASE_URL` = Supabase
+  production; variable `DB_SSL_MODE=require`.
+
+**Switch (about 30 minutes, quiet time)**
+
+| # | Who | Step | Check |
+|---|---|---|---|
+| B1 | operator | `npm run deploy:production -- portal edge cron` from a clean checkout of the release tag | edge workers.dev `/health` shows the tag's commit; `/health/ready` 200 |
+| B2 | operator | Smoke test via workers.dev: `/login` 200, CPE PDF (Gotenberg), an edge download link | |
+| B3 | owner | Render → cyberx-event-mgmt-production → Settings → Custom Domains → delete `events.cyberxredteam.org` | |
+| B4 | owner | Cloudflare DNS: delete the `events` CNAME (→ `cyberx-event-mgmt-production.onrender.com`, DNS only). Read the name twice: `staging.events` is no longer a DNS record, but check anyway. | |
+| B5 | operator | Deploy edge with the custom domain (branch `feature/phase-c-switch`: route uncommented) | 1–2 min of TLS errors, then `/health` has no `rndr-id` header and shows the tag's commit; `/health/ready` 200 |
+| B6 | owner | Suspend Render production (stops its APScheduler) | |
+| B7 | operator | Deploy cron with `SCHEDULER_ENABLED=true` (same branch) | `external-cron` row in `scheduler_status`, jobs `ok` |
+| B8 | owner | Log in as admin and as a participant; event page; email queue | |
+| B9 | operator | Merge `feature/phase-c-switch`: route and scheduler on in config, production workflow on `v*` tags (with approval), remove `deploy-production.yml` (Render) and `deploy.yml` | after B5, or tagging would deploy too early |
+
+No double-running jobs: the Cloudflare portal runs no periodic jobs until B7, and Render's stop at B6.
+Downtime: only the 1–2 minutes of certificate issuance at B5, for clients that already resolve to
+Cloudflare; until B6 the rest still reach Render.
+
+Rollback (database untouched, about 5 minutes): remove the edge custom domain; deploy cron with
+`SCHEDULER_ENABLED=false`; resume Render production; re-add the CNAME (DNS only) and the Render custom domain.
+Afterwards: keep Render production suspended for 14 days, then delete it and its Gotenberg/step-ca services.
+
 ### Phase 4 (later)
 
 Outbound email via Queue ([design](#outbound-email-design-later-phase));

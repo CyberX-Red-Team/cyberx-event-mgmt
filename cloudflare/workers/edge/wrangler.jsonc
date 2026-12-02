@@ -30,11 +30,12 @@
       "vars": { "MAINTENANCE_MODE": "false" }
     },
     "production": {
-      // Uncomment at production cutover:
+      // Phase C step B5 adds the custom domain (see docs/CLOUDFLARE_MIGRATION.md, "Phase C runbook"):
       // "routes": [{ "pattern": "events.cyberxredteam.org", "custom_domain": true }],
-      "workers_dev": false,
+      // workers.dev lets us test production before DNS moves (Phase C step B2).
+      "workers_dev": true,
       "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
-      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-files-production" }],
+      "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "cyberx-tools" }],
       "ratelimits": [{ "name": "LOGIN_RATE_LIMITER", "namespace_id": "1003", "simple": { "limit": 10, "period": 60 } }],
       "vars": { "MAINTENANCE_MODE": "false" }
     }
