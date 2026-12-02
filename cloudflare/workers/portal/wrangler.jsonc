@@ -126,12 +126,15 @@
         "FRONTEND_URL": "https://events.cyberxredteam.org",
         "ALLOWED_HOSTS": "events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "false",
-        "SCHEDULER_MODE": "apscheduler",
+        // Jobs come from the cron Worker (as on staging); the container runs no periodic jobs.
+        "SCHEDULER_MODE": "external",
         "RUN_MIGRATIONS_ON_START": "false",
         // At most 8 connections per container (PlanetScale PS-5/PS-DEV allow 25): two containers
         // overlapping during a deploy (16) + Hyperdrive (origin limit 5) + CI/backup still fit.
         "DB_POOL_SIZE": "5", "DB_MAX_OVERFLOW": "3", "DB_POOL_RECYCLE_SECONDS": "1800",
-        "DB_SSL_MODE": "verify-full", "DB_APPLICATION_NAME": "cyberx-portal-production",
+        // PHASE C: still on Supabase, whose certificate isn't from a public CA. Set "verify-full"
+        // at Phase D, when DATABASE_URL moves to PlanetScale.
+        "DB_SSL_MODE": "require", "DB_APPLICATION_NAME": "cyberx-portal-production",
         "DOWNLOAD_LINK_MODE": "edge", "DOWNLOAD_BASE_URL": "https://events.cyberxredteam.org",
         "AGENT_TRUST_PROXY_HEADERS": "true",
         "SIDECAR_PROVIDER": "cloudflare", "GOTENBERG_URL": "http://gotenberg.cyberx.internal",
