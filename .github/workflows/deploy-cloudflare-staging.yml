@@ -90,12 +90,9 @@ jobs:
           WORKERS: ${{ inputs.workers }}
           DOCKER_DEFAULT_PLATFORM: linux/amd64
         run: |
-          for w in $WORKERS; do
-            case "$w" in portal|queue-consumer|webhooks|cron|edge) ;; *) echo "::error::unknown worker $w"; exit 1;; esac
-            echo "::group::deploy $w"
-            (cd "workers/$w" && npx wrangler deploy --env staging --var "GIT_COMMIT:${GITHUB_SHA}")
-            echo "::endgroup::"
-          done
+          # Same script as manual deploys (stamps GIT_COMMIT, validates names).
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/deploy.sh staging $WORKERS
 
       - name: Smoke test /health through the edge Worker
         env:
@@ -117,6 +114,15 @@ jobs:
             sleep 15
           done
           [ "$commit" = "$expected" ] || { echo "::error::commit $expected not live after 15 minutes"; exit 1; }
+
+          # /health stays 200 without a database (so a DB blip can't block the
+          # container from starting); /health/ready is 503 until it can query.
+          deadline=$(( $(date +%s) + 120 ))
+          until [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$EDGE_URL/health/ready")" = "200" ]; do
+            [ "$(date +%s)" -lt "$deadline" ] || { echo "::error::$expected is live but cannot reach its database: $(curl -s --max-time 10 "$EDGE_URL/health/ready")"; exit 1; }
+            echo "  waiting for the database"; sleep 10
+          done
+          echo "✅ Database reachable"
 
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$EDGE_URL/api/auth/login" -H 'Content-Type: application/json' -d '{}')
           [ "$code" = "403" ] || [ "$code" = "422" ] || { echo "::error::login returned $code"; exit 1; }
