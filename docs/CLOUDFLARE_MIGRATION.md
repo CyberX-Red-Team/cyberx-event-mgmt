@@ -561,7 +561,7 @@ WAL is kept as long as the oldest backup. Configure:
    API token scoped to it only). R2 lifecycle rule: delete `*/nightly/` after 35
    days (lifecycle rules can be scoped by prefix). About 30 MB × 35 ≈ 1 GB,
    within R2's free 10 GB-month.
-4. **Restore drill** once before cutover and once a year: restore a backup to a new branch, run the
+4. **Restore drill** once before cutover (done on staging 2026-12-02: ~2 minutes) and once a year: restore a backup to a new branch, run the
    steps below, and time them.
 
 ### Restore runbook
@@ -570,10 +570,19 @@ A PlanetScale backup restores to a **new branch**. Roles and object ownership
 carry over, but **role passwords are reset**. Whether extensions carry over
 isn't documented; the app uses none.
 
-1. Restore the backup to a new branch (e.g. `restore-YYYYMMDD`).
-2. On the new branch, reset the passwords for `cyberx_app`, `cyberx_migrator` and `cyberx_readonly` (dashboard).
-3. `ADMIN_DATABASE_URL=… MIGRATOR_DATABASE_URL=… scripts/db/apply_roles.sh` (use the new passwords; role names carry the new branch's `.<branchid>` suffix, so pass `APP_ROLE` etc. if they changed).
-4. Check: `select version_num from alembic_version;` and row counts for `users`, `event_participations` and `email_events`.
+Drilled on staging 2026-12-02 (point-in-time restore to a minute 25 minutes
+earlier): **about 2 minutes end to end** (restore 72 s, roles 2 s, checks 10 s) for a 31 MB database.
+
+1. Restore to a new branch: `pscale branch create cyberx restore-YYYYMMDD --from <branch> --restore-point <UTC time>`
+   (point in time, at least 5 minutes ago), or `--restore <backup id>`. It comes up as a **production**
+   branch on PS-10 single node (weekly maintenance window; resize down if it stays).
+2. **Delete every `cyberx_admin_tmp*` role on the new branch** (`pscale role list`, then `pscale role delete … --force`).
+   A restore brings roles back **without their expiry**, so a temporary admin would live forever.
+3. Reset the passwords: `pscale role reset cyberx <new branch> <role id> --force` for `cyberx_app`,
+   `cyberx_migrator` and `cyberx_readonly`. Logins keep the same `pscale_api_<id>` name with the new branch's suffix.
+   Grants, default privileges and role settings survive the restore: **`apply_roles.sh` is not needed** (verified).
+4. Check: `select version_num from alembic_version;`, row counts per table, and the newest
+   `scheduler_status.last_heartbeat` (should be just before the restore point).
 5. Repoint the apps. `wrangler secret put DATABASE_URL --env production` (portal Worker), update both Hyperdrive configs
    (`wrangler hyperdrive update <id> --connection-string=…`), and update the GitHub secrets
    `PLANETSCALE_MIGRATION_DATABASE_URL` and `BACKUP_DATABASE_URL`. Then redeploy the portal so the container restarts.
