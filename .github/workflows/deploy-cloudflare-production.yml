@@ -96,6 +96,7 @@ jobs:
         run: |
           # Same script as manual deploys (stamps GIT_COMMIT, validates names).
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # shellcheck disable=SC2086  # $WORKERS is a space-separated list on purpose
           bash scripts/deploy.sh production $WORKERS
 
       - name: Smoke test /health through the edge Worker

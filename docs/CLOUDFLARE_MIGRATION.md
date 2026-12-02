@@ -640,7 +640,8 @@ Separate PR. Do staging first, then production about a week later.
 **Provision**
 - [ ] Cloudflare: Workers Paid plan; queues and DLQs per env; Hyperdrive per env; R2 backup bucket + lifecycle rule + scoped API token; custom domains `webhooks[-staging].cyberxredteam.org`.
 - [ ] PlanetScale: production PS-5 in us-east-1 plus staging (empty dev branch or second PS-5); roles `cyberx_app`, `cyberx_migrator`, `cyberx_readonly`; `scripts/db/apply_roles.sh`; daily 30-day backup schedule; IP restrictions or private connectivity as appropriate (private connectivity alone does not block public access); webhooks for `branch.anomaly`, `branch.out_of_memory`, `branch.start_maintenance`, `cluster.storage`.
-- [ ] GitHub environments: `cloudflare-staging`, `cloudflare-production` (**required reviewers**), `db-backup-staging`, `db-backup-production`.
+- [x] GitHub environments `cloudflare-staging` (branch `staging`) and `cloudflare-production` (`main` and `v*` tags, **required reviewer**, token + account ID set; add `PLANETSCALE_MIGRATION_DATABASE_URL` and `CLOUDFLARE_EDGE_URL` at cutover).
+- [ ] GitHub environments `db-backup-staging`, `db-backup-production`.
 
 **Secrets added**
 - [ ] `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`. Start from the **Edit Cloudflare Workers** token template, then add account-level **Containers Edit** and zone-level **Workers Routes Edit** for `cyberxredteam.org` (routes and custom domains). Binding existing queues, Hyperdrive configs and buckets needs no extra permission; creating them from CI would need **Queues Edit**, **Hyperdrive Edit** and **Workers R2 Storage Edit**. Which of Containers Edit and Cloudchamber Edit `wrangler deploy` needs isn't documented **(unconfirmed)**: if a deploy fails with a permissions error, add Cloudchamber Edit.
@@ -661,8 +662,9 @@ Separate PR. Do staging first, then production about a week later.
 - [ ] Event VMs: cloud-init download links switch automatically with `DOWNLOAD_LINK_MODE=edge`. Links in VMs that are already running keep working until they expire.
 
 **Workflows**
-- [ ] Remove `deploy-staging.yml`, `deploy-production.yml` (Render) and `deploy.yml` (legacy SSH; manual-only, marked disabled, unused).
-- [ ] `deploy-cloudflare-staging.yml`: add `workflow_run: { workflows: ["Run Tests"], types: [completed], branches: [staging] }` with the same success/push guard as today's staging deploy.
+- [x] Remove `deploy-staging.yml` (Render staging; done 2026-12-02).
+- [ ] Remove `deploy-production.yml` (Render) and `deploy.yml` (legacy SSH; manual-only, marked disabled, unused) at the production cutover.
+- [x] `deploy-cloudflare-staging.yml` runs on every push to `staging` (its own test job gates the deploy; `test.yml` no longer runs on push, so the suite runs once). A `workflow_run` trigger would only fire from a file on `main`. Environment `cloudflare-staging` (staging branch only): `CLOUDFLARE_API_TOKEN` (account token), `CLOUDFLARE_ACCOUNT_ID`, `PLANETSCALE_MIGRATION_DATABASE_URL`, var `CLOUDFLARE_EDGE_URL`.
 - [ ] `deploy-cloudflare-production.yml`: add `push: tags: ['v*']`.
 - [ ] `db-backup-to-r2.yml`: uncomment the nightly schedule.
 - [ ] Update `CI_CD_SETUP.md` (remove the "pre-cutover" markers).
