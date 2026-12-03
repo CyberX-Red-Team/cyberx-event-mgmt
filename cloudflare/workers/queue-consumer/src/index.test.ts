@@ -145,10 +145,10 @@ describe.skipIf(!PG_URL)("pgStore against PostgreSQL", () => {
 
   it("stores payload as JSON, links user, sets processed=false", async () => {
     await seedUser("j@example.com", "GOOD", 0);
-    await ingestSendgridEvents(pgStore(sql), [{ email: "j@example.com", event: "open", sg_event_id: "j1", n: 1 }]);
+    await ingestSendgridEvents(pgStore(sql), [{ email: "j@example.com", event: "deferred", sg_event_id: "j1", n: 1 }]);
     const [row] = await sql<{ user_id: number; processed: boolean; ev: string }[]>`
       SELECT user_id, processed, payload->>'event' AS ev FROM email_events WHERE sendgrid_event_id = 'j1'`;
-    expect(row).toEqual({ user_id: 1, processed: false, ev: "open" });
+    expect(row).toEqual({ user_id: 1, processed: false, ev: "deferred" });
   });
 
   it("rolls the whole message back on failure", async () => {
