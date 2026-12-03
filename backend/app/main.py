@@ -261,6 +261,7 @@ csrf_exempt_urls = [
     "/api/public/confirm",     # Public confirmation endpoint
     "/api/public/decline",     # Public decline endpoint
     "/future-contact/withdraw",  # Consent withdrawal: signed token; mail clients' one-click POST has no CSRF cookie
+    "/surveys/opt-out",        # Survey opt-out: signed token; one-click POST has no CSRF cookie (can only turn surveys off)
     "/health",                 # Health check
     "/api/license/blob",       # VM-facing license endpoint (Bearer token auth)
     "/api/license/queue/acquire",  # VM-facing queue acquire (Bearer token auth)

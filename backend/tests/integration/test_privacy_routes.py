@@ -6,7 +6,7 @@ from sqlalchemy import select
 from app.models.audit_log import AuditLog
 from app.models.invite_suppression import InviteSuppression
 from app.models.user import User
-from app.services.consent_service import make_withdraw_token
+from app.services.consent_service import make_survey_opt_out_token, make_withdraw_token
 from app.services.invite_suppression_service import SUPPRESSED_MESSAGE, email_hmac
 from tests.personal_data_seed import make_user
 
@@ -193,6 +193,84 @@ async def test_profile_privacy_toggle(authenticated_invitee_client, db_session, 
     assert (await _reload(db_session, invitee_user.id)).future_contact_consent is True
     got = await authenticated_invitee_client.get("/api/user/privacy")
     assert got.json()["future_contact_consent"] is True
+
+
+# ------------------------------------------------------------- survey opt-out
+
+async def test_opening_survey_link_only_asks(client, db_session):
+    """A GET (what email scanners and link previews do) changes nothing."""
+    user = await make_user(db_session, "fan@example.org")
+    token = make_survey_opt_out_token(user.id)
+    resp = await client.get(f"/surveys/opt-out?token={token}")
+    assert resp.status_code == 200
+    assert "Stop survey emails" in resp.text and f'value="{token}"' in resp.text
+    assert (await _reload(db_session, user.id)).survey_opt_out is False
+
+
+async def test_survey_confirm_button_opts_out(client, db_session):
+    user = await make_user(db_session, "fan@example.org")
+    resp = await client.post("/surveys/opt-out", data={"token": make_survey_opt_out_token(user.id)})
+    assert resp.status_code == 200 and "Done." in resp.text
+    reloaded = await _reload(db_session, user.id)
+    assert reloaded.survey_opt_out is True and reloaded.survey_opt_out_at is not None
+    entries = (await db_session.execute(
+        select(AuditLog).where(AuditLog.action == "PRIVACY_CHOICES_RECORDED")
+    )).scalars().all()
+    assert [(e.details["source"], e.details["survey_opt_out"]) for e in entries] == [("survey_link", True)]
+
+
+async def test_survey_one_click_post_opts_out(client, db_session):
+    user = await make_user(db_session, "fan@example.org")
+    resp = await client.post(
+        f"/surveys/opt-out?token={make_survey_opt_out_token(user.id)}",
+        content="List-Unsubscribe=One-Click",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert resp.status_code == 200
+    assert (await _reload(db_session, user.id)).survey_opt_out is True
+
+
+async def test_survey_link_rejects_forged_and_withdraw_tokens(client, db_session):
+    user = await make_user(db_session, "fan@example.org", future_contact_consent=True)
+    for bad in (f"eyJ1Ijo{user.id}fQ.forged", make_withdraw_token(user.id)):
+        assert (await client.get(f"/surveys/opt-out?token={bad}")).status_code == 400
+        assert (await client.post("/surveys/opt-out", data={"token": bad})).status_code == 400
+    reloaded = await _reload(db_session, user.id)
+    assert reloaded.survey_opt_out is False and reloaded.future_contact_consent is True
+
+
+async def test_survey_page_when_already_opted_out(client, db_session):
+    user = await make_user(db_session, "fan@example.org", survey_opt_out=True)
+    resp = await client.get(f"/surveys/opt-out?token={make_survey_opt_out_token(user.id)}")
+    assert resp.status_code == 200
+    assert "Stop survey emails</button>" not in resp.text and "You're not receiving survey emails" in resp.text
+
+
+def test_survey_opt_out_post_is_csrf_exempt():
+    from app.main import csrf_exempt_urls
+    assert "/surveys/opt-out" in csrf_exempt_urls
+
+
+async def test_profile_survey_toggle(authenticated_invitee_client, db_session, invitee_user):
+    got = await authenticated_invitee_client.get("/api/user/privacy")
+    assert got.json()["survey_opt_out"] is False
+    resp = await authenticated_invitee_client.put("/api/user/privacy", json={"survey_opt_out": True})
+    assert resp.status_code == 200 and resp.json()["survey_opt_out"] is True
+    reloaded = await _reload(db_session, invitee_user.id)
+    assert reloaded.survey_opt_out is True and reloaded.future_contact_consent == invitee_user.future_contact_consent
+    # Updating only future-contact consent leaves the survey choice alone.
+    resp = await authenticated_invitee_client.put("/api/user/privacy", json={"future_contact_consent": True})
+    assert resp.status_code == 200
+    assert (await _reload(db_session, invitee_user.id)).survey_opt_out is True
+    # And opting back in clears the timestamp.
+    await authenticated_invitee_client.put("/api/user/privacy", json={"survey_opt_out": False})
+    reloaded = await _reload(db_session, invitee_user.id)
+    assert reloaded.survey_opt_out is False and reloaded.survey_opt_out_at is None
+
+
+async def test_profile_privacy_put_needs_a_field(authenticated_invitee_client):
+    resp = await authenticated_invitee_client.put("/api/user/privacy", json={})
+    assert resp.status_code == 422
 
 
 # ------------------------------------------------------------- admin tools

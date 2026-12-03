@@ -100,7 +100,7 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
         key="users",
         model=User,
         on_delete="delete",
-        export_columns=('email', 'first_name', 'last_name', 'country', 'confirmed', 'confirmed_at', 'decline_reason', 'email_status', 'terms_accepted', 'terms_accepted_at', 'terms_version', 'pandas_username', 'discord_username', 'snowflake_id', 'confirmed_in_person', 'is_active', 'future_contact_consent', 'future_contact_consent_at', 'age_attestation', 'age_attested_at', 'birth_year_month', 'adult_on', 'guardian_link_status', 'invite_sent', 'last_invite_sent', 'reminder_1_sent_at', 'reminder_2_sent_at', 'reminder_3_sent_at', 'password_email_sent', 'survey_email_sent', 'last_login_at', 'retention_hold_until', 'deletion_warning_sent_at', 'theme_preference', 'created_at', 'updated_at'),
+        export_columns=('email', 'first_name', 'last_name', 'country', 'confirmed', 'confirmed_at', 'decline_reason', 'email_status', 'terms_accepted', 'terms_accepted_at', 'terms_version', 'pandas_username', 'discord_username', 'snowflake_id', 'confirmed_in_person', 'is_active', 'future_contact_consent', 'future_contact_consent_at', 'survey_opt_out', 'survey_opt_out_at', 'age_attestation', 'age_attested_at', 'birth_year_month', 'adult_on', 'guardian_link_status', 'invite_sent', 'last_invite_sent', 'reminder_1_sent_at', 'reminder_2_sent_at', 'reminder_3_sent_at', 'password_email_sent', 'survey_email_sent', 'last_login_at', 'retention_hold_until', 'deletion_warning_sent_at', 'theme_preference', 'created_at', 'updated_at'),
         subject_columns=("id",),
         other_person_columns=("sponsor_id", "guardian_user_id", "guardian_link_status"),
         # Legacy copy of the referrer's email, and the guardian email a minor typed.

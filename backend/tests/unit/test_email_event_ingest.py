@@ -56,8 +56,8 @@ async def test_ingest_scenarios(db_session, scenario):
     result = await ingest_sendgrid_events(db_session, scenario["events"], now_ts=scenario["now_ts"])
 
     expect = scenario["expect"]
-    assert (result.inserted, result.duplicates, result.skipped) == (
-        expect["inserted"], expect["duplicates"], expect["skipped"]
+    assert (result.inserted, result.duplicates, result.skipped, result.ignored) == (
+        expect["inserted"], expect["duplicates"], expect["skipped"], expect.get("ignored", 0)
     )
     rows_after = (await db_session.execute(select(func.count(EmailEvent.id)))).scalar()
     assert rows_after - rows_before == expect["inserted"]
@@ -73,11 +73,11 @@ async def test_events_link_to_user(db_session):
     user = await _make_user(db_session, "link@example.com", "GOOD", None)
     await db_session.commit()
     await ingest_sendgrid_events(
-        db_session, [{"email": "LINK@example.com", "event": "open", "sg_event_id": "l1"}]
+        db_session, [{"email": "LINK@example.com", "event": "deferred", "sg_event_id": "l1"}]
     )
     event = (await db_session.execute(select(EmailEvent).where(EmailEvent.sendgrid_event_id == "l1"))).scalar_one()
     assert event.user_id == user.id
-    assert event.payload["event"] == "open"
+    assert event.payload["event"] == "deferred"
 
 
 async def test_batch_is_all_or_nothing(db_session, monkeypatch):
@@ -91,7 +91,7 @@ async def test_batch_is_all_or_nothing(db_session, monkeypatch):
     monkeypatch.setattr(email_event_ingest, "plan_status_updates", boom)
     events = [
         {"email": "aon@example.com", "event": "bounce", "sg_event_id": "x1", "timestamp": 1},
-        {"email": "aon@example.com", "event": "open", "sg_event_id": "x2", "timestamp": 2},
+        {"email": "aon@example.com", "event": "deferred", "sg_event_id": "x2", "timestamp": 2},
     ]
     with pytest.raises(RuntimeError):
         await ingest_sendgrid_events(db_session, events)
@@ -112,7 +112,7 @@ async def test_route_stores_batch_and_is_idempotent(client, db_session):
     await db_session.commit()
     batch = [
         {"email": "route@example.com", "event": "delivered", "sg_event_id": "r1", "timestamp": 10},
-        {"email": "route@example.com", "event": "open", "sg_event_id": "r2", "timestamp": 11},
+        {"email": "route@example.com", "event": "deferred", "sg_event_id": "r2", "timestamp": 11},
     ]
     first = await client.post(SENDGRID_URL, json=batch)
     assert first.status_code == 200
@@ -127,6 +127,21 @@ async def test_route_stores_batch_and_is_idempotent(client, db_session):
         select(func.count(EmailEvent.id)).where(EmailEvent.sendgrid_event_id.in_(["r1", "r2"]))
     )).scalar()
     assert count == 2
+
+
+async def test_route_drops_open_and_click_events(client, db_session):
+    """The Privacy Policy says we don't track opens or clicks: never stored."""
+    batch = [
+        {"email": "eng@example.com", "event": "open", "sg_event_id": "o1", "timestamp": 10},
+        {"email": "eng@example.com", "event": "click", "sg_event_id": "c1", "timestamp": 11, "url": "https://x"},
+    ]
+    resp = await client.post(SENDGRID_URL, json=batch)
+    assert resp.status_code == 200
+    assert (resp.json()["inserted"], resp.json()["ignored"], resp.json()["skipped"]) == (0, 2, 0)
+    count = (await db_session.execute(
+        select(func.count(EmailEvent.id)).where(EmailEvent.sendgrid_event_id.in_(["o1", "c1"]))
+    )).scalar()
+    assert count == 0
 
 
 async def test_route_returns_500_on_processing_error(client, monkeypatch):

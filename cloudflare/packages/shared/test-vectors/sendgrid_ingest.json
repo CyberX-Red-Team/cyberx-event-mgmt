@@ -70,12 +70,12 @@
         {"event": "delivered", "sg_event_id": "e8"},
         {"email": "x@example.com"},
         "not-an-object",
-        {"email": "nobody@example.com", "event": "open", "sg_event_id": "e9", "timestamp": 1700000000}
+        {"email": "nobody@example.com", "event": "deferred", "sg_event_id": "e9", "timestamp": 1700000000}
       ],
       "expect": {"inserted": 1, "duplicates": 0, "skipped": 3, "users": {}}
     },
     {
-      "name": "missing timestamp uses now; open/click do not change status",
+      "name": "missing timestamp uses now; open events are ignored",
       "now_ts": 2000000000,
       "users": [{"email": "a@example.com", "status": "BOUNCED", "status_ts": 1700000000}],
       "existing_event_ids": [],
@@ -83,7 +83,7 @@
         {"email": "a@example.com", "event": "open", "sg_event_id": "e10", "timestamp": 1800000000},
         {"email": "a@example.com", "event": "group_resubscribe", "sg_event_id": "e11"}
       ],
-      "expect": {"inserted": 2, "duplicates": 0, "skipped": 0,
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 0, "ignored": 1,
                  "users": {"a@example.com": {"status": "GOOD", "status_ts": 2000000000}}}
     },
     {
@@ -96,6 +96,19 @@
         {"email": "n@example.com", "event": "processed", "timestamp": 1700000000}
       ],
       "expect": {"inserted": 2, "duplicates": 0, "skipped": 0, "users": {}}
+    },
+    {
+      "name": "open and click are never stored (Privacy Policy); delivered still counts",
+      "now_ts": 2000000000,
+      "users": [{"email": "b@example.com", "status": "UNKNOWN", "status_ts": null}],
+      "existing_event_ids": [],
+      "events": [
+        {"email": "b@example.com", "event": "open", "sg_event_id": "e20", "timestamp": 1700000001},
+        {"email": "b@example.com", "event": "click", "sg_event_id": "e21", "timestamp": 1700000002, "url": "https://example.com/x"},
+        {"email": "b@example.com", "event": "delivered", "sg_event_id": "e22", "timestamp": 1700000000}
+      ],
+      "expect": {"inserted": 1, "duplicates": 0, "skipped": 0, "ignored": 2,
+                 "users": {"b@example.com": {"status": "GOOD", "status_ts": 1700000000}}}
     }
   ]
 }

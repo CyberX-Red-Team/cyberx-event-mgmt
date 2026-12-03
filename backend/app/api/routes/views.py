@@ -162,6 +162,75 @@ async def withdraw_future_contact(
     return _withdraw_page(request, "done", "")
 
 
+@router.get("/surveys/opt-out", response_class=HTMLResponse)
+async def survey_opt_out_page(
+    request: Request,
+    token: str = "",
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Link in every survey email. Opening it only shows a confirmation with one
+    button (email scanners and link previews fetch links but don't submit forms).
+    """
+    from app.services.consent_service import read_survey_opt_out_token
+
+    user_id = read_survey_opt_out_token(token) if token else None
+    user = await db.get(User, user_id) if user_id else None
+    if user is None:
+        state = "invalid"
+    elif user.survey_opt_out:
+        state = "already"
+    else:
+        state = "confirm"
+    return _survey_page(request, state, token)
+
+
+@router.post("/surveys/opt-out", response_class=HTMLResponse)
+async def survey_opt_out(
+    request: Request,
+    token: str = "",
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Opt out of survey emails. Reached from the confirmation button, or directly by
+    a mail client's one-click unsubscribe (RFC 8058, token in the URL).
+    CSRF-exempt: the signed token authorizes it, and it can only turn surveys off.
+    """
+    from datetime import timezone
+    from app.services.consent_service import read_survey_opt_out_token, set_survey_opt_out
+    from app.services.audit_service import AuditService
+
+    if not token:
+        form = await request.form()
+        token = str(form.get("token") or "")
+    user_id = read_survey_opt_out_token(token) if token else None
+    user = await db.get(User, user_id) if user_id else None
+    if user is None:
+        return _survey_page(request, "invalid", "")
+    if not user.survey_opt_out:
+        set_survey_opt_out(user, True, datetime.now(timezone.utc))
+        await db.commit()
+        await AuditService(db).log(
+            user_id=user.id,
+            action="PRIVACY_CHOICES_RECORDED",
+            resource_type="USER",
+            resource_id=user.id,
+            details={"source": "survey_link", "survey_opt_out": True},
+        )
+    return _survey_page(request, "done", "")
+
+
+def _survey_page(request: Request, state: str, token: str):
+    return templates.TemplateResponse(
+        request,
+        "pages/public/survey_opt_out.html",
+        {"request": request, "state": state, "token": token,
+         "privacy_url": _settings.PRIVACY_POLICY_URL,
+         "contact_email": _settings.PRIVACY_CONTACT_EMAIL},
+        status_code=400 if state == "invalid" else 200,
+    )
+
+
 def _withdraw_page(request: Request, state: str, token: str):
     return templates.TemplateResponse(
         request,

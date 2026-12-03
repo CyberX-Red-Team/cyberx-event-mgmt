@@ -36,8 +36,14 @@ from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
+# Engagement events are never stored: the Privacy Policy says we don't track
+# whether people open our emails or click links in them. If open or click
+# tracking is ever switched on in SendGrid, these events are counted as
+# "ignored" and dropped.
+IGNORED_EVENT_TYPES: frozenset[str] = frozenset({"open", "click"})
+
 # SendGrid event type -> users.email_status. Events not listed (processed,
-# deferred, open, click) are recorded but do not change the status.
+# deferred) are recorded but do not change the status.
 EMAIL_STATUS_MAP: dict[str, str] = {
     "bounce": "BOUNCED",
     "dropped": "BOUNCED",
@@ -74,6 +80,7 @@ class UserState:
 class IngestResult:
     received: int = 0
     skipped: int = 0
+    ignored: int = 0
     inserted: int = 0
     duplicates: int = 0
     status_changes: list[tuple[int, str, str]] = field(default_factory=list)  # (user_id, old, new)
@@ -82,6 +89,7 @@ class IngestResult:
         return {
             "received": self.received,
             "skipped": self.skipped,
+            "ignored": self.ignored,
             "inserted": self.inserted,
             "duplicates": self.duplicates,
             "status_changes": len(self.status_changes),
@@ -95,10 +103,12 @@ def _as_int(value: Any) -> int | None:
         return None
 
 
-def parse_events(raw_events: Iterable[Any]) -> tuple[list[ParsedEvent], int]:
-    """Return (valid events in arrival order, number skipped as malformed)."""
+def parse_events(raw_events: Iterable[Any]) -> tuple[list[ParsedEvent], int, int]:
+    """Return (valid events in arrival order, number skipped as malformed,
+    number ignored as engagement events: see IGNORED_EVENT_TYPES)."""
     parsed: list[ParsedEvent] = []
     skipped = 0
+    ignored = 0
     for raw in raw_events:
         if not isinstance(raw, dict):
             skipped += 1
@@ -107,6 +117,9 @@ def parse_events(raw_events: Iterable[Any]) -> tuple[list[ParsedEvent], int]:
         event_type = raw.get("event")
         if not email or not event_type or not isinstance(email, str) or not isinstance(event_type, str):
             skipped += 1
+            continue
+        if event_type in IGNORED_EVENT_TYPES:
+            ignored += 1
             continue
         sg_event_id = raw.get("sg_event_id")
         parsed.append(
@@ -120,7 +133,7 @@ def parse_events(raw_events: Iterable[Any]) -> tuple[list[ParsedEvent], int]:
                 payload=raw,
             )
         )
-    return parsed, skipped
+    return parsed, skipped, ignored
 
 
 def plan_status_updates(
@@ -189,7 +202,7 @@ async def ingest_sendgrid_events(
 ) -> IngestResult:
     """Ingest one webhook delivery in a single transaction. Raises on failure."""
     result = IngestResult(received=len(raw_events))
-    events, result.skipped = parse_events(raw_events)
+    events, result.skipped, result.ignored = parse_events(raw_events)
     if not events:
         return result
 

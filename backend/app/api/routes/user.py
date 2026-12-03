@@ -1,5 +1,7 @@
 """User preference routes."""
 import logging
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -76,9 +78,12 @@ async def update_theme_preference(
 
 
 class PrivacyPreferences(BaseModel):
-    """The signed-in user's privacy choices."""
-    future_contact_consent: bool = Field(
-        ..., description="Invite me to future CyberX events and send me announcements"
+    """The signed-in user's privacy choices. Send either or both."""
+    future_contact_consent: Optional[bool] = Field(
+        None, description="Invite me to future CyberX events and send me announcements"
+    )
+    survey_opt_out: Optional[bool] = Field(
+        None, description="Don't send me post-event survey emails"
     )
 
 
@@ -92,6 +97,11 @@ async def get_privacy_preferences(
             current_user.future_contact_consent_at.isoformat()
             if current_user.future_contact_consent_at else None
         ),
+        "survey_opt_out": bool(current_user.survey_opt_out),
+        "survey_opt_out_at": (
+            current_user.survey_opt_out_at.isoformat()
+            if current_user.survey_opt_out_at else None
+        ),
     }
 
 
@@ -102,13 +112,22 @@ async def update_privacy_preferences(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Give or withdraw consent to future invitations and announcements."""
+    """Give or withdraw consent to future invitations and announcements, and opt
+    in or out of post-event surveys."""
     from app.services.audit_service import AuditService
-    from app.services.consent_service import set_future_contact_consent
+    from app.services.consent_service import set_future_contact_consent, set_survey_opt_out
     from app.api.utils.request import extract_client_metadata
 
+    if data.future_contact_consent is None and data.survey_opt_out is None:
+        raise HTTPException(status_code=422, detail="Nothing to update")
     user = await db.get(User, current_user.id)
-    set_future_contact_consent(user, data.future_contact_consent)
+    changes = {}
+    if data.future_contact_consent is not None:
+        set_future_contact_consent(user, data.future_contact_consent)
+        changes["future_contact_consent"] = data.future_contact_consent
+    if data.survey_opt_out is not None and data.survey_opt_out != bool(user.survey_opt_out):
+        set_survey_opt_out(user, data.survey_opt_out)
+        changes["survey_opt_out"] = data.survey_opt_out
     await db.commit()
     ip_address, user_agent = extract_client_metadata(request)
     await AuditService(db).log(
@@ -116,11 +135,11 @@ async def update_privacy_preferences(
         action="PRIVACY_CHOICES_RECORDED",
         resource_type="USER",
         resource_id=user.id,
-        details={"source": "profile", "future_contact_consent": data.future_contact_consent},
+        details={"source": "profile", **changes},
         ip_address=ip_address,
         user_agent=user_agent,
     )
-    return {"future_contact_consent": user.future_contact_consent}
+    return {"future_contact_consent": user.future_contact_consent, "survey_opt_out": bool(user.survey_opt_out)}
 
 
 @router.post("/export")
