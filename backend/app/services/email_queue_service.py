@@ -288,6 +288,15 @@ class EmailQueueService:
                         failed_count += 1
                         continue
 
+                    # Opted out of surveys after this was queued: cancel, don't retry.
+                    from app.services.consent_service import is_survey_template
+                    if is_survey_template(email_queue.template_name) and user.survey_opt_out:
+                        email_queue.status = EmailQueueStatus.CANCELLED
+                        email_queue.error_message = "Recipient opted out of surveys"
+                        scrub_finished_email(email_queue)
+                        logger.info("Queue %s cancelled: user %s opted out of surveys", email_queue.id, user.id)
+                        continue
+
                     # Send email
                     queue_vars = email_queue.custom_vars or {}
                     logger.info(

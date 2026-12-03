@@ -1,0 +1,46 @@
+{% extends "layouts/auth.html" %}
+
+{% block title %}Survey emails{% endblock %}
+
+{% block content %}
+<div class="container">
+    <div class="row justify-content-center">
+        <div class="col-lg-6">
+            <div class="card cyber-card border-0 mt-5">
+                <div class="card-body">
+                    <div class="text-center pt-3 pb-2">
+                        <img src="/static/img/cyberx-star-logo.svg" alt="CyberX" style="width: 48px; height: 48px;" class="mb-3 cyber-logo">
+                        <h3 class="cyber-title">Survey emails</h3>
+                    </div>
+                    {% if state == "confirm" %}
+                    <p style="color: #e0e0e0;">Stop post-event survey emails?</p>
+                    <form method="post" action="/surveys/opt-out" class="text-center mt-4">
+                        <input type="hidden" name="token" value="{{ token }}">
+                        <button type="submit" class="btn btn-cyber btn-lg">Stop survey emails</button>
+                    </form>
+                    <p class="small mt-3 mb-0" style="color: rgba(255,255,255,0.5);">
+                        You'll still get essential emails if you're taking part in an event. You can turn surveys back on from your profile.
+                    </p>
+                    {% elif state == "done" %}
+                    <div class="alert alert-success" role="alert">
+                        <strong>Done.</strong>
+                        <p class="mb-0 mt-2">We won't send you survey emails. You can turn them back on from your profile.</p>
+                    </div>
+                    {% elif state == "already" %}
+                    <div class="alert alert-success" role="alert">
+                        <p class="mb-0">You're not receiving survey emails. You can turn them back on from your profile.</p>
+                    </div>
+                    {% else %}
+                    <div class="alert alert-danger" role="alert">
+                        <p class="mb-0">This link isn't valid. Email <a href="mailto:{{ contact_email }}">{{ contact_email }}</a> and we'll update your choice.</p>
+                    </div>
+                    {% endif %}
+                    <p class="small text-muted text-center mt-3 mb-0">
+                        <a href="{{ privacy_url }}" target="_blank" rel="noopener">Privacy Policy</a>
+                    </p>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

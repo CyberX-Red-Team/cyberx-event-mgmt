@@ -1,6 +1,6 @@
 """User/Invitee model."""
 from sqlalchemy import Column, Integer, String, Boolean, BigInteger, Date, TIMESTAMP, Index, ForeignKey, JSON
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, false as sa_false
 from sqlalchemy.orm import relationship
 from sqlalchemy.ext.hybrid import hybrid_property
 import enum
@@ -117,6 +117,10 @@ class User(Base):
     # True = asked to be invited to future events / receive announcements, False = chose not to.
     future_contact_consent = Column(Boolean, nullable=True)
     future_contact_consent_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    # Post-event surveys rely on legitimate interest; anyone can object (opt out)
+    # from their profile or the link in every survey email.
+    survey_opt_out = Column(Boolean, nullable=False, default=False, server_default=sa_false())
+    survey_opt_out_at = Column(TIMESTAMP(timezone=True), nullable=True)
     age_attestation = Column(String(50), nullable=True)  # Version/kind of the age statement accepted
     age_attested_at = Column(TIMESTAMP(timezone=True), nullable=True)
     last_login_at = Column(TIMESTAMP(timezone=True), nullable=True)  # Portal sign-in (inactivity rule)

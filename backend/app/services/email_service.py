@@ -117,6 +117,9 @@ def optional_email_vars(user: User) -> Dict[str, Any]:
     }
 
 
+SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
+
+
 def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> None:
     """RFC 8058 one-click unsubscribe headers, for optional emails only (those that
     carry a consent-withdrawal link). The mail client POSTs to the URL itself."""
@@ -127,28 +130,30 @@ def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> Non
 
 
 def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
-    """Add the Privacy Policy (and consent-withdrawal) links unless the template has them."""
+    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, each
+    only if the template doesn't already contain it."""
     import html as html_lib
     privacy_url = vars.get("privacy_policy_url") or settings.PRIVACY_POLICY_URL
-    withdraw = vars.get("future_contact_withdraw_url")
-    if privacy_url not in (html or ""):
-        links = (
-            f'<a href="{html_lib.escape(privacy_url, quote=True)}">Privacy Policy</a>'
+    candidates = [
+        (privacy_url, "Privacy Policy", "How we use your information"),
+        (vars.get("future_contact_withdraw_url"), "Stop future invitations and announcements",
+         "Stop future invitations and announcements"),
+        (vars.get("survey_opt_out_url"), "Stop survey emails", "Stop survey emails"),
+    ]
+    html_missing = [(u, label) for u, label, _ in candidates if u and u not in (html or "")]
+    if html_missing:
+        links = " &middot; ".join(
+            f'<a href="{html_lib.escape(u, quote=True)}">{label}</a>' for u, label in html_missing
         )
-        if withdraw:
-            links += (
-                f' &middot; <a href="{html_lib.escape(withdraw, quote=True)}">'
-                "Stop future invitations and announcements</a>"
-            )
         footer = (
             '<p style="font-size: 11px; color: #94a3b8; text-align: center; margin: 16px 0 0 0;">'
             f"How we use your information: {links}</p>"
         )
         html = html.replace("</body>", footer + "</body>", 1) if "</body>" in (html or "") else (html or "") + footer
-    if text and privacy_url not in text:
-        text += f"\n\nHow we use your information: {privacy_url}"
-        if withdraw:
-            text += f"\nStop future invitations and announcements: {withdraw}"
+    if text:
+        for u, _, text_label in candidates:
+            if u and u not in text:
+                text += f"\n\n{text_label}: {u}" if text_label == "How we use your information" else f"\n{text_label}: {u}"
     return html, text
 
 
@@ -766,6 +771,16 @@ class EmailService:
             recipient_override = send_vars.pop(RECIPIENT_EMAIL_KEY, None)
             recipient_name_override = send_vars.pop(RECIPIENT_NAME_KEY, None)
             delivered_to = recipient_override or user.email
+
+            # Post-event surveys: never to someone who opted out; always with the
+            # opt-out link (footer + one-click unsubscribe header).
+            from app.services.consent_service import is_survey_template, survey_opt_out_url
+            if is_survey_template(template.name):
+                if getattr(user, "survey_opt_out", False):
+                    logger.info("Survey email not sent to user %s: opted out of surveys", user.id)
+                    return False, SURVEY_OPT_OUT_MESSAGE, None
+                send_vars.setdefault("survey_opt_out_url", survey_opt_out_url(user.id))
+                privacy_footer = True
             custom_vars = send_vars if send_vars else None
 
             # Resolve sender address (workflow override → env default)
@@ -832,7 +847,10 @@ class EmailService:
                     plain_text_content=Content("text/plain", text_content)
                 )
 
-            add_one_click_unsubscribe(message, (custom_vars or {}).get("future_contact_withdraw_url"))
+            add_one_click_unsubscribe(
+                message,
+                (custom_vars or {}).get("future_contact_withdraw_url") or (custom_vars or {}).get("survey_opt_out_url"),
+            )
 
             # Enable sandbox mode if configured (emails validated but not delivered)
             if settings.SENDGRID_SANDBOX_MODE:
