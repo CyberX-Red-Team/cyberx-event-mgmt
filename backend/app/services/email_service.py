@@ -7,7 +7,7 @@ from typing import Optional, List, Tuple, Dict, Any
 from sqlalchemy import select, func, or_, desc, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sendgrid import SendGridAPIClient
-from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode, Header
+from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode, Header, CustomArg
 
 from app.models.user import User
 from app.models.audit_log import EmailEvent
@@ -118,6 +118,16 @@ def optional_email_vars(user: User) -> Dict[str, Any]:
 
 
 SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
+
+# Every message carries custom arg env=<ENVIRONMENT>. SendGrid copies custom args
+# into each event, and staging and production share one SendGrid account (so
+# every event webhook gets every event): each environment's webhook keeps only
+# its own environment's events.
+SENDGRID_ENV_ARG = "env"
+
+
+def tag_environment(message: Mail) -> None:
+    message.custom_arg = CustomArg(SENDGRID_ENV_ARG, settings.ENVIRONMENT or "development")
 
 
 class RepoManagedTemplateError(Exception):
@@ -918,6 +928,7 @@ class EmailService:
                 f"Sending email: template={template.name}, to={recipient_email}, "
                 f"subject='{subject}', sandbox={settings.SENDGRID_SANDBOX_MODE}"
             )
+            tag_environment(message)
             response = self.client.send(message)
             logger.info(
                 f"Email sent successfully: status_code={response.status_code}, "
@@ -1036,6 +1047,7 @@ class EmailService:
                 message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
 
             # Send email
+            tag_environment(message)
             response = self.client.send(message)
 
             # Get message ID from headers
@@ -1158,6 +1170,7 @@ From: CyberX Red Team"""
                 plain_text_content=Content("text/plain", text_content)
             )
 
+            tag_environment(message)
             response = self.client.send(message)
 
             # Get message ID from headers

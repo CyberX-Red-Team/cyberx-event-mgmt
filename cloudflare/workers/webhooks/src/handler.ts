@@ -27,6 +27,12 @@ export interface Env {
   SENDGRID_WEBHOOK_VERIFICATION_KEY?: string;
   KEYCLOAK_WEBHOOK_SECRET?: string;
   ALLOW_UNSIGNED_WEBHOOKS?: string;
+  /**
+   * Keep only SendGrid events whose custom arg "env" equals this (the portal tags
+   * every message). Staging and production share one SendGrid account, so every
+   * event webhook receives every event; unset = keep all.
+   */
+  SENDGRID_ACCEPT_ENV?: string;
 }
 
 /** SendGrid batches are typically < 1 MB; refuse anything absurd. */
@@ -68,7 +74,14 @@ async function sendgrid(request: Request, env: Env, now: number): Promise<Respon
   } catch {
     return json(400, { detail: "Invalid JSON body" });
   }
-  const events = Array.isArray(parsed) ? parsed : [parsed];
+  const all = Array.isArray(parsed) ? parsed : [parsed];
+  const accept = env.SENDGRID_ACCEPT_ENV;
+  const events = accept
+    ? all.filter((e) => !!e && typeof e === "object" && (e as Record<string, unknown>).env === accept)
+    : all;
+  const dropped = all.length - events.length;
+  if (dropped) log("info", "sendgrid events for another environment dropped", { dropped, accept });
+  if (events.length === 0) return json(200, { status: "ignored", total: all.length, dropped });
   const chunks = chunkEvents(events);
   try {
     for (const chunk of chunks) {
@@ -78,8 +91,8 @@ async function sendgrid(request: Request, env: Env, now: number): Promise<Respon
     log("error", "sendgrid enqueue failed", { error: String(err), events: events.length });
     return json(500, { detail: "Could not queue events; please retry" });
   }
-  log("info", "sendgrid batch queued", { events: events.length, messages: chunks.length });
-  return json(200, { status: "queued", total: events.length, messages: chunks.length });
+  log("info", "sendgrid batch queued", { events: events.length, messages: chunks.length, dropped });
+  return json(200, { status: "queued", total: all.length, queued: events.length, dropped, messages: chunks.length });
 }
 
 async function keycloak(request: Request, env: Env, now: number): Promise<Response> {
