@@ -21,6 +21,7 @@ from app.api.routes import admin_actions, participant_actions, admin_keycloak, a
 from app.api.routes import admin_tls, participant_tls, admin_roles
 from app.api.routes.agent import agent_router, participant_router as agent_participant_router, admin_router as agent_admin_router
 from app.api.routes import bot as bot_routes, admin_api_keys
+from app.api.routes import email_template_sync as email_template_sync_routes
 from app.api.routes import redirectors as redirectors_routes
 from app.api.routes import redirectors_pages
 from app.api.routes import admin_pages
@@ -268,6 +269,7 @@ csrf_exempt_urls = [
     "/api/license/queue/release",  # VM-facing queue release (Bearer token auth)
     "/api/agent/*",                # Agent endpoints (Bearer token auth)
     "/api/bot/*",                  # Bot endpoints (Bearer token auth)
+    "/api/email-templates/sync/*", # Template sync from CI (Bearer service key, email_templates.write)
     "/api/internal/*",             # Cron/queue Workers (shared-secret header auth)
 ]
 
@@ -319,6 +321,7 @@ app.include_router(agent_router)  # Agent-facing endpoints (Bearer token auth)
 app.include_router(agent_participant_router)  # Participant agent task management
 app.include_router(agent_admin_router)  # Admin agent task management
 app.include_router(bot_routes.router)  # External bot API (Discord verification)
+app.include_router(email_template_sync_routes.router)  # CI: event-email-templates repo -> portal
 app.include_router(admin_api_keys.router)  # Admin API key management
 app.include_router(redirectors_routes.router)   # Redirector REST API
 app.include_router(redirectors_pages.router)    # Redirector web UI pages

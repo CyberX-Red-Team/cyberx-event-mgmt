@@ -478,7 +478,19 @@ class EmailService:
         Returns:
             Tuple of (subject, html_content, text_content)
         """
-        # Build template variables
+        if getattr(template, "engine", "format") == "jinja":
+            from jinja2 import TemplateError
+            from app.services import email_jinja
+            try:
+                return email_jinja.render(
+                    template.subject, template.html_content, template.text_content,
+                    self._template_vars(user, custom_vars),
+                )
+            except TemplateError as exc:
+                # Never send a half-rendered email: the caller reports a failed send.
+                raise ValueError(f"Template '{template.name}' failed to render: {exc}") from exc
+
+        # Build template variables ("format" engine: {name} placeholders)
         confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
 
         # Role-specific display variables — prefer dynamic role_obj when loaded
@@ -544,6 +556,46 @@ class EmailService:
 
         return subject, html_content, text_content
 
+    _ROLE_KEYS = frozenset({"role", "role_display", "role_name", "role_label", "role_upper", "a_or_an"})
+
+    def _template_vars(self, user: User, custom_vars: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Variables for SendGrid dynamic templates and portal-rendered Jinja templates
+        (the same set, so a template renders the same either way). Caller variables
+        override the defaults, except role keys: the role computed from the user wins."""
+        confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
+        base_type, role_display_name = self._get_role_info(user)
+        a_or_an = "an" if role_display_name[:1].lower() in "aeiou" else "a"
+        data: Dict[str, Any] = {
+            "first_name": user.first_name or "",
+            "last_name": user.last_name or "",
+            "email": user.email or "",
+            "username": user.pandas_username or "",
+            "role": role_display_name,
+            "role_display": role_display_name,
+            "role_name": role_display_name,
+            "role_label": role_display_name.upper(),
+            "role_upper": role_display_name.upper(),
+            "a_or_an": a_or_an,
+            "pandas_username": user.pandas_username or "",
+            "pandas_password": user.pandas_password or "",
+            "password": user.pandas_password or "",
+            "password_phonetic": user.password_phonetic or "",
+            "confirm_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
+            "confirmation_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
+            "login_url": f"{settings.FRONTEND_URL}/login",
+            "survey_url": f"{settings.FRONTEND_URL}/survey",
+            "support_email": settings.SENDGRID_FROM_EMAIL or "",
+            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
+        }
+        if custom_vars:
+            filtered = {k: v for k, v in custom_vars.items() if k not in self._ROLE_KEYS}
+            logger.debug(
+                "Merging %d custom_vars into template data: %s (stripped role keys: %s)",
+                len(filtered), list(filtered.keys()), [k for k in custom_vars if k in self._ROLE_KEYS],
+            )
+            data.update(filtered)
+        return data
+
     def _create_sendgrid_dynamic_template_message(
         self,
         template: EmailTemplate,
@@ -570,48 +622,7 @@ class EmailService:
         Returns:
             Mail object configured for SendGrid dynamic template
         """
-        # Build base template variables
-        confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
-
-        # Role-specific display variables — prefer dynamic role_obj when loaded
-        base_type, role_display_name = self._get_role_info(user)
-        a_or_an = "an" if role_display_name[:1].lower() in "aeiou" else "a"
-
-        dynamic_template_data = {
-            "first_name": user.first_name or "",
-            "last_name": user.last_name or "",
-            "email": user.email or "",
-            "username": user.pandas_username or "",
-            "role": role_display_name,
-            "role_display": role_display_name,
-            "role_name": role_display_name,
-            "role_label": role_display_name.upper(),
-            "role_upper": role_display_name.upper(),
-            "a_or_an": a_or_an,
-            "pandas_username": user.pandas_username or "",
-            "pandas_password": user.pandas_password or "",
-            "password": user.pandas_password or "",
-            "password_phonetic": user.password_phonetic or "",
-            "confirm_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
-            "confirmation_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
-            "login_url": f"{settings.FRONTEND_URL}/login",
-            "survey_url": f"{settings.FRONTEND_URL}/survey",
-            "support_email": settings.SENDGRID_FROM_EMAIL or "",
-            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
-        }
-
-        # Merge custom variables (override defaults with workflow/trigger vars)
-        # Strip role-related keys so the dynamically computed values from
-        # _get_role_info() always win (callers may inject stale base-role values).
-        if custom_vars:
-            _ROLE_KEYS = {"role", "role_display", "role_name", "role_label", "role_upper", "a_or_an"}
-            filtered = {k: v for k, v in custom_vars.items() if k not in _ROLE_KEYS}
-            logger.debug(
-                "Merging %d custom_vars into template data: %s (stripped role keys: %s)",
-                len(filtered), list(filtered.keys()),
-                [k for k in custom_vars if k in _ROLE_KEYS]
-            )
-            dynamic_template_data.update(filtered)
+        dynamic_template_data = self._template_vars(user, custom_vars)
 
         # Log password presence for debugging (never log actual value)
         has_password = bool(dynamic_template_data.get("password"))
@@ -806,7 +817,7 @@ class EmailService:
                 recipient_name = f"TEST: {recipient_name}"
 
             # Check if using SendGrid dynamic template or local rendering
-            if template.sendgrid_template_id:
+            if template.sendgrid_template_id and getattr(template, "engine", "format") != "jinja":
                 # Use SendGrid dynamic template
                 logger.info(f"Using SendGrid dynamic template: {template.sendgrid_template_id}")
                 message = self._create_sendgrid_dynamic_template_message(

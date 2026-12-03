@@ -26,6 +26,15 @@ class EmailTemplate(Base):
     # SendGrid integration
     sendgrid_template_id = Column(String(100), nullable=True)  # SendGrid dynamic template ID (e.g., "d-1234567890abcdef")
 
+    # How the portal renders this template itself:
+    #   "format" — {name} placeholders (the original templates)
+    #   "jinja"  — Jinja in a sandbox ({{ name }}, {% if %}, {% for %}); synced from the
+    #              event-email-templates repo. A jinja template is always rendered by the
+    #              portal, never by SendGrid, even if sendgrid_template_id is set.
+    engine = Column(String(20), nullable=False, default="format", server_default="format")
+    source_commit = Column(String(64), nullable=True)  # repo commit it was last synced from
+    synced_at = Column(TIMESTAMP(timezone=True), nullable=True)
+
     # Variable metadata - list of variable names available for this template
     # Use JSON for cross-database compatibility (PostgreSQL and SQLite)
     available_variables = Column(JSON, default=list)  # e.g., ["first_name", "last_name", "email"]
