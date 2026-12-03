@@ -629,17 +629,44 @@ then `scripts/db/migrate_supabase_to_planetscale.sh restore` with `WORK_DIR` con
 
 ### Database cutover runbook (Supabase → PlanetScale)
 
-Tested end to end locally (PG15 → PG15). It takes minutes for a 30 MB database.
+Rehearsed on staging 2026-12-02 (copy of a 31 MB database: 17 s). Production (Phase D) runs
+the same steps; the slow part is the portal container restart (up to about 7 minutes), so
+budget **15–20 minutes** of maintenance page.
 
-1. **T-7 days.** Provision PlanetScale (production + staging) and the roles. Run `scripts/db/apply_roles.sh`. Do a rehearsal into **staging**:
-   `SOURCE_DATABASE_URL=<supabase staging direct> TARGET_MIGRATOR_URL=… TARGET_ADMIN_URL=… scripts/db/migrate_supabase_to_planetscale.sh all`.
-   Point the Cloudflare staging portal at it and test.
-2. **T-0.** Set `MAINTENANCE_MODE=true` on the edge (or suspend Render) so there are no writes. Point SendGrid at the webhooks Worker. Its queue buffers events while the DB moves.
-3. `…/migrate_supabase_to_planetscale.sh all` against production. It refuses a non-empty target, then checks exact row counts per table, `alembic_version` and sequences.
-4. Keep a final Supabase copy: `BACKUP_LABEL=final-supabase DATABASE_URL=<supabase> scripts/db/backup_to_r2.sh`.
-5. Switch `DATABASE_URL` (portal secret) and the Hyperdrive config to PlanetScale (app role). Deploy. Smoke test.
-6. Lift maintenance mode, then run `migrate_supabase_to_planetscale.sh cleanup` on the machine used.
-7. Keep Supabase paused but not deleted for 14 days.
+**Prep (no downtime)**
+- P1. Roles on the target branch (`pscale role create`, no inherited roles), `apply_roles.sh` with
+  `APP_DATABASE_URL`/`READONLY_DATABASE_URL` (self part), privilege tests, `max_connections` (25 on PS-5).
+  The target must stay **empty** (the copy script refuses otherwise).
+- P2. Config branch with the portal's `DB_SSL_MODE=verify-full` (`feature/phase-d`), merged after the switch.
+- P3. Clean checkouts of the release tag (maintenance and cron toggles) and of the config branch
+  (portal), with `npm ci`: `scripts/deploy.sh` refuses uncommitted changes.
+
+**Window**
+
+| # | Step | Check |
+|---|---|---|
+| D1 | Maintenance on: `npm run deploy:production -- edge -- --var MAINTENANCE_MODE:true` (tag checkout) | 503 page; `/health` still answers |
+| D2 | Cron off: `npm run deploy:production -- cron -- --var SCHEDULER_ENABLED:false`; wait 60 s (two-pass jobs take 30 s) | no new `external-cron` runs |
+| D3 | Fresh temporary admin on the target (`pscale role create … --inherited-roles postgres --ttl 2h`) | |
+| D4 | Copy: `migrate_supabase_to_planetscale.sh all` in `postgres:18` (mount a CA bundle: `-v /etc/ssl/cert.pem:/host-ca.pem:ro -e SSL_CERT_FILE=/host-ca.pem`), `SOURCE_DATABASE_URL` = Supabase direct, plus `PGSSLMODE=require` for the Supabase side | row counts match on every table, `alembic_version` matches, sequences ok |
+| D5 | Portal: `wrangler secret put DATABASE_URL --env production` = target **app** role URL; `npm run deploy:production -- portal` from the config branch | `/health` `"database":"ok"` (passes through maintenance); `cyberx-portal-production` connections on the target; heartbeat writing there |
+| D6 | GitHub `cloudflare-production`: secret `PLANETSCALE_MIGRATION_DATABASE_URL` = target **migrator**; variable `DB_SSL_MODE=verify-full` | |
+| D7 | Cron on: `npm run deploy:production -- cron` (tag checkout) | `external-cron` row on the target, jobs `ok` |
+| D8 | Maintenance off: `npm run deploy:production -- edge` (tag checkout) | `/health/ready` 200, `/login` 200 |
+| D9 | Owner checks: log in, look around; SendGrid retries the events refused during maintenance | |
+| D10 | Delete the local dump (`… cleanup`); merge the config branch and release, so tags carry `verify-full` | |
+
+Writes during the window: maintenance blocks everything but `/health` (webhooks included).
+SendGrid retries for up to a day; Keycloak events in the window may be lost. The portal's own
+heartbeat keeps updating one existing row in the source (harmless: row counts don't change).
+
+Rollback before D8 (nothing written to the target yet): `DATABASE_URL` back to Supabase, redeploy
+the portal from the tag (`DB_SSL_MODE=require`), cron on, maintenance off. After D8 new writes are
+on the target, so rolling back means copying them back: treat D8 as the point of no easy return.
+
+Afterwards: keep the Supabase project untouched for 14 days (nothing connects to it), then delete it.
+Nightly off-provider dumps to R2 (`db-backup-to-r2.yml`) are a follow-up; PlanetScale's daily
+backups (30-day retention on production) and point-in-time recovery cover the gap.
 
 Use the **Postgres 18** client tools: `pg_dump` must be at least as new as both servers, and Supabase defaults to 17 while PlanetScale defaults to 18. Check the Supabase project's version in its dashboard (Project Settings).
 
