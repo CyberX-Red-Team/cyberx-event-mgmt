@@ -15,7 +15,8 @@
       // Own hostname, so it can go live while the portal is still on Render.
       // Later the events hostname can also route /api/webhooks/* here.
       "routes": [{ "pattern": "webhooks-staging.cyberxredteam.org", "custom_domain": true }],
-      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false" },
+      // Staging shares production's SendGrid account: keep only events tagged env=staging.
+      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false", "SENDGRID_ACCEPT_ENV": "staging" },
       "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-staging" }] }
     },
     "production": {
