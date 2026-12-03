@@ -835,6 +835,7 @@
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">
+                <div id="templateManagedNote" class="alert alert-info small d-none" role="alert"></div>
                 <input type="hidden" id="templateId">
                 <div class="row">
                     <div class="col-md-6">
@@ -881,7 +882,7 @@
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-primary" onclick="saveTemplate()">
+                <button type="button" class="btn btn-primary" id="saveTemplateBtn" onclick="saveTemplate()">
                     <i data-feather="save" class="me-1"></i> Save Template
                 </button>
             </div>
@@ -1128,17 +1129,15 @@ function renderTemplatesTable() {
                 ${t.is_system
                     ? '<span class="badge bg-info">System</span>'
                     : '<span class="badge bg-secondary">Custom</span>'}
-                ${t.sendgrid_template_id
-                    ? '<span class="badge bg-primary ms-1" title="Uses SendGrid dynamic template">SendGrid</span>'
-                    : ''}
+                ${templateSourceBadge(t)}
             </td>
             <td>
                 <div class="btn-group btn-group-sm">
                     <button class="btn btn-outline-primary" onclick="previewTemplate(${t.id})" title="Preview">
                         <i data-feather="eye"></i>
                     </button>
-                    <button class="btn btn-outline-secondary" onclick="editTemplate(${t.id})" title="Edit">
-                        <i data-feather="edit-2"></i>
+                    <button class="btn btn-outline-secondary" onclick="editTemplate(${t.id})" title="${t.source_commit ? 'View (managed in the repo)' : 'Edit'}">
+                        <i data-feather="${t.source_commit ? 'file-text' : 'edit-2'}"></i>
                     </button>
                     <button class="btn btn-outline-info" onclick="duplicateTemplate(${t.id})" title="Duplicate">
                         <i data-feather="copy"></i>
@@ -1169,7 +1168,45 @@ function populateTemplateSelects() {
         templates.map(t => `<option value="${t.name}">${t.display_name}</option>`).join('');
 }
 
+// Templates synced from the event-email-templates repo are read-only here: edits
+// would be overwritten by the next sync (the API refuses them with 409).
+const TEMPLATES_REPO_URL = 'https://github.com/CyberX-Red-Team/event-email-templates';
+const TEMPLATE_EDIT_FIELDS = ['templateDisplayName', 'templateDescription', 'templateSendgridId',
+                              'templateSubject', 'templateHtmlContent', 'templateTextContent'];
+
+function templateSourceBadge(t) {
+    if (t.source_commit) {
+        const short = t.source_commit.slice(0, 7);
+        const when = t.synced_at ? ` · synced ${new Date(t.synced_at).toLocaleString()}` : '';
+        return `<a class="badge bg-dark ms-1 text-decoration-none" target="_blank" rel="noopener"
+                   href="${TEMPLATES_REPO_URL}/commit/${t.source_commit}"
+                   title="Managed in the event-email-templates repo (commit ${short})${when}">Repo ${short}</a>`;
+    }
+    if (t.sendgrid_template_id) {
+        return '<span class="badge bg-primary ms-1" title="Rendered by SendGrid (dynamic template)">SendGrid</span>';
+    }
+    return '<span class="badge bg-light text-dark ms-1" title="Edited in the portal">Local</span>';
+}
+
+function setTemplateReadOnly(template) {
+    const managed = !!(template && template.source_commit);
+    TEMPLATE_EDIT_FIELDS.forEach(id => { document.getElementById(id).readOnly = managed; document.getElementById(id).disabled = false; });
+    document.getElementById('saveTemplateBtn').classList.toggle('d-none', managed);
+    const note = document.getElementById('templateManagedNote');
+    if (managed) {
+        const short = template.source_commit.slice(0, 7);
+        note.innerHTML = `This template is managed in the <a href="${TEMPLATES_REPO_URL}" target="_blank" rel="noopener">event-email-templates</a>
+            repo (synced from <a href="${TEMPLATES_REPO_URL}/commit/${template.source_commit}" target="_blank" rel="noopener"><code>${short}</code></a>).
+            Change it there: edits here would be overwritten by the next sync. Preview, test sends and Duplicate still work.`;
+        note.classList.remove('d-none');
+    } else {
+        note.classList.add('d-none');
+        note.innerHTML = '';
+    }
+}
+
 function openCreateTemplateModal() {
+    setTemplateReadOnly(null);
     document.getElementById('templateModalTitle').textContent = 'Create Template';
     document.getElementById('templateId').value = '';
     document.getElementById('templateName').value = '';
@@ -1192,7 +1229,8 @@ async function editTemplate(id) {
 
         const template = await response.json();
 
-        document.getElementById('templateModalTitle').textContent = 'Edit Template';
+        setTemplateReadOnly(template);
+        document.getElementById('templateModalTitle').textContent = template.source_commit ? 'View Template' : 'Edit Template';
         document.getElementById('templateId').value = template.id;
         document.getElementById('templateName').value = template.name;
         document.getElementById('templateName').disabled = true;

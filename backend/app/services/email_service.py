@@ -120,6 +120,19 @@ def optional_email_vars(user: User) -> Dict[str, Any]:
 SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
 
 
+class RepoManagedTemplateError(Exception):
+    """An edit to a template that's synced from the event-email-templates repo."""
+
+    def __init__(self, name: str, fields):
+        self.name, self.fields = name, list(fields)
+        super().__init__(
+            f"'{name}' is managed in the event-email-templates repo; change it there "
+            f"(edits here would be overwritten by the next sync). Fields: {', '.join(self.fields)}"
+        )
+
+EMAIL_LOGO_PATH = "/static/img/email/cyberx-logo.png"
+
+
 def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> None:
     """RFC 8058 one-click unsubscribe headers, for optional emails only (those that
     carry a consent-withdrawal link). The mail client POSTs to the URL itself."""
@@ -416,7 +429,12 @@ class EmailService:
         template_id: int,
         **kwargs
     ) -> Optional[EmailTemplate]:
-        """Update an email template."""
+        """Update an email template.
+
+        Raises RepoManagedTemplateError when the template is synced from the
+        event-email-templates repo and the update would change anything but
+        is_active (it would be overwritten by the next sync; edit the repo).
+        """
         template = await self.get_template_by_id(template_id)
         if not template:
             return None
@@ -424,6 +442,13 @@ class EmailService:
         # Update allowed fields
         allowed_fields = ['display_name', 'description', 'sendgrid_template_id', 'subject',
                           'html_content', 'text_content', 'available_variables', 'is_active']
+        if template.source_commit:
+            changed = sorted(
+                f for f, v in kwargs.items()
+                if f in allowed_fields and f != "is_active" and v is not None and getattr(template, f) != v
+            )
+            if changed:
+                raise RepoManagedTemplateError(template.name, changed)
         for field, value in kwargs.items():
             if field in allowed_fields and value is not None:
                 setattr(template, field, value)
@@ -451,6 +476,8 @@ class EmailService:
         if not original:
             return None
 
+        # Same engine (a Jinja template rendered as {name} placeholders would be garbled);
+        # not the repo link: the copy is a local template you can edit.
         new_template = EmailTemplate(
             name=new_name,
             display_name=f"{original.display_name} (Copy)",
@@ -458,6 +485,7 @@ class EmailService:
             subject=original.subject,
             html_content=original.html_content,
             text_content=original.text_content,
+            engine=original.engine or "format",
             available_variables=original.available_variables.copy() if original.available_variables else [],
             is_system=False
         )
@@ -586,6 +614,10 @@ class EmailService:
             "survey_url": f"{settings.FRONTEND_URL}/survey",
             "support_email": settings.SENDGRID_FROM_EMAIL or "",
             "privacy_policy_url": settings.PRIVACY_POLICY_URL,
+            # Footer "Contact" link (templates use {{contact_url}}; nothing set it before).
+            "contact_url": f"mailto:{settings.PRIVACY_CONTACT_EMAIL}",
+            # Logo served by the portal over https (was a SendGrid-hosted http URL).
+            "logo_url": f"{settings.FRONTEND_URL}{EMAIL_LOGO_PATH}",
         }
         if custom_vars:
             filtered = {k: v for k, v in custom_vars.items() if k not in self._ROLE_KEYS}

@@ -1,6 +1,6 @@
 """Email API routes."""
 from typing import List, Optional
-from fastapi import APIRouter, Depends, status, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db, require_permission
@@ -468,18 +468,22 @@ async def update_email_template(
     current_user: User = Depends(require_permission("email.manage_templates")),
     email_service: EmailService = Depends(get_email_service)
 ):
-    """Update an email template."""
-    template = await email_service.update_template(
-        template_id,
-        display_name=data.display_name,
-        description=data.description,
-        sendgrid_template_id=data.sendgrid_template_id,
-        subject=data.subject,
-        html_content=data.html_content,
-        text_content=data.text_content,
-        available_variables=data.available_variables,
-        is_active=data.is_active
-    )
+    """Update an email template. 409 for content changes to a repo-synced template."""
+    from app.services.email_service import RepoManagedTemplateError
+    try:
+        template = await email_service.update_template(
+            template_id,
+            display_name=data.display_name,
+            description=data.description,
+            sendgrid_template_id=data.sendgrid_template_id,
+            subject=data.subject,
+            html_content=data.html_content,
+            text_content=data.text_content,
+            available_variables=data.available_variables,
+            is_active=data.is_active,
+        )
+    except RepoManagedTemplateError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
     if not template:
         raise not_found("Template not found")

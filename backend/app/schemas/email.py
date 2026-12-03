@@ -50,6 +50,9 @@ class EmailTemplateResponse(BaseModel):
     is_system: bool
     created_at: datetime
     updated_at: Optional[datetime]
+    engine: str = "format"
+    source_commit: Optional[str] = None   # set = synced from the event-email-templates repo
+    synced_at: Optional[datetime] = None
 
     model_config = {
         "from_attributes": True
@@ -67,6 +70,9 @@ class EmailTemplateListItem(BaseModel):
     is_active: bool
     is_system: bool
     created_at: datetime
+    engine: str = "format"
+    source_commit: Optional[str] = None
+    synced_at: Optional[datetime] = None
 
     model_config = {
         "from_attributes": True
