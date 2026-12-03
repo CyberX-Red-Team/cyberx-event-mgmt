@@ -66,7 +66,9 @@ describe("ingest scenarios (shared with pytest)", () => {
 
       const result = await ingestSendgridEvents(store, s.events as unknown[], s.now_ts);
 
-      expect([result.inserted, result.duplicates, result.skipped]).toEqual([s.expect.inserted, s.expect.duplicates, s.expect.skipped]);
+      expect([result.inserted, result.duplicates, result.skipped, result.ignored]).toEqual([
+        s.expect.inserted, s.expect.duplicates, s.expect.skipped, (s.expect as { ignored?: number }).ignored ?? 0,
+      ]);
       expect(store.events.length - before).toBe(s.expect.inserted);
       for (const [email, state] of Object.entries(s.expect.users)) {
         const u = store.users.find((x) => x.email === email)!;
@@ -90,9 +92,9 @@ describe("ingest scenarios (shared with pytest)", () => {
   it("links events to users and keeps the raw payload", async () => {
     const store = new MemoryStore();
     store.users = [{ id: 7, email: "p@example.com", status: "GOOD", ts: 0 }];
-    await ingestSendgridEvents(store, [{ email: "P@example.com", event: "open", sg_event_id: "p1", extra: 1 }]);
+    await ingestSendgridEvents(store, [{ email: "P@example.com", event: "deferred", sg_event_id: "p1", extra: 1 }]);
     expect(store.events[0]!.userId).toBe(7);
-    expect(JSON.parse(store.events[0]!.payloadJson)).toMatchObject({ event: "open", extra: 1 });
+    expect(JSON.parse(store.events[0]!.payloadJson)).toMatchObject({ event: "deferred", extra: 1 });
   });
 });
 

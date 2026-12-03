@@ -5,6 +5,12 @@
  * and normalize_email.json. Change them together.
  */
 
+/**
+ * Engagement events are never stored: the Privacy Policy says we don't track
+ * whether people open our emails or click links. Counted as "ignored", dropped.
+ */
+export const IGNORED_EVENT_TYPES: ReadonlySet<string> = new Set(["open", "click"]);
+
 export const EMAIL_STATUS_MAP: Readonly<Record<string, string>> = {
   bounce: "BOUNCED",
   dropped: "BOUNCED",
@@ -49,6 +55,7 @@ export interface UserState {
 export interface IngestResult {
   received: number;
   skipped: number;
+  ignored: number;
   inserted: number;
   duplicates: number;
   statusChanges: Array<{ userId: number; from: string | null; to: string }>;
@@ -63,9 +70,10 @@ function asInt(v: unknown): number | null {
 const str = (v: unknown, max: number): string | null =>
   v === null || v === undefined || v === "" || v === 0 || v === false ? null : String(v).slice(0, max);
 
-export function parseEvents(raw: unknown[]): { events: ParsedEvent[]; skipped: number } {
+export function parseEvents(raw: unknown[]): { events: ParsedEvent[]; skipped: number; ignored: number } {
   const events: ParsedEvent[] = [];
   let skipped = 0;
+  let ignored = 0;
   for (const item of raw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       skipped++;
@@ -74,6 +82,10 @@ export function parseEvents(raw: unknown[]): { events: ParsedEvent[]; skipped: n
     const r = item as Record<string, unknown>;
     if (typeof r.email !== "string" || !r.email || typeof r.event !== "string" || !r.event) {
       skipped++;
+      continue;
+    }
+    if (IGNORED_EVENT_TYPES.has(r.event)) {
+      ignored++;
       continue;
     }
     events.push({
@@ -86,7 +98,7 @@ export function parseEvents(raw: unknown[]): { events: ParsedEvent[]; skipped: n
       payload: r,
     });
   }
-  return { events, skipped };
+  return { events, skipped, ignored };
 }
 
 /** True for each event inserted by this batch; first occurrence of an id only. */
@@ -154,8 +166,8 @@ export async function ingestSendgridEvents(
   raw: unknown[],
   nowTs: number = Math.floor(Date.now() / 1000),
 ): Promise<IngestResult> {
-  const { events, skipped } = parseEvents(raw);
-  const result: IngestResult = { received: raw.length, skipped, inserted: 0, duplicates: 0, statusChanges: [] };
+  const { events, skipped, ignored } = parseEvents(raw);
+  const result: IngestResult = { received: raw.length, skipped, ignored, inserted: 0, duplicates: 0, statusChanges: [] };
   if (events.length === 0) return result;
 
   await store.transaction(async (tx) => {
