@@ -168,11 +168,17 @@ class RetentionService:
             User.password_hash.is_(None),
             User.confirmed.in_(("NO", "UNKNOWN")),
         )
+        # 2027 transition (Privacy Policy: people from before we asked about future
+        # invitations are invited to 2027 and asked then): while
+        # LEGACY_FUTURE_INVITES_ENABLED is on, "no choice recorded" is kept like
+        # "invite me to future events", matching consent_service.may_auto_invite.
+        keep_no_choice = self.settings.LEGACY_FUTURE_INVITES_ENABLED
         return [
             p.user for p in people
             if not p.has_confirmed
             and not p.has_ongoing_invitation
             and p.user.future_contact_consent is not True
+            and not (keep_no_choice and p.user.future_contact_consent is None)
             and not self._on_hold(p.user)
             and p.last_invitation < cutoff
         ]
