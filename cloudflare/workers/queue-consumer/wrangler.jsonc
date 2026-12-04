@@ -42,10 +42,11 @@
       }
     },
     "production": {
-      "vars": { "SENDGRID_SINK": "hyperdrive", "PORTAL_URL": "https://events.cyberxredteam.org" },
-      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "REPLACE_WITH_PRODUCTION_HYPERDRIVE_ID" }],
-      // Cutover: add back "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }]
-      // and delete PORTAL_URL. (A binding to a Worker that doesn't exist yet fails the deploy.)
+      "vars": { "SENDGRID_SINK": "hyperdrive" },
+      // cyberx-db-production: PlanetScale main, app role, origin connection limit 5.
+      "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "9fe3176fb57d46ee8e12796c6ead161b" }],
+      // The portal runs on Cloudflare (Phase C), reached through the service binding.
+      "services": [{ "binding": "PORTAL", "service": "cyberx-portal-production" }],
       "queues": {
         "consumers": [{
           "queue": "cyberx-webhook-events-production", "max_batch_size": 10, "max_batch_timeout": 5,
