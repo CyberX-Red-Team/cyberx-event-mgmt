@@ -231,6 +231,11 @@ class Settings(BaseSettings):
     # Privacy / consent
     PRIVACY_POLICY_URL: str = "https://cyberxredteam.org/privacy"
     PRIVACY_CONTACT_EMAIL: str = "hello@cyberxredteam.org"
+    # Sender identification for email footers (CAN-SPAM / CASL): the default
+    # {{org_address}} for every template, and a line in the footer of optional
+    # emails (announcements, surveys). Empty = no address line.
+    ORG_NAME: str = "CyberX Red Team"
+    ORG_ADDRESS: str = ""
     # Transition for the 2027 event: people whose records predate consent collection
     # (no future-contact choice recorded) still get automatic next-event invitations.
     # Turn off once those people have had a chance to record a choice.
