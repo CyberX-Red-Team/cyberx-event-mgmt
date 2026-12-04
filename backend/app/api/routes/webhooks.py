@@ -92,6 +92,16 @@ async def sendgrid_webhook(
     if not isinstance(events, list):
         events = [events]
 
+    # Staging and production share one SendGrid account, so this webhook also
+    # receives the other environment's events. Drop events tagged for another
+    # environment (untagged ones predate tagging and are kept).
+    from app.services.email_service import SENDGRID_ENV_ARG
+    here = settings.ENVIRONMENT or "development"
+    before = len(events)
+    events = [e for e in events if not (isinstance(e, dict) and e.get(SENDGRID_ENV_ARG) not in (None, here))]
+    if len(events) != before:
+        logger.info("SendGrid webhook: dropped %d event(s) tagged for another environment", before - len(events))
+
     # One transaction for the whole batch. On failure, return 5xx so SendGrid
     # retries the delivery; ON CONFLICT (sendgrid_event_id) DO NOTHING makes
     # the retry safe. (The old handler returned 200 on errors, so failed

@@ -74,3 +74,41 @@ def auto_invite_allowed(user: User, invited_to_other_events: bool) -> bool:
 def may_receive_optional_email(user: User) -> bool:
     """Announcements / future-event emails: only with recorded consent (staff exempt)."""
     return user.role in STAFF_ROLES or user.future_contact_consent is True
+
+
+# ---------------------------------------------------------------- surveys
+# Post-event surveys rely on legitimate interest; the Privacy Policy lets anyone
+# object at any time. A survey email is any template named "survey" or "survey_*".
+SURVEY_TEMPLATE_PREFIX = "survey"
+
+
+def is_survey_template(template_name: Optional[str]) -> bool:
+    name = (template_name or "").lower()
+    return name == SURVEY_TEMPLATE_PREFIX or name.startswith(SURVEY_TEMPLATE_PREFIX + "_")
+
+
+def set_survey_opt_out(user: User, opt_out: bool, now: Optional[datetime] = None) -> None:
+    user.survey_opt_out = bool(opt_out)
+    user.survey_opt_out_at = (now or datetime.now(timezone.utc)) if opt_out else None
+
+
+def _survey_serializer() -> URLSafeSerializer:
+    # Own salt: a future-contact withdraw token can't be replayed here, or vice versa.
+    return URLSafeSerializer(get_settings().SECRET_KEY, salt="survey-opt-out-v1")
+
+
+def make_survey_opt_out_token(user_id: int) -> str:
+    return _survey_serializer().dumps({"u": user_id})
+
+
+def read_survey_opt_out_token(token: str) -> Optional[int]:
+    try:
+        data = _survey_serializer().loads(token)
+    except BadSignature:
+        return None
+    user_id = data.get("u") if isinstance(data, dict) else None
+    return user_id if isinstance(user_id, int) else None
+
+
+def survey_opt_out_url(user_id: int) -> str:
+    return f"{get_settings().FRONTEND_URL}/surveys/opt-out?token={make_survey_opt_out_token(user_id)}"

@@ -7,7 +7,7 @@ from typing import Optional, List, Tuple, Dict, Any
 from sqlalchemy import select, func, or_, desc, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sendgrid import SendGridAPIClient
-from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode, Header
+from sendgrid.helpers.mail import Mail, Email, To, Content, Attachment, FileContent, FileName, FileType, Disposition, MailSettings, SandBoxMode, Header, CustomArg
 
 from app.models.user import User
 from app.models.audit_log import EmailEvent
@@ -117,6 +117,38 @@ def optional_email_vars(user: User) -> Dict[str, Any]:
     }
 
 
+SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
+
+# Every message carries custom arg env=<ENVIRONMENT>. SendGrid copies custom args
+# into each event, and staging and production share one SendGrid account (so
+# every event webhook gets every event): each environment's webhook keeps only
+# its own environment's events. The template arg names the email in each event
+# (stored as email_events.template_name).
+SENDGRID_ENV_ARG = "env"
+SENDGRID_TEMPLATE_ARG = "template"
+CUSTOM_EMAIL_TEMPLATE = "custom"
+TEST_EMAIL_TEMPLATE = "test"
+
+
+def tag_environment(message: Mail, template_name: Optional[str] = None) -> None:
+    message.custom_arg = CustomArg(SENDGRID_ENV_ARG, settings.ENVIRONMENT or "development")
+    if template_name:
+        message.custom_arg = CustomArg(SENDGRID_TEMPLATE_ARG, template_name[:100])
+
+
+class RepoManagedTemplateError(Exception):
+    """An edit to a template that's synced from the event-email-templates repo."""
+
+    def __init__(self, name: str, fields):
+        self.name, self.fields = name, list(fields)
+        super().__init__(
+            f"'{name}' is managed in the event-email-templates repo; change it there "
+            f"(edits here would be overwritten by the next sync). Fields: {', '.join(self.fields)}"
+        )
+
+EMAIL_LOGO_PATH = "/static/img/email/cyberx-logo.png"
+
+
 def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> None:
     """RFC 8058 one-click unsubscribe headers, for optional emails only (those that
     carry a consent-withdrawal link). The mail client POSTs to the URL itself."""
@@ -127,28 +159,42 @@ def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> Non
 
 
 def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
-    """Add the Privacy Policy (and consent-withdrawal) links unless the template has them."""
+    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, and the
+    sender's name and postal address (settings.ORG_ADDRESS), each only if the
+    template doesn't already contain it."""
     import html as html_lib
     privacy_url = vars.get("privacy_policy_url") or settings.PRIVACY_POLICY_URL
-    withdraw = vars.get("future_contact_withdraw_url")
-    if privacy_url not in (html or ""):
-        links = (
-            f'<a href="{html_lib.escape(privacy_url, quote=True)}">Privacy Policy</a>'
-        )
-        if withdraw:
-            links += (
-                f' &middot; <a href="{html_lib.escape(withdraw, quote=True)}">'
-                "Stop future invitations and announcements</a>"
+    candidates = [
+        (privacy_url, "Privacy Policy", "How we use your information"),
+        (vars.get("future_contact_withdraw_url"), "Stop future invitations and announcements",
+         "Stop future invitations and announcements"),
+        (vars.get("survey_opt_out_url"), "Stop survey emails", "Stop survey emails"),
+    ]
+    html_missing = [(u, label) for u, label, _ in candidates if u and u not in (html or "")]
+    # Sender identification (CAN-SPAM / CASL), unless the template already shows the address.
+    address = settings.ORG_ADDRESS
+    org_line = f"{settings.ORG_NAME} · {address}" if address else ""
+    html_org = bool(org_line) and address not in (html or "") and html_lib.escape(address) not in (html or "")
+    if html_missing or html_org:
+        parts = []
+        if html_missing:
+            links = " &middot; ".join(
+                f'<a href="{html_lib.escape(u, quote=True)}">{label}</a>' for u, label in html_missing
             )
+            parts.append(f"How we use your information: {links}")
+        if html_org:
+            parts.append(html_lib.escape(org_line))
         footer = (
             '<p style="font-size: 11px; color: #94a3b8; text-align: center; margin: 16px 0 0 0;">'
-            f"How we use your information: {links}</p>"
+            f"{'<br>'.join(parts)}</p>"
         )
         html = html.replace("</body>", footer + "</body>", 1) if "</body>" in (html or "") else (html or "") + footer
-    if text and privacy_url not in text:
-        text += f"\n\nHow we use your information: {privacy_url}"
-        if withdraw:
-            text += f"\nStop future invitations and announcements: {withdraw}"
+    if text:
+        for u, _, text_label in candidates:
+            if u and u not in text:
+                text += f"\n\n{text_label}: {u}" if text_label == "How we use your information" else f"\n{text_label}: {u}"
+        if org_line and address not in text:
+            text += f"\n{org_line}"
     return html, text
 
 
@@ -411,7 +457,12 @@ class EmailService:
         template_id: int,
         **kwargs
     ) -> Optional[EmailTemplate]:
-        """Update an email template."""
+        """Update an email template.
+
+        Raises RepoManagedTemplateError when the template is synced from the
+        event-email-templates repo and the update would change anything but
+        is_active (it would be overwritten by the next sync; edit the repo).
+        """
         template = await self.get_template_by_id(template_id)
         if not template:
             return None
@@ -419,6 +470,13 @@ class EmailService:
         # Update allowed fields
         allowed_fields = ['display_name', 'description', 'sendgrid_template_id', 'subject',
                           'html_content', 'text_content', 'available_variables', 'is_active']
+        if template.source_commit:
+            changed = sorted(
+                f for f, v in kwargs.items()
+                if f in allowed_fields and f != "is_active" and v is not None and getattr(template, f) != v
+            )
+            if changed:
+                raise RepoManagedTemplateError(template.name, changed)
         for field, value in kwargs.items():
             if field in allowed_fields and value is not None:
                 setattr(template, field, value)
@@ -446,6 +504,8 @@ class EmailService:
         if not original:
             return None
 
+        # Same engine (a Jinja template rendered as {name} placeholders would be garbled);
+        # not the repo link: the copy is a local template you can edit.
         new_template = EmailTemplate(
             name=new_name,
             display_name=f"{original.display_name} (Copy)",
@@ -453,6 +513,7 @@ class EmailService:
             subject=original.subject,
             html_content=original.html_content,
             text_content=original.text_content,
+            engine=original.engine or "format",
             available_variables=original.available_variables.copy() if original.available_variables else [],
             is_system=False
         )
@@ -473,7 +534,19 @@ class EmailService:
         Returns:
             Tuple of (subject, html_content, text_content)
         """
-        # Build template variables
+        if getattr(template, "engine", "format") == "jinja":
+            from jinja2 import TemplateError
+            from app.services import email_jinja
+            try:
+                return email_jinja.render(
+                    template.subject, template.html_content, template.text_content,
+                    self._template_vars(user, custom_vars),
+                )
+            except TemplateError as exc:
+                # Never send a half-rendered email: the caller reports a failed send.
+                raise ValueError(f"Template '{template.name}' failed to render: {exc}") from exc
+
+        # Build template variables ("format" engine: {name} placeholders)
         confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
 
         # Role-specific display variables — prefer dynamic role_obj when loaded
@@ -539,6 +612,53 @@ class EmailService:
 
         return subject, html_content, text_content
 
+    _ROLE_KEYS = frozenset({"role", "role_display", "role_name", "role_label", "role_upper", "a_or_an"})
+
+    def _template_vars(self, user: User, custom_vars: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Variables for SendGrid dynamic templates and portal-rendered Jinja templates
+        (the same set, so a template renders the same either way). Caller variables
+        override the defaults, except role keys: the role computed from the user wins."""
+        confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
+        base_type, role_display_name = self._get_role_info(user)
+        a_or_an = "an" if role_display_name[:1].lower() in "aeiou" else "a"
+        data: Dict[str, Any] = {
+            "first_name": user.first_name or "",
+            "last_name": user.last_name or "",
+            "email": user.email or "",
+            "username": user.pandas_username or "",
+            "role": role_display_name,
+            "role_display": role_display_name,
+            "role_name": role_display_name,
+            "role_label": role_display_name.upper(),
+            "role_upper": role_display_name.upper(),
+            "a_or_an": a_or_an,
+            "pandas_username": user.pandas_username or "",
+            "pandas_password": user.pandas_password or "",
+            "password": user.pandas_password or "",
+            "password_phonetic": user.password_phonetic or "",
+            "confirm_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
+            "confirmation_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
+            "login_url": f"{settings.FRONTEND_URL}/login",
+            "survey_url": f"{settings.FRONTEND_URL}/survey",
+            "support_email": settings.SENDGRID_FROM_EMAIL or "",
+            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
+            # Footer "Contact" link (templates use {{contact_url}}; nothing set it before).
+            "contact_url": f"mailto:{settings.PRIVACY_CONTACT_EMAIL}",
+            # Logo served by the portal over https (was a SendGrid-hosted http URL).
+            "logo_url": f"{settings.FRONTEND_URL}{EMAIL_LOGO_PATH}",
+            # Sender's postal address (footer of the synced templates); a workflow's own value wins.
+            "org_name": settings.ORG_NAME,
+            "org_address": settings.ORG_ADDRESS,
+        }
+        if custom_vars:
+            filtered = {k: v for k, v in custom_vars.items() if k not in self._ROLE_KEYS}
+            logger.debug(
+                "Merging %d custom_vars into template data: %s (stripped role keys: %s)",
+                len(filtered), list(filtered.keys()), [k for k in custom_vars if k in self._ROLE_KEYS],
+            )
+            data.update(filtered)
+        return data
+
     def _create_sendgrid_dynamic_template_message(
         self,
         template: EmailTemplate,
@@ -565,48 +685,7 @@ class EmailService:
         Returns:
             Mail object configured for SendGrid dynamic template
         """
-        # Build base template variables
-        confirmation_param = f"code={user.confirmation_code}" if user.confirmation_code else f"{user.id}"
-
-        # Role-specific display variables — prefer dynamic role_obj when loaded
-        base_type, role_display_name = self._get_role_info(user)
-        a_or_an = "an" if role_display_name[:1].lower() in "aeiou" else "a"
-
-        dynamic_template_data = {
-            "first_name": user.first_name or "",
-            "last_name": user.last_name or "",
-            "email": user.email or "",
-            "username": user.pandas_username or "",
-            "role": role_display_name,
-            "role_display": role_display_name,
-            "role_name": role_display_name,
-            "role_label": role_display_name.upper(),
-            "role_upper": role_display_name.upper(),
-            "a_or_an": a_or_an,
-            "pandas_username": user.pandas_username or "",
-            "pandas_password": user.pandas_password or "",
-            "password": user.pandas_password or "",
-            "password_phonetic": user.password_phonetic or "",
-            "confirm_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
-            "confirmation_url": f"{settings.FRONTEND_URL}/confirm?{confirmation_param}",
-            "login_url": f"{settings.FRONTEND_URL}/login",
-            "survey_url": f"{settings.FRONTEND_URL}/survey",
-            "support_email": settings.SENDGRID_FROM_EMAIL or "",
-            "privacy_policy_url": settings.PRIVACY_POLICY_URL,
-        }
-
-        # Merge custom variables (override defaults with workflow/trigger vars)
-        # Strip role-related keys so the dynamically computed values from
-        # _get_role_info() always win (callers may inject stale base-role values).
-        if custom_vars:
-            _ROLE_KEYS = {"role", "role_display", "role_name", "role_label", "role_upper", "a_or_an"}
-            filtered = {k: v for k, v in custom_vars.items() if k not in _ROLE_KEYS}
-            logger.debug(
-                "Merging %d custom_vars into template data: %s (stripped role keys: %s)",
-                len(filtered), list(filtered.keys()),
-                [k for k in custom_vars if k in _ROLE_KEYS]
-            )
-            dynamic_template_data.update(filtered)
+        dynamic_template_data = self._template_vars(user, custom_vars)
 
         # Log password presence for debugging (never log actual value)
         has_password = bool(dynamic_template_data.get("password"))
@@ -766,6 +845,16 @@ class EmailService:
             recipient_override = send_vars.pop(RECIPIENT_EMAIL_KEY, None)
             recipient_name_override = send_vars.pop(RECIPIENT_NAME_KEY, None)
             delivered_to = recipient_override or user.email
+
+            # Post-event surveys: never to someone who opted out; always with the
+            # opt-out link (footer + one-click unsubscribe header).
+            from app.services.consent_service import is_survey_template, survey_opt_out_url
+            if is_survey_template(template.name):
+                if getattr(user, "survey_opt_out", False):
+                    logger.info("Survey email not sent to user %s: opted out of surveys", user.id)
+                    return False, SURVEY_OPT_OUT_MESSAGE, None
+                send_vars.setdefault("survey_opt_out_url", survey_opt_out_url(user.id))
+                privacy_footer = True
             custom_vars = send_vars if send_vars else None
 
             # Resolve sender address (workflow override → env default)
@@ -791,7 +880,7 @@ class EmailService:
                 recipient_name = f"TEST: {recipient_name}"
 
             # Check if using SendGrid dynamic template or local rendering
-            if template.sendgrid_template_id:
+            if template.sendgrid_template_id and getattr(template, "engine", "format") != "jinja":
                 # Use SendGrid dynamic template
                 logger.info(f"Using SendGrid dynamic template: {template.sendgrid_template_id}")
                 message = self._create_sendgrid_dynamic_template_message(
@@ -832,7 +921,10 @@ class EmailService:
                     plain_text_content=Content("text/plain", text_content)
                 )
 
-            add_one_click_unsubscribe(message, (custom_vars or {}).get("future_contact_withdraw_url"))
+            add_one_click_unsubscribe(
+                message,
+                (custom_vars or {}).get("future_contact_withdraw_url") or (custom_vars or {}).get("survey_opt_out_url"),
+            )
 
             # Enable sandbox mode if configured (emails validated but not delivered)
             if settings.SENDGRID_SANDBOX_MODE:
@@ -857,6 +949,7 @@ class EmailService:
                 f"Sending email: template={template.name}, to={recipient_email}, "
                 f"subject='{subject}', sandbox={settings.SENDGRID_SANDBOX_MODE}"
             )
+            tag_environment(message, template.name)
             response = self.client.send(message)
             logger.info(
                 f"Email sent successfully: status_code={response.status_code}, "
@@ -975,6 +1068,7 @@ class EmailService:
                 message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
 
             # Send email
+            tag_environment(message, CUSTOM_EMAIL_TEMPLATE)
             response = self.client.send(message)
 
             # Get message ID from headers
@@ -1097,6 +1191,7 @@ From: CyberX Red Team"""
                 plain_text_content=Content("text/plain", text_content)
             )
 
+            tag_environment(message, TEST_EMAIL_TEMPLATE)
             response = self.client.send(message)
 
             # Get message ID from headers

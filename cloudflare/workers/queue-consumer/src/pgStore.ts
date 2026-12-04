@@ -29,16 +29,17 @@ function txOps(sql: Sql): IngestTx {
       // not in the database.
       const inserted = await sql<{ sendgrid_event_id: string | null }[]>`
         INSERT INTO email_events
-          (user_id, email_to, event_type, sendgrid_event_id, sendgrid_message_id, payload, processed)
-        SELECT u, e, t, s, m, p::json, false
+          (user_id, email_to, event_type, sendgrid_event_id, sendgrid_message_id, template_name, payload, processed)
+        SELECT u, e, t, s, m, n, p::json, false
         FROM unnest(
           ${rows.map((r) => r.userId)}::int[],
           ${rows.map((r) => r.emailTo)}::text[],
           ${rows.map((r) => r.eventType)}::text[],
           ${rows.map((r) => r.sgEventId)}::text[],
           ${rows.map((r) => r.sgMessageId)}::text[],
+          ${rows.map((r) => r.templateName)}::text[],
           ${rows.map((r) => r.payloadJson)}::text[]
-        ) AS x(u, e, t, s, m, p)
+        ) AS x(u, e, t, s, m, n, p)
         ON CONFLICT (sendgrid_event_id) DO NOTHING
         RETURNING sendgrid_event_id`;
       return {

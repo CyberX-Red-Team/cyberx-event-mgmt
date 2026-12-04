@@ -118,7 +118,7 @@ async def test_keycloak_from_queue_failure_is_500(client, secret, monkeypatch):
 async def test_sendgrid_from_queue(client, secret):
     resp = await client.post(
         "/api/internal/webhooks/sendgrid",
-        json=[{"email": "q@example.com", "event": "open", "sg_event_id": "q1"}],
+        json=[{"email": "q@example.com", "event": "processed", "sg_event_id": "q1"}],
         headers=HEADERS,
     )
     assert resp.status_code == 200

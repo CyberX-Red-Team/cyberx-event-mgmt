@@ -139,6 +139,8 @@ A daily job (`app/tasks/data_retention.py`) applies the retention periods publis
 |----------|----------|-----|--------|---------|-------------|
 | `PRIVACY_POLICY_URL` | No | Yes | Yes | `https://cyberxredteam.org/privacy` | Linked from invitation and reminder emails (`{privacy_policy_url}` template variable; appended automatically to locally rendered templates). |
 | `PRIVACY_CONTACT_EMAIL` | No | Yes | Yes | `hello@cyberxredteam.org` | Contact address shown in deletion notices and on the consent-withdrawal page. |
+| `ORG_NAME` | No | Yes | Yes | `CyberX Red Team` | Sender name in the footer of optional emails (with `ORG_ADDRESS`). |
+| `ORG_ADDRESS` | No | Yes | Yes | `""` | Sender's postal address (CAN-SPAM / CASL): the default `{{org_address}}` for every template, and a footer line on optional emails (announcements, surveys). Empty = no address line. On Cloudflare it's a **secret** (`wrangler secret put ORG_ADDRESS --env <env>`), so it stays out of this public repo. |
 | `LEGACY_FUTURE_INVITES_ENABLED` | No | Yes | Yes | `true` | Transition toggle. When `true`, people with no recorded future-contact choice (records created before the choice was collected) still receive automatic next-event invitations. Set to `false` once they've had a chance to record a choice. People who chose "no" are never auto-invited, either way. |
 | `INVITE_SUPPRESSION_KEY` | No | Yes | Yes | `""` | Key for hashing do-not-invite list entries. Empty = derived from `SECRET_KEY`. Changing it (or `SECRET_KEY` while this is empty) makes existing entries unmatchable. |
 

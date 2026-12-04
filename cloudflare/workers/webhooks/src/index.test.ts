@@ -44,6 +44,38 @@ const kcReq = (body: string, sig: string) =>
     headers: { "Content-Type": "application/json", "X-Keycloak-Signature": sig },
   });
 
+describe("SendGrid environment filter (shared SendGrid account)", () => {
+  const unsigned = (accept?: string) =>
+    env({ SENDGRID_WEBHOOK_VERIFICATION_KEY: undefined, ALLOW_UNSIGNED_WEBHOOKS: "true", SENDGRID_ACCEPT_ENV: accept });
+  const batch = JSON.stringify([
+    { email: "a@x.org", event: "delivered", sg_event_id: "s1", env: "staging" },
+    { email: "b@x.org", event: "bounce", sg_event_id: "p1", env: "production" },
+    { email: "c@x.org", event: "delivered", sg_event_id: "u1" },
+  ]);
+
+  it("keeps only events tagged for this environment (untagged dropped)", async () => {
+    const e = unsigned("staging");
+    const resp = await handle(sgReq(batch, "", ""), e, NOW);
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toMatchObject({ status: "queued", total: 3, queued: 1, dropped: 2 });
+    expect(e.WEBHOOK_EVENTS.sent.flatMap((m) => (m as { events: { sg_event_id: string }[] }).events.map((x) => x.sg_event_id))).toEqual(["s1"]);
+  });
+
+  it("acknowledges a batch with nothing for this environment without queueing", async () => {
+    const e = unsigned("staging");
+    const resp = await handle(sgReq(JSON.stringify([{ email: "b@x.org", event: "delivered", env: "production" }]), "", ""), e, NOW);
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toMatchObject({ status: "ignored", dropped: 1 });
+    expect(e.WEBHOOK_EVENTS.sent).toEqual([]);
+  });
+
+  it("keeps everything when no environment is configured", async () => {
+    const e = unsigned(undefined);
+    await handle(sgReq(batch, "", ""), e, NOW);
+    expect(e.WEBHOOK_EVENTS.sent.flatMap((m) => (m as { events: unknown[] }).events)).toHaveLength(3);
+  });
+});
+
 describe("POST /api/webhooks/sendgrid", () => {
   it("verifies, enqueues verbatim events, returns 200", async () => {
     const e = env();

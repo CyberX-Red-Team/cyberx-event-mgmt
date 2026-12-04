@@ -250,7 +250,7 @@ This email notifies selected participants of their in-person seat assignment and
 | `contacts` | `[{"name": "Mike Shuck", "handle": "@m1k3work"}, {"name": "Wes Huang", "handle": "@iwanteggroll"}]` | No |
 | `ground_rules` | `["Limit hallway conversations — classes nearby", "Clean up your area at end of day", "Redirect visitors to site leads"]` | No |
 | `logo_url` | CyberX logo image URL | No |
-| `org_address` | `7802 Montreal Ct, Severn, MD 21144` | Yes |
+| `org_address` | Sender's postal address. Defaults to the `ORG_ADDRESS` setting (a Worker secret, kept out of this repo); set it here only to override. | No |
 
 **Notes:**
 - `contacts` is a JSON array of objects with `name` and `handle` keys — rendered via `{{#each contacts}}`.
@@ -283,8 +283,7 @@ This email notifies selected participants of their in-person seat assignment and
     "Clean up your sitting area at end of each day",
     "Redirect USNA visitors to site leads (Mike or Wes)"
   ],
-  "logo_url": "https://cdn.example.com/cyberx-logo.png",
-  "org_address": "7802 Montreal Ct, Severn, MD 21144"
+  "logo_url": "https://cdn.example.com/cyberx-logo.png"
 }
 ```
 

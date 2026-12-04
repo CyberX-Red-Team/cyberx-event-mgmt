@@ -74,6 +74,8 @@
         "PORTAL_INSTANCE": "custom:0.25:512:2000",
         "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
         "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
+        // ORG_ADDRESS (sender\'s postal address for email footers, CAN-SPAM / CASL) is a secret,
+        // kept out of this public repo: wrangler secret put ORG_ADDRESS --env <env>
         "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "true",
         // TEST PHASE (Render staging shares this database and runs the jobs):
@@ -124,6 +126,8 @@
         "PORTAL_INSTANCE": "basic",
         "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
         "FRONTEND_URL": "https://events.cyberxredteam.org",
+        // ORG_ADDRESS (sender\'s postal address for email footers, CAN-SPAM / CASL) is a secret,
+        // kept out of this public repo: wrangler secret put ORG_ADDRESS --env <env>
         "ALLOWED_HOSTS": "events.cyberxredteam.org",
         "SENDGRID_SANDBOX_MODE": "false",
         // Jobs come from the cron Worker (as on staging); the container runs no periodic jobs.
