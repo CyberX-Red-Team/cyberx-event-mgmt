@@ -21,7 +21,8 @@
     },
     "production": {
       "routes": [{ "pattern": "webhooks.cyberxredteam.org", "custom_domain": true }],
-      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false" },
+      // Production shares the SendGrid account with staging: keep only events tagged env=production.
+      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false", "SENDGRID_ACCEPT_ENV": "production" },
       "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-production" }] }
     }
   }
