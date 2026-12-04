@@ -117,6 +117,13 @@ def optional_email_vars(user: User) -> Dict[str, Any]:
     }
 
 
+def has_opt_out_link(vars: Dict[str, Any]) -> bool:
+    """Optional emails (announcements, future-event invitations, surveys) carry an
+    opt-out link. Only these show the sender's postal address (CAN-SPAM / CASL ask
+    for it alongside the opt-out); essential emails like password resets don't."""
+    return bool(vars.get("future_contact_withdraw_url") or vars.get("survey_opt_out_url"))
+
+
 SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
 
 # Every message carries custom arg env=<ENVIRONMENT>. SendGrid copies custom args
@@ -159,9 +166,9 @@ def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> Non
 
 
 def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
-    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, and the
-    sender's name and postal address (settings.ORG_ADDRESS), each only if the
-    template doesn't already contain it."""
+    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, and (on
+    optional emails, i.e. with an opt-out link) the sender's name and postal address
+    (settings.ORG_ADDRESS), each only if the template doesn't already contain it."""
     import html as html_lib
     privacy_url = vars.get("privacy_policy_url") or settings.PRIVACY_POLICY_URL
     candidates = [
@@ -172,7 +179,7 @@ def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[s
     ]
     html_missing = [(u, label) for u, label, _ in candidates if u and u not in (html or "")]
     # Sender identification (CAN-SPAM / CASL), unless the template already shows the address.
-    address = settings.ORG_ADDRESS
+    address = settings.ORG_ADDRESS if has_opt_out_link(vars) else ""
     org_line = f"{settings.ORG_NAME} · {address}" if address else ""
     html_org = bool(org_line) and address not in (html or "") and html_lib.escape(address) not in (html or "")
     if html_missing or html_org:
@@ -646,9 +653,10 @@ class EmailService:
             "contact_url": f"mailto:{settings.PRIVACY_CONTACT_EMAIL}",
             # Logo served by the portal over https (was a SendGrid-hosted http URL).
             "logo_url": f"{settings.FRONTEND_URL}{EMAIL_LOGO_PATH}",
-            # Sender's postal address (footer of the synced templates); a workflow's own value wins.
+            # Sender's postal address: only optional emails get it (see has_opt_out_link,
+            # set in _send_email_with_template); essential mail leaves it blank.
             "org_name": settings.ORG_NAME,
-            "org_address": settings.ORG_ADDRESS,
+            "org_address": "",
         }
         if custom_vars:
             filtered = {k: v for k, v in custom_vars.items() if k not in self._ROLE_KEYS}
@@ -855,6 +863,8 @@ class EmailService:
                     return False, SURVEY_OPT_OUT_MESSAGE, None
                 send_vars.setdefault("survey_opt_out_url", survey_opt_out_url(user.id))
                 privacy_footer = True
+            if has_opt_out_link(send_vars):
+                send_vars.setdefault("org_address", settings.ORG_ADDRESS)
             custom_vars = send_vars if send_vars else None
 
             # Resolve sender address (workflow override → env default)
