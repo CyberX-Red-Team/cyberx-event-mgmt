@@ -60,7 +60,7 @@ describe("ingest scenarios (shared with pytest)", () => {
       const store = new MemoryStore();
       store.users = s.users.map((u, i) => ({ id: i + 1, email: u.email, status: u.status, ts: u.status_ts }));
       store.events = s.existing_event_ids.map((id, i) => ({
-        id: i + 1, userId: null, emailTo: "seed@example.com", eventType: "seed", sgEventId: id, sgMessageId: null, payloadJson: "{}",
+        id: i + 1, userId: null, emailTo: "seed@example.com", eventType: "seed", sgEventId: id, sgMessageId: null, templateName: null, payloadJson: "{}",
       }));
       const before = store.events.length;
 
@@ -95,6 +95,15 @@ describe("ingest scenarios (shared with pytest)", () => {
     await ingestSendgridEvents(store, [{ email: "P@example.com", event: "deferred", sg_event_id: "p1", extra: 1 }]);
     expect(store.events[0]!.userId).toBe(7);
     expect(JSON.parse(store.events[0]!.payloadJson)).toMatchObject({ event: "deferred", extra: 1 });
+  });
+
+  it("stores the portal's template custom arg as templateName", async () => {
+    const store = new MemoryStore();
+    await ingestSendgridEvents(store, [
+      { email: "a@example.com", event: "delivered", sg_event_id: "t1", template: "password_reset", env: "staging" },
+      { email: "a@example.com", event: "delivered", sg_event_id: "t2" },
+    ]);
+    expect(store.events.map((e) => e.templateName)).toEqual(["password_reset", null]);
   });
 });
 

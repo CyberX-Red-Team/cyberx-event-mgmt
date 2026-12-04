@@ -122,12 +122,18 @@ SURVEY_OPT_OUT_MESSAGE = "Not sent: the recipient opted out of surveys"
 # Every message carries custom arg env=<ENVIRONMENT>. SendGrid copies custom args
 # into each event, and staging and production share one SendGrid account (so
 # every event webhook gets every event): each environment's webhook keeps only
-# its own environment's events.
+# its own environment's events. The template arg names the email in each event
+# (stored as email_events.template_name).
 SENDGRID_ENV_ARG = "env"
+SENDGRID_TEMPLATE_ARG = "template"
+CUSTOM_EMAIL_TEMPLATE = "custom"
+TEST_EMAIL_TEMPLATE = "test"
 
 
-def tag_environment(message: Mail) -> None:
+def tag_environment(message: Mail, template_name: Optional[str] = None) -> None:
     message.custom_arg = CustomArg(SENDGRID_ENV_ARG, settings.ENVIRONMENT or "development")
+    if template_name:
+        message.custom_arg = CustomArg(SENDGRID_TEMPLATE_ARG, template_name[:100])
 
 
 class RepoManagedTemplateError(Exception):
@@ -928,7 +934,7 @@ class EmailService:
                 f"Sending email: template={template.name}, to={recipient_email}, "
                 f"subject='{subject}', sandbox={settings.SENDGRID_SANDBOX_MODE}"
             )
-            tag_environment(message)
+            tag_environment(message, template.name)
             response = self.client.send(message)
             logger.info(
                 f"Email sent successfully: status_code={response.status_code}, "
@@ -1047,7 +1053,7 @@ class EmailService:
                 message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
 
             # Send email
-            tag_environment(message)
+            tag_environment(message, CUSTOM_EMAIL_TEMPLATE)
             response = self.client.send(message)
 
             # Get message ID from headers
@@ -1170,7 +1176,7 @@ From: CyberX Red Team"""
                 plain_text_content=Content("text/plain", text_content)
             )
 
-            tag_environment(message)
+            tag_environment(message, TEST_EMAIL_TEMPLATE)
             response = self.client.send(message)
 
             # Get message ID from headers

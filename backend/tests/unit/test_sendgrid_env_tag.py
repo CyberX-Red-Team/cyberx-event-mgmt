@@ -9,7 +9,12 @@ from sqlalchemy import func, select
 from app.config import get_settings
 from app.models.audit_log import EmailEvent
 from app.models.email_template import EmailTemplate
-from app.services.email_service import SENDGRID_ENV_ARG, EmailService
+from app.services.email_service import (
+    CUSTOM_EMAIL_TEMPLATE,
+    SENDGRID_ENV_ARG,
+    SENDGRID_TEMPLATE_ARG,
+    EmailService,
+)
 from tests.personal_data_seed import make_user
 
 pytestmark = pytest.mark.asyncio
@@ -36,14 +41,26 @@ async def test_every_send_path_tags_the_environment(db_session, monkeypatch, eng
     monkeypatch.setattr(service, "client", fake)
     ok, _, _ = await service._send_email_with_template(user, tmpl)
     assert ok
-    assert fake.sent[0]["custom_args"] == {SENDGRID_ENV_ARG: "staging"}
+    assert fake.sent[0]["custom_args"] == {SENDGRID_ENV_ARG: "staging", SENDGRID_TEMPLATE_ARG: tmpl.name}
+
+
+async def test_custom_email_is_tagged_custom(db_session, monkeypatch):
+    monkeypatch.setattr(get_settings(), "ENVIRONMENT", "staging")
+    user = await make_user(db_session, "tag-custom@example.org")
+    service = EmailService(db_session)
+    fake = _FakeClient()
+    monkeypatch.setattr(service, "client", fake)
+    ok, _, _ = await service.send_custom_email(user, "S", "<p>x</p>", "x")
+    assert ok
+    assert fake.sent[0]["custom_args"] == {SENDGRID_ENV_ARG: "staging", SENDGRID_TEMPLATE_ARG: CUSTOM_EMAIL_TEMPLATE}
 
 
 async def test_webhook_keeps_own_and_untagged_events_only(client, db_session, monkeypatch):
     monkeypatch.setattr(get_settings(), "ENVIRONMENT", "production")
     monkeypatch.setattr(get_settings(), "SENDGRID_WEBHOOK_VERIFICATION_KEY", "")
     batch = [
-        {"email": "p@example.org", "event": "delivered", "sg_event_id": "env-p", "env": "production"},
+        {"email": "p@example.org", "event": "delivered", "sg_event_id": "env-p", "env": "production",
+         "template": "password_reset"},
         {"email": "s@example.org", "event": "delivered", "sg_event_id": "env-s", "env": "staging"},
         {"email": "u@example.org", "event": "delivered", "sg_event_id": "env-u"},
     ]
@@ -55,3 +72,8 @@ async def test_webhook_keeps_own_and_untagged_events_only(client, db_session, mo
     assert sorted(stored) == ["env-p", "env-u"]
     assert (await db_session.execute(select(func.count()).select_from(EmailEvent).where(
         EmailEvent.sendgrid_event_id == "env-s"))).scalar() == 0
+    names = dict((await db_session.execute(
+        select(EmailEvent.sendgrid_event_id, EmailEvent.template_name).where(
+            EmailEvent.sendgrid_event_id.in_(["env-p", "env-u"]))
+    )).all())
+    assert names == {"env-p": "password_reset", "env-u": None}

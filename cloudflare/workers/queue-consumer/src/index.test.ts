@@ -151,6 +151,20 @@ describe.skipIf(!PG_URL)("pgStore against PostgreSQL", () => {
     expect(row).toEqual({ user_id: 1, processed: false, ev: "deferred" });
   });
 
+  it("stores the template custom arg in template_name", async () => {
+    await ingestSendgridEvents(pgStore(sql), [
+      { email: "t@example.com", event: "delivered", sg_event_id: "tn1", template: "password_reset" },
+      { email: "t@example.com", event: "delivered", sg_event_id: "tn2" },
+    ]);
+    const rows = await sql<{ sendgrid_event_id: string; template_name: string | null }[]>`
+      SELECT sendgrid_event_id, template_name FROM email_events
+      WHERE sendgrid_event_id IN ('tn1', 'tn2') ORDER BY sendgrid_event_id`;
+    expect(rows).toEqual([
+      { sendgrid_event_id: "tn1", template_name: "password_reset" },
+      { sendgrid_event_id: "tn2", template_name: null },
+    ]);
+  });
+
   it("rolls the whole message back on failure", async () => {
     await seedUser("r@example.com", "GOOD", 0);
     const store = pgStore(sql);

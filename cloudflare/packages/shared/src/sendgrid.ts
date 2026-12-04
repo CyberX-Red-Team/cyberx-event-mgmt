@@ -44,6 +44,8 @@ export interface ParsedEvent {
   sgMessageId: string | null;
   timestamp: number | null;
   payload: Record<string, unknown>;
+  /** The portal's "template" custom arg (email_events.template_name). */
+  templateName: string | null;
 }
 
 export interface UserState {
@@ -96,6 +98,7 @@ export function parseEvents(raw: unknown[]): { events: ParsedEvent[]; skipped: n
       sgMessageId: str(r.sg_message_id, 255),
       timestamp: asInt(r.timestamp),
       payload: r,
+      templateName: str(r.template, 100),
     });
   }
   return { events, skipped, ignored };
@@ -143,6 +146,7 @@ export interface EventRow {
   eventType: string;
   sgEventId: string | null;
   sgMessageId: string | null;
+  templateName: string | null;
   payloadJson: string;
 }
 
@@ -186,6 +190,7 @@ export async function ingestSendgridEvents(
           eventType: e.eventType,
           sgEventId: e.sgEventId,
           sgMessageId: e.sgMessageId,
+          templateName: e.templateName,
           payloadJson: JSON.stringify(e.payload),
         })),
       );
