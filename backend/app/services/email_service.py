@@ -159,8 +159,9 @@ def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> Non
 
 
 def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
-    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, each
-    only if the template doesn't already contain it."""
+    """Add the Privacy Policy, consent-withdrawal and survey opt-out links, and the
+    sender's name and postal address (settings.ORG_ADDRESS), each only if the
+    template doesn't already contain it."""
     import html as html_lib
     privacy_url = vars.get("privacy_policy_url") or settings.PRIVACY_POLICY_URL
     candidates = [
@@ -170,19 +171,30 @@ def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[s
         (vars.get("survey_opt_out_url"), "Stop survey emails", "Stop survey emails"),
     ]
     html_missing = [(u, label) for u, label, _ in candidates if u and u not in (html or "")]
-    if html_missing:
-        links = " &middot; ".join(
-            f'<a href="{html_lib.escape(u, quote=True)}">{label}</a>' for u, label in html_missing
-        )
+    # Sender identification (CAN-SPAM / CASL), unless the template already shows the address.
+    address = settings.ORG_ADDRESS
+    org_line = f"{settings.ORG_NAME} · {address}" if address else ""
+    html_org = bool(org_line) and address not in (html or "") and html_lib.escape(address) not in (html or "")
+    if html_missing or html_org:
+        parts = []
+        if html_missing:
+            links = " &middot; ".join(
+                f'<a href="{html_lib.escape(u, quote=True)}">{label}</a>' for u, label in html_missing
+            )
+            parts.append(f"How we use your information: {links}")
+        if html_org:
+            parts.append(html_lib.escape(org_line))
         footer = (
             '<p style="font-size: 11px; color: #94a3b8; text-align: center; margin: 16px 0 0 0;">'
-            f"How we use your information: {links}</p>"
+            f"{'<br>'.join(parts)}</p>"
         )
         html = html.replace("</body>", footer + "</body>", 1) if "</body>" in (html or "") else (html or "") + footer
     if text:
         for u, _, text_label in candidates:
             if u and u not in text:
                 text += f"\n\n{text_label}: {u}" if text_label == "How we use your information" else f"\n{text_label}: {u}"
+        if org_line and address not in text:
+            text += f"\n{org_line}"
     return html, text
 
 
@@ -634,6 +646,9 @@ class EmailService:
             "contact_url": f"mailto:{settings.PRIVACY_CONTACT_EMAIL}",
             # Logo served by the portal over https (was a SendGrid-hosted http URL).
             "logo_url": f"{settings.FRONTEND_URL}{EMAIL_LOGO_PATH}",
+            # Sender's postal address (footer of the synced templates); a workflow's own value wins.
+            "org_name": settings.ORG_NAME,
+            "org_address": settings.ORG_ADDRESS,
         }
         if custom_vars:
             filtered = {k: v for k, v in custom_vars.items() if k not in self._ROLE_KEYS}
