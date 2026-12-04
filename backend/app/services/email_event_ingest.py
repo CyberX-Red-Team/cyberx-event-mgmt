@@ -67,6 +67,7 @@ class ParsedEvent:
     sg_message_id: str | None
     timestamp: int | None
     payload: dict[str, Any]
+    template_name: str | None = None  # the portal's "template" custom arg
 
 
 @dataclass
@@ -131,6 +132,7 @@ def parse_events(raw_events: Iterable[Any]) -> tuple[list[ParsedEvent], int, int
                 sg_message_id=(str(raw["sg_message_id"])[:255] if raw.get("sg_message_id") else None),
                 timestamp=_as_int(raw.get("timestamp")),
                 payload=raw,
+                template_name=(str(raw["template"])[:100] if raw.get("template") else None),
             )
         )
     return parsed, skipped, ignored
@@ -237,6 +239,7 @@ async def ingest_sendgrid_events(
                     "sendgrid_event_id": e.sg_event_id,
                     "sendgrid_message_id": e.sg_message_id,
                     "payload": e.payload,
+                    "template_name": e.template_name,
                     "processed": False,
                 }
                 for e in chunk
