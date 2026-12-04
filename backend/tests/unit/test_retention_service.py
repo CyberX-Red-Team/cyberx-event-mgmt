@@ -24,8 +24,10 @@ DAY = timedelta(days=1)
 
 
 def svc(db, settings, now=NOW, **overrides):
-    if overrides:
-        settings = settings.model_copy(update=overrides)
+    # Most tests model the steady state after the 2027 transition (no-choice
+    # invitees age out after 12 months); the legacy test turns it back on.
+    overrides.setdefault("LEGACY_FUTURE_INVITES_ENABLED", False)
+    settings = settings.model_copy(update=overrides)
     return RetentionService(db, settings=settings, now=now)
 
 
@@ -83,6 +85,24 @@ async def test_never_registered_exclusions(db_session, test_settings, past_event
     assert candidates == {declined_no_choice.id}
     for kept in (consented, registered, held, took_part):
         assert kept.id not in candidates
+
+
+async def test_legacy_transition_keeps_no_choice_invitees(db_session, test_settings, past_event):
+    """Privacy Policy 2027 transition: people from before we asked about future
+    invitations are invited to 2027 and asked then, so while
+    LEGACY_FUTURE_INVITES_ENABLED is on the 12-month rule skips "no choice"."""
+    old = months_before(NOW, 12) - 10 * DAY
+    no_choice = await _invitee(db_session, "legacy@example.org", past_event, old)
+    not_this_time = await _invitee(db_session, "ntt@example.org", past_event, old,
+                                   confirmed="NO", future_contact_consent=False)
+
+    during = {u.id for u in await svc(db_session, test_settings,
+                                      LEGACY_FUTURE_INVITES_ENABLED=True).never_registered_candidates()}
+    assert during == {not_this_time.id}
+
+    after = {u.id for u in await svc(db_session, test_settings,
+                                     LEGACY_FUTURE_INVITES_ENABLED=False).never_registered_candidates()}
+    assert after == {no_choice.id, not_this_time.id}
 
 
 async def test_dry_run_matches_real_run_and_changes_nothing(db_session, test_settings, past_event):
@@ -247,8 +267,11 @@ async def test_job_disabled_runs_dry_and_records_counts_only(db_session, test_se
         yield db_session
 
     monkeypatch.setattr(data_retention, "AsyncSessionLocal", fake_session)
-    monkeypatch.setattr(data_retention, "get_settings",
-                        lambda: test_settings.model_copy(update={"RETENTION_ENABLED": False}))
+    job_settings = test_settings.model_copy(update={"RETENTION_ENABLED": False,
+                                                    "LEGACY_FUTURE_INVITES_ENABLED": False})
+    from app.services import retention_service
+    monkeypatch.setattr(data_retention, "get_settings", lambda: job_settings)
+    monkeypatch.setattr(retention_service, "get_settings", lambda: job_settings)
 
     await data_retention.data_retention_job()
 
