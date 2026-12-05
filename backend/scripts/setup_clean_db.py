@@ -144,7 +144,7 @@ class DatabaseSetup:
                     existing.password_hash = hash_password(self.admin_password)
                     existing.is_admin = True
                     existing.is_active = True
-                    existing.confirmed = 'YES'
+                    existing.confirmed = 'UNKNOWN'  # admins aren't event participants (see admin.py: no admin with participation history)
                     existing.email_status = 'GOOD'
                 else:
                     # Create new admin user
@@ -153,7 +153,7 @@ class DatabaseSetup:
                         first_name="Admin",
                         last_name="User",
                         country="USA",
-                        confirmed="YES",
+                        confirmed="UNKNOWN",  # admins aren't event participants (see admin.py: no admin with participation history)
                         email_status="GOOD",
                         pandas_username=f"admin_{self.admin_email.split('@')[0]}",
                         password_hash=hash_password(self.admin_password),

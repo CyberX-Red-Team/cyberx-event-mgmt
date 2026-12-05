@@ -44,7 +44,7 @@ async def create_admin_user(email: str, password: str):
             first_name="Admin",
             last_name="User",
             country="US",
-            confirmed="YES",
+            confirmed="UNKNOWN",  # admins aren't event participants (see admin.py: no admin with participation history)
             email_status="GOOD",
             pandas_username="admin",
             password_hash=hash_password(password),
