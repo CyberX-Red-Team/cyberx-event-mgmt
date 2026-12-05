@@ -40,7 +40,7 @@ async def create_admin_user(
             existing_user.password_hash = hash_password(password)
             existing_user.is_admin = True
             existing_user.is_active = True
-            existing_user.confirmed = 'YES'
+            existing_user.confirmed = 'UNKNOWN'  # admins aren't event participants (see admin.py: no admin with participation history)
             await session.commit()
             print(f"✅ Updated user: {email}")
             print(f"   Password: {password}")
@@ -52,7 +52,7 @@ async def create_admin_user(
             first_name=first_name,
             last_name=last_name,
             country="USA",
-            confirmed="YES",
+            confirmed="UNKNOWN",  # admins aren't event participants (see admin.py: no admin with participation history)
             email_status="GOOD",
             is_admin=True,
             is_active=True,
