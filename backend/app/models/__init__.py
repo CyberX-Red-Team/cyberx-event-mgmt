@@ -22,11 +22,14 @@ from app.models.agent_task import AgentTask
 from app.models.service_api_key import ServiceAPIKey
 from app.models.invite_suppression import InviteSuppression
 from app.models.guardian_consent import GuardianConsent, GuardianLinkStatus, GuardianRelationship
+from app.models.archive_job import ArchiveJob, ArchiveJobStatus  # noqa: F401
 from app.models.redirector import (  # noqa: F401
     Redirector, StreamConfig, RedirectorStatus, StreamProtocol,
 )
 
 __all__ = [
+    "ArchiveJob",
+    "ArchiveJobStatus",
     "Role",
     "BaseType",
     "User",

@@ -28,6 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from app.models.archive_job import ArchiveJob
 from app.models.audit_log import AuditLog, EmailEvent, VPNRequest
 from app.models.cpe_certificate import CPECertificate
 from app.models.email_queue import EmailQueue
@@ -290,6 +291,12 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
     PersonalDataSource(
         key="vpn_delete_jobs", model=VPNDeleteJob, on_delete="keep",
         other_person_columns=("created_by_user_id",),
+    ),
+    PersonalDataSource(
+        # The admin who started an event archive; failures name instances and
+        # CA chains, not people.
+        key="archive_jobs", model=ArchiveJob, on_delete="keep",
+        other_person_columns=("started_by_user_id",),
     ),
 )
 

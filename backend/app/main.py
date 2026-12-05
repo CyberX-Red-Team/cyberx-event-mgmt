@@ -164,6 +164,16 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("  Admin bootstrap: Skipped (ADMIN_EMAIL not configured)")
 
+    # Archive jobs still marked running belong to a previous process: mark them
+    # interrupted so the admin UI offers to resume them.
+    try:
+        from app.services.archive_job_service import mark_stale_jobs_interrupted
+        n = await mark_stale_jobs_interrupted()
+        if n:
+            logger.warning("  Archive jobs: marked %d interrupted job(s)", n)
+    except Exception as e:
+        logger.error("  Archive jobs: could not check for interrupted jobs - %s", e)
+
     # Start the background scheduler
     # Runs scheduled jobs for email processing, session cleanup, and reminders
     logger.info("  Background scheduler: Starting...")

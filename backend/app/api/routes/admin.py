@@ -2133,6 +2133,10 @@ async def activate_event(
     if event.is_archived:
         raise bad_request("Cannot activate an archived event")
 
+    from app.services.archive_job_service import event_is_archiving
+    if await event_is_archiving(db, event_id):
+        raise conflict("An archive is running for this event")
+
     # Deactivate all other events and activate this one
     await service.deactivate_other_events(except_event_id=event_id)
     event = await service.update_event(event_id, is_active=True)
@@ -2192,16 +2196,21 @@ async def archive_event_preview(
     }
 
 
-@router.post("/events/{event_id}/archive")
+@router.post("/events/{event_id}/archive", status_code=status.HTTP_202_ACCEPTED)
 async def archive_event(
     event_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("events.edit"))
 ):
-    """Archive an event. Runs the full cascade; see EventArchiveService."""
+    """Start archiving an event in the background (see archive_job_service).
+
+    Returns 202 with the job; poll GET /events/{id}/archive-jobs/latest for
+    progress. Starting again after an interrupted or partial run resumes it
+    (every cascade step is idempotent).
+    """
     from app.services.event_service import EventService
-    from app.services.event_archive_service import EventArchiveService
+    from app.services.archive_job_service import ArchiveInProgressError, start_archive_job
 
     if current_user.role != UserRole.ADMIN.value:
         raise forbidden("Only administrators can archive events")
@@ -2216,19 +2225,50 @@ async def archive_event(
         raise bad_request("Cannot archive the active event. Deactivate it first.")
 
     ip_address, user_agent = extract_client_metadata(request)
-    archive_service = EventArchiveService(db)
-    counts = await archive_service.archive(
-        event_id,
-        actor_user_id=current_user.id,
-        ip_address=ip_address,
-        user_agent=user_agent,
-    )
+    try:
+        job = await start_archive_job(
+            db, event_id, actor_user_id=current_user.id, ip_address=ip_address, user_agent=user_agent,
+        )
+    except ArchiveInProgressError as e:
+        raise conflict(f"An archive is already running for this event (job {e.job.id})")
 
     return {
         "success": True,
-        "message": f"Event {event.year} archived",
-        "counts": counts,
+        "message": f"Archiving event {event.year} started",
+        "job": job.to_dict(),
     }
+
+
+@router.get("/events/{event_id}/archive-jobs/latest")
+async def get_latest_archive_job(
+    event_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("events.edit"))
+):
+    """The event's most recent archive job (progress, counts, failures), or null."""
+    from app.services.archive_job_service import get_latest_job
+
+    if current_user.role != UserRole.ADMIN.value:
+        raise forbidden("Only administrators can view archive jobs")
+    job = await get_latest_job(db, event_id)
+    return {"job": job.to_dict() if job else None}
+
+
+@router.get("/archive-jobs/{job_id}")
+async def get_archive_job(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("events.edit"))
+):
+    """One archive job by id."""
+    from app.services.archive_job_service import get_job
+
+    if current_user.role != UserRole.ADMIN.value:
+        raise forbidden("Only administrators can view archive jobs")
+    job = await get_job(db, job_id)
+    if not job:
+        raise not_found("Archive job")
+    return {"job": job.to_dict()}
 
 
 @router.post("/events/{event_id}/unarchive")
@@ -2243,6 +2283,10 @@ async def unarchive_event(
 
     if current_user.role != UserRole.ADMIN.value:
         raise forbidden("Only administrators can unarchive events")
+
+    from app.services.archive_job_service import event_is_archiving
+    if await event_is_archiving(db, event_id):
+        raise conflict("An archive is running for this event; wait for it to finish")
 
     ip_address, user_agent = extract_client_metadata(request)
     archive_service = EventArchiveService(db)
