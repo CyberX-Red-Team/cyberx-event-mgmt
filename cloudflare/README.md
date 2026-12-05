@@ -1,16 +1,17 @@
 # Cloudflare Workers for the CyberX portal
 
-Pre-cutover workspace. Nothing here is deployed automatically; see
-[docs/CLOUDFLARE_MIGRATION.md](../docs/CLOUDFLARE_MIGRATION.md) for the design,
-phases and cutover checklist.
+Staging and production run on these Workers. Pushes to `staging` deploy
+staging; `v*` tags deploy production after review (see
+[CI_CD_SETUP.md](../CI_CD_SETUP.md)). Design and history:
+[docs/CLOUDFLARE_MIGRATION.md](../docs/CLOUDFLARE_MIGRATION.md).
 
-| Worker | Dir | Purpose | Phase |
-|---|---|---|---|
-| `cyberx-webhooks` | `workers/webhooks` | Verify SendGrid (ECDSA) / Keycloak (HMAC) webhooks, enqueue, 200 | 1 (implemented) |
-| `cyberx-queue-consumer` | `workers/queue-consumer` | SendGrid → Postgres via Hyperdrive (one transaction per message); Keycloak → portal internal endpoint; retries + DLQ | 1 (implemented) |
-| `cyberx-cron` | `workers/cron` | Every minute: due jobs → DO lease lock → `POST /api/internal/jobs/{name}` | 2 (implemented, disabled by `SCHEDULER_ENABLED=false`) |
-| `cyberx-portal` | `workers/portal` | Hosts the FastAPI container 24/7 (Durable Object Container API: readiness, restart on new image/env, keep-alive); only Worker holding app secrets | 3 (implemented, not deployed) |
-| `cyberx-edge` | `workers/edge` | Events hostname: proxy, `/dl/*` from R2, login rate limit, maintenance page | 3 (skeleton) |
+| Worker | Dir | Purpose |
+|---|---|---|
+| `cyberx-webhooks` | `workers/webhooks` | Verify SendGrid (ECDSA) / Keycloak (HMAC) webhooks, enqueue, 200 |
+| `cyberx-queue-consumer` | `workers/queue-consumer` | SendGrid → Postgres via Hyperdrive (one transaction per message); Keycloak → portal internal endpoint; retries + DLQ |
+| `cyberx-cron` | `workers/cron` | Every minute: due jobs → DO lease lock → `POST /api/internal/jobs/{name}` |
+| `cyberx-portal` | `workers/portal` | Hosts the FastAPI, Gotenberg and step-ca containers (Durable Object Container API: readiness, restart on new image/env, keep-alive); only Worker holding app secrets |
+| `cyberx-edge` | `workers/edge` | Events hostname: proxy, `/dl/*` from R2, login rate limit, maintenance page |
 
 Shared code: `packages/shared` (WebCrypto verification, SendGrid ingest
 algorithm, queue message types). `packages/shared/test-vectors/*.json` are
@@ -64,8 +65,8 @@ Every binding is declared per environment in each `wrangler.jsonc`
 | webhooks | `ALLOW_UNSIGNED_WEBHOOKS` | var | `"false"` in staging/production; fails closed (503) when a key is missing |
 | queue-consumer | queue consumer | Queue | `max_batch_size` 10, `max_retries` 8, DLQ `cyberx-webhook-events-dlq-<env>` |
 | queue-consumer | `DEAD_LETTERS` | Queue producer | same DLQ, for permanent (4xx) failures |
-| queue-consumer | `HYPERDRIVE` | Hyperdrive | → PlanetScale **app** role (or Supabase before DB cutover) |
-| queue-consumer | `PORTAL` / `PORTAL_URL` | Service binding / var | binding preferred; URL while the portal is on Render |
+| queue-consumer | `HYPERDRIVE` | Hyperdrive | → PlanetScale **app** role |
+| queue-consumer | `PORTAL` | Service binding | → the portal Worker |
 | queue-consumer | `INTERNAL_API_SECRET` | secret | same value as the portal |
 | queue-consumer | `SENDGRID_SINK` | var | `hyperdrive` (default) or `portal` |
 | cron | `JOB_LOCK` | Durable Object (SQLite) | class `JobLock`, migration tag `v1` |

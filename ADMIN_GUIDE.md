@@ -52,7 +52,7 @@ graph TB
 ### Key Technologies
 
 - **Backend**: Python 3.11+, FastAPI, SQLAlchemy (async)
-- **Database**: PostgreSQL (via Supabase)
+- **Database**: PostgreSQL (PlanetScale)
 - **Email**: SendGrid (transactional emails)
 - **Scheduler**: APScheduler (background tasks)
 - **Authentication**: Session-based with CSRF protection
