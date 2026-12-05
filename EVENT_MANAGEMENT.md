@@ -8,6 +8,7 @@ This guide explains how to safely manage CyberX events, prevent accidental mass 
 - [Safeguards & Protection](#safeguards--protection)
 - [Testing with Sponsors](#testing-with-sponsors)
 - [Common Scenarios](#common-scenarios)
+- [Archiving an Event](#archiving-an-event)
 - [Troubleshooting](#troubleshooting)
 
 ---
@@ -389,6 +390,30 @@ vpn_available = true  # ← Everyone can request VPNs
 ```
 
 ---
+
+## Archiving an Event
+
+Archive an event once it's over (deactivate it first). Archiving **destroys** the event's infrastructure and can't be undone by unarchiving:
+
+- cloud instances terminated;
+- VPN credentials and TLS certificates deleted (database and R2);
+- Certificate Authorities torn down (step-ca containers and R2 signing keys);
+- queued emails purged and Discord invites handled;
+- participants' workflow state reset;
+- instance templates detached and redirectors removed.
+
+CPE certificates, participation history, audit logs and user identities are kept.
+
+**How it runs:**
+1. **Archive** opens a preview with the counts of what will be removed. Type the event year to confirm.
+2. The archive then runs **in the background on the server**. The dialog shows each step and a progress bar for instances, and you can close it: reopening Archive for that event shows the progress again.
+3. When it finishes:
+   - **Complete:** everything was removed and the event is archived.
+   - **Finished with items not completed:** the event is archived, but some items didn't go through, and they're listed (for example, instances the provider didn't confirm deleted, or a CA whose container wasn't removed). Check them, then **Archive again** to retry just those.
+   - **Interrupted:** the portal restarted mid-archive (for example, during a deploy). **Archive again** to resume. Every step is safe to repeat, so finished work is skipped.
+   - **Failed:** an unexpected error, shown in the dialog. Archive again once the cause is fixed.
+
+While an archive is running, the event can't be activated, unarchived or archived a second time.
 
 ## Troubleshooting
 

@@ -85,7 +85,7 @@ let _autoRefreshInterval = null;
 // ── Load logs from API ──
 async function loadLogs() {
     try {
-        const resp = await fetch('/api/internal/logs?n=500');
+        const resp = await fetch('/api/admin/logs?n=500');
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         _allLogs = data.logs || [];

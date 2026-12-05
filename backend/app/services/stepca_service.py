@@ -105,12 +105,36 @@ def _decrypt_jwe_pbes2(jwe_compact: str, password: str) -> bytes:
     return plaintext
 
 
+def cert_file_name(common_name: str) -> str:
+    """The file-name stem used for a certificate's R2 objects."""
+    return common_name.replace("*.", "wildcard.").replace("/", "_")
+
+
+def certificate_r2_keys(cert) -> list[str]:
+    """Every R2 object a TLS certificate owns.
+
+    Issuance writes three files: ``<cn>.crt`` (cert_bundle_r2_key),
+    ``<cn>.key`` (private_key_r2_key) and ``<cn>.ca-chain.crt``. The last one
+    isn't stored on the row; it sits next to the bundle under the same name.
+    """
+    keys = [k for k in (cert.cert_bundle_r2_key, cert.private_key_r2_key) if k]
+    if cert.cert_bundle_r2_key:
+        cn = cert_file_name(cert.common_name)
+        if cert.cert_bundle_r2_key.endswith(f"{cn}.crt"):
+            keys.append(cert.cert_bundle_r2_key[: -len(f"{cn}.crt")] + f"{cn}.ca-chain.crt")
+    return keys
+
+
+class StepCADeletionError(Exception):
+    """The sidecar platform didn't confirm a step-ca sidecar was removed."""
+
+
 class StepCAService:
     """Manages step-ca instances and certificate signing operations."""
 
     def __init__(self):
         self.settings = get_settings()
-        # Sidecar platform (Render today, Cloudflare Containers later).
+        # Sidecar platform: Cloudflare Containers (SIDECAR_PROVIDER=cloudflare) or legacy Render.
         # ca_chain.render_service_id holds the platform's service id either way.
         self.sidecars = get_sidecar_manager()
 
@@ -470,10 +494,39 @@ class StepCAService:
 
         return await self.sidecars.get_service_status(ca_chain.render_service_id)
 
+    async def ensure_running(self, ca_chain, db) -> bool:
+        """Make sure the CA can sign now.
+
+        On Cloudflare a CA's container sleeps after 30 idle minutes, and a status
+        check then records "stopped". That's idle, not off: wake it (the same as
+        the admin Start button; ~2-3 s measured) instead of refusing to issue.
+        On Render, "stopped" is a suspended service an admin chose to stop, so
+        it stays refused.
+        """
+        if ca_chain.step_ca_status == "running":
+            return True
+        if (self.sidecars.provider == "cloudflare" and ca_chain.render_service_id
+                and ca_chain.step_ca_status == "stopped"):
+            logger.info("Waking idle step-ca for CA chain %s before signing", ca_chain.id)
+            return await self.start_instance(ca_chain, db)
+        return False
+
     async def delete_instance(self, ca_chain, db) -> bool:
-        """Delete the Render service for this CA chain."""
+        """Remove this CA chain's step-ca sidecar (a Cloudflare container, or a
+        Render service on the legacy provider).
+
+        Raises StepCADeletionError if the platform doesn't confirm the removal.
+        The chain keeps its service id so the caller can retry: deleting the
+        chain's row and R2 files anyway would orphan a running CA (its CA
+        material lives in the sidecar) with no record pointing at it.
+        """
         if ca_chain.render_service_id:
-            await self.sidecars.delete_service(ca_chain.render_service_id)
+            service_id = ca_chain.render_service_id
+            if not await self.sidecars.delete_service(service_id):
+                raise StepCADeletionError(
+                    f"step-ca sidecar {service_id} for CA chain {ca_chain.id} was not removed "
+                    f"({self.sidecars.provider}); nothing else was deleted, try again"
+                )
             ca_chain.render_service_id = None
             ca_chain.step_ca_url = None
 

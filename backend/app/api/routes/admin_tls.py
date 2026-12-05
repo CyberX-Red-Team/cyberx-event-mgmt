@@ -297,9 +297,14 @@ async def delete_ca_chain(
             detail=f"Cannot delete CA chain with {cert_count} active certificate(s). Revoke them first.",
         )
 
-    # Delete Render service if exists
+    # Remove the step-ca sidecar first: if that fails, delete nothing (the CA
+    # material lives in the sidecar, so dropping the row would orphan it).
+    from app.services.stepca_service import StepCADeletionError
     stepca_service = StepCAService()
-    await stepca_service.delete_instance(chain, db)
+    try:
+        await stepca_service.delete_instance(chain, db)
+    except StepCADeletionError as e:
+        raise HTTPException(status_code=502, detail=str(e))
 
     # Delete R2 files
     for key in [chain.signing_cert_r2_key, chain.signing_key_r2_key,
@@ -604,10 +609,11 @@ async def admin_request_certificate(
     ca_chain = chain_result.scalar_one_or_none()
     if not ca_chain:
         raise HTTPException(status_code=404, detail="CA chain not found")
-    if ca_chain.step_ca_status != CAChainStatus.RUNNING.value:
-        raise HTTPException(status_code=400, detail="CA chain is not running")
     if data.is_wildcard and not ca_chain.allow_wildcard:
         raise HTTPException(status_code=400, detail="This CA chain does not allow wildcard certificates")
+    # An idle Cloudflare CA is woken here instead of refused (see ensure_running).
+    if not await StepCAService().ensure_running(ca_chain, db):
+        raise HTTPException(status_code=400, detail="CA chain is not running")
 
     # Prepare domain list
     common_name = data.common_name.strip().lower()
