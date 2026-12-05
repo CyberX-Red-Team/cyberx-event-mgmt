@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import os
+import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -12,6 +13,21 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.config import get_settings
+
+
+_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+
+
+def configure_app_logging() -> None:
+    """Send app log records (INFO and up) to stdout, whatever handlers other
+    modules attached to the root logger first. Idempotent."""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    if not any(getattr(h, "_cyberx_stdout", False) for h in root.handlers):
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+        handler._cyberx_stdout = True
+        root.addHandler(handler)
 from app.middleware.csrf import CSRFMiddleware
 from app.api.routes import auth, admin, vpn, email, webhooks, views, event, public, sponsor, user
 from app.api.routes import instances as instances_routes, cloud_init as cloud_init_routes, license as license_routes, cloud_init_vpn
@@ -33,14 +49,11 @@ from app.utils.encryption import init_encryptor
 import base64
 
 
-# Configure logging - force INFO level even if uvicorn configured it already
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-
-# Explicitly set root logger level to ensure INFO logs are visible
-logging.getLogger().setLevel(logging.INFO)
+# Configure logging. Not logging.basicConfig: it does nothing once the root
+# logger has any handler, and importing the routes above already adds one
+# (internal.py's job-error collector), which silently dropped every app log
+# line (nothing reached the container's stdout, i.e. Cloudflare's logs).
+configure_app_logging()
 
 # Silence SQLAlchemy query logging (too verbose)
 logging.getLogger('sqlalchemy.engine').setLevel(logging.WARNING)
