@@ -38,8 +38,10 @@ async def logs_page(
     )
 
 
-@router.get("/api/internal/logs")
-async def internal_logs(
+# Under /api/admin, not /api/internal: the edge Worker returns 404 for
+# /api/internal/* (reserved for the cron and queue Workers).
+@router.get("/api/admin/logs")
+async def admin_logs(
     current_user: User = Depends(require_permission("admin.view_audit_log")),
     n: int = Query(default=200, ge=1, le=500),
 ):
