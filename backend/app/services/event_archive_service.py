@@ -58,7 +58,7 @@ from app.services.audit_service import AuditService
 from app.services.email_queue_service import EmailQueueService
 from app.services.instance_service import InstanceService
 from app.services.participant_service import ParticipantService
-from app.services.stepca_service import StepCAService
+from app.services.stepca_service import StepCAService, certificate_r2_keys
 from app.services.vpn_service import VPNService
 from app.tasks.scheduler import get_scheduler
 from app.utils.external_stubs import externals_stubbed
@@ -358,10 +358,9 @@ class EventArchiveService:
             stepca = StepCAService()
             deleted = 0
             for cert in certs:
-                if cert.cert_bundle_r2_key:
-                    stepca.delete_from_r2(cert.cert_bundle_r2_key)
-                if cert.private_key_r2_key:
-                    stepca.delete_from_r2(cert.private_key_r2_key)
+                # bundle, private key and the <cn>.ca-chain.crt written beside them
+                for key in certificate_r2_keys(cert):
+                    stepca.delete_from_r2(key)
                 await self.session.delete(cert)
                 deleted += 1
             await self.session.commit()
