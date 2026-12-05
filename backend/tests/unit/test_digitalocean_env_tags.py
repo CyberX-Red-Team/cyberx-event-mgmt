@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from app.config import get_settings
 from app.services.digitalocean_service import DigitalOceanService, droplet_env, env_tag
 
 pytestmark = pytest.mark.asyncio
