@@ -121,6 +121,9 @@
       ] },
       "vars": {
         "ENVIRONMENT": "production",
+        // Data retention runs for real (not a dry run): the Privacy Policy's periods
+        // apply automatically. See ENVIRONMENT_VARIABLES.md "Data Retention".
+        "RETENTION_ENABLED": "true",
         "KEEP_AWAKE": "true",
         // Start on basic (1 GiB) until a staging bulk-CPE run confirms 512 MiB is enough.
         "PORTAL_INSTANCE": "basic",

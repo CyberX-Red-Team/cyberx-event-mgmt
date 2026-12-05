@@ -148,7 +148,7 @@ async def lifespan(app: FastAPI):
                         country="United States",
                         role=UserRole.ADMIN.value,
                         role_id=admin_role.id if admin_role else None,
-                        confirmed="YES",
+                        confirmed="UNKNOWN",  # admins aren't event participants (see admin.py: no admin with participation history)
                         email_status="GOOD",
                         is_admin=True,
                         is_active=True,
