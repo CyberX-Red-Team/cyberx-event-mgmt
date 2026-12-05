@@ -429,8 +429,8 @@ class TestEventArchiveCascade:
             event_id=event.id,
             ca_chain_id=ca.id,
             common_name="test.example",
-            cert_bundle_r2_key="tls/certificates/1/1/cert.crt",
-            private_key_r2_key="tls/certificates/1/1/cert.key",
+            cert_bundle_r2_key="tls/certificates/1/1/test.example.crt",
+            private_key_r2_key="tls/certificates/1/1/test.example.key",
         )
         db_session.add(cert)
         await db_session.commit()
@@ -454,8 +454,10 @@ class TestEventArchiveCascade:
                 f"StepCAService constructed with args {call}; it takes no parameters"
             )
 
-        # 2 R2 keys per cert + 3 R2 keys per CA chain = 5 calls here
-        assert stub.delete_from_r2.call_count == 5
+        # 3 R2 keys per cert (bundle, key, <cn>.ca-chain.crt) + 3 per CA chain = 6
+        assert stub.delete_from_r2.call_count == 6
+        deleted = {c.args[0] for c in stub.delete_from_r2.call_args_list}
+        assert "tls/certificates/1/1/test.example.ca-chain.crt" in deleted
         stub.delete_instance.assert_awaited_once()
         assert counts["tls_certs_deleted"] == 1
         assert counts["ca_chains_destroyed"] == 1

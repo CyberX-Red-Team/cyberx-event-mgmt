@@ -609,10 +609,11 @@ async def admin_request_certificate(
     ca_chain = chain_result.scalar_one_or_none()
     if not ca_chain:
         raise HTTPException(status_code=404, detail="CA chain not found")
-    if ca_chain.step_ca_status != CAChainStatus.RUNNING.value:
-        raise HTTPException(status_code=400, detail="CA chain is not running")
     if data.is_wildcard and not ca_chain.allow_wildcard:
         raise HTTPException(status_code=400, detail="This CA chain does not allow wildcard certificates")
+    # An idle Cloudflare CA is woken here instead of refused (see ensure_running).
+    if not await StepCAService().ensure_running(ca_chain, db):
+        raise HTTPException(status_code=400, detail="CA chain is not running")
 
     # Prepare domain list
     common_name = data.common_name.strip().lower()

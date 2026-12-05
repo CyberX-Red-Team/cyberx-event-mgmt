@@ -19,7 +19,7 @@ from app.models.event import Event
 from app.models.tls_certificate import CAChain, CAChainStatus, TLSCertificate, TLSCertificateStatus
 from app.api.utils.clearance import require_cleared
 from app.dependencies import require_permission
-from app.services.stepca_service import StepCAService
+from app.services.stepca_service import StepCAService, cert_file_name, certificate_r2_keys
 from app.services.powerdns_service import PowerDNSService
 from app.services.audit_service import AuditService
 from app.utils.encryption import encrypt_field, decrypt_field
@@ -128,10 +128,11 @@ async def request_certificate(
     ca_chain = chain_result.scalar_one_or_none()
     if not ca_chain:
         raise HTTPException(status_code=404, detail="CA chain not found")
-    if ca_chain.step_ca_status != CAChainStatus.RUNNING.value:
-        raise HTTPException(status_code=400, detail="CA chain is not running")
     if data.is_wildcard and not ca_chain.allow_wildcard:
         raise HTTPException(status_code=400, detail="This CA chain does not allow wildcard certificates")
+    # An idle Cloudflare CA is woken here instead of refused (see ensure_running).
+    if not await StepCAService().ensure_running(ca_chain, db):
+        raise HTTPException(status_code=400, detail="CA chain is not running")
 
     # Prepare domain list
     common_name = data.common_name.strip().lower()
@@ -343,8 +344,8 @@ async def download_certificate(
 
     # Build CA chain file (intermediate + root)
     ca_chain_bytes = None
-    cn_safe = cert.common_name.replace("*.", "wildcard.").replace("/", "_")
-    ca_chain_key = cert.cert_bundle_r2_key.replace(f"{cn_safe}.crt", f"{cn_safe}.ca-chain.crt")
+    cn_safe = cert_file_name(cert.common_name)
+    ca_chain_key = certificate_r2_keys(cert)[-1]
     ca_chain_bytes = stepca_service.download_from_r2(ca_chain_key)
 
     # Create zip in memory
