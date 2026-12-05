@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit_log import AuditLog
 from app.models.instance import Instance
-from app.services.digitalocean_service import DigitalOceanService
+from app.config import get_settings
+from app.services.digitalocean_service import DigitalOceanService, env_tag
 from app.services.event_archive_service import EventArchiveService
 from app.services.instance_service import InstanceDeletionError, InstanceService
 from tests.unit.test_event_archive_service import _seed_archivable_event
@@ -73,6 +74,8 @@ class TestDeleteAndTrackInstance:
         instance = await _instance(db_session)
 
         with patch.object(DigitalOceanService, "_check_configured", lambda self: None), \
+             patch.object(httpx.AsyncClient, "get",
+                          new=AsyncMock(return_value=httpx.Response(404))), \
              patch.object(httpx.AsyncClient, "delete",
                           new=AsyncMock(return_value=httpx.Response(404))):
             ok = await InstanceService(db_session).delete_and_track_instance(instance.id)
@@ -95,7 +98,10 @@ class TestDeleteAndTrackInstance:
         """End to end through the real client: a 401 is not a confirmation."""
         instance = await _instance(db_session)
 
+        own = {"droplet": {"tags": [env_tag(get_settings().ENVIRONMENT)]}}
         with patch.object(DigitalOceanService, "_check_configured", lambda self: None), \
+             patch.object(httpx.AsyncClient, "get",
+                          new=AsyncMock(return_value=httpx.Response(200, json=own))), \
              patch.object(httpx.AsyncClient, "delete",
                           new=AsyncMock(return_value=httpx.Response(401))), \
              pytest.raises(InstanceDeletionError):
