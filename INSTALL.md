@@ -210,14 +210,9 @@ The system runs as two services sharing the same codebase and database:
 - **Web Service** - Handles HTTP requests (admin UI, API, webhooks)
 - **Worker Service** - Runs background jobs (email queue, Keycloak sync, reminders, cleanup)
 
-### Render.com Deployment
+### Production Deployment (Cloudflare + PlanetScale)
 
-The project includes `render.yaml` for Render.com deployment. See [DEPLOYMENT_SUMMARY.md](DEPLOYMENT_SUMMARY.md) for Render-specific instructions.
-
-Key points:
-- Web and Worker services are defined in `render.yaml`
-- Secrets (`DATABASE_URL`, `SENDGRID_API_KEY`, etc.) should be set to `sync: false` and managed in the Render dashboard
-- `SECRET_KEY`, `CSRF_SECRET_KEY`, `ENCRYPTION_KEY` use `generateValue: true` for auto-generation
+Staging and production run on Cloudflare Workers and Containers with a PlanetScale Postgres database. See [DEPLOYMENT_SUMMARY.md](DEPLOYMENT_SUMMARY.md) and [cloudflare/README.md](cloudflare/README.md).
 
 ### Self-Hosted Deployment
 
@@ -554,7 +549,7 @@ docker compose ps              # Is postgres running?
 docker compose logs postgres   # Check logs
 ```
 
-For Supabase/remote DB: ensure the connection string uses the pooler endpoint (IPv4) and special characters are URL-encoded.
+For a remote DB (PlanetScale): use the connection string PlanetScale gives you (TLS required) and URL-encode special characters.
 
 ### Pydantic validation error on startup
 
@@ -598,7 +593,7 @@ Check that `DATABASE_URL` is set. All other variables have defaults and are opti
 - [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md) - Complete env var reference
 - [ADMIN_GUIDE.md](ADMIN_GUIDE.md) - Admin UI and API usage
 - [EVENT_MANAGEMENT.md](EVENT_MANAGEMENT.md) - Event lifecycle management
-- [DEPLOYMENT_SUMMARY.md](DEPLOYMENT_SUMMARY.md) - Render.com deployment
+- [DEPLOYMENT_SUMMARY.md](DEPLOYMENT_SUMMARY.md) - Deployment (Cloudflare + PlanetScale)
 - [TESTING_EMAIL_GUIDE.md](TESTING_EMAIL_GUIDE.md) - Email testing guide
 - [SECURITY.md](SECURITY.md) - Security considerations
 - [backend/docs/keycloak-password-sync-design.md](backend/docs/keycloak-password-sync-design.md) - Keycloak sync design

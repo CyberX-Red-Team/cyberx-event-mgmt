@@ -1,18 +1,15 @@
-# Deployment Guide — Render + Supabase
+# Deployment Guide — Cloudflare + PlanetScale
 
-Complete guide for deploying the CyberX Event Management System on Render.com with Supabase database, including external service configuration.
+How the CyberX Event Management System is hosted, plus external service configuration.
 
-**Last Updated:** 2026-03-09
+**Last Updated:** 2026-12-05 (Render and Supabase retired; the move is documented in [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md))
 
 ---
 
 ## Table of Contents
 
 - [Architecture Overview](#architecture-overview)
-- [Infrastructure Setup](#infrastructure-setup)
-  - [Supabase (Database)](#1-supabase-database)
-  - [Render (Application)](#2-render-application)
-  - [Gotenberg (PDF Sidecar)](#3-gotenberg-pdf-sidecar)
+- [Infrastructure](#infrastructure)
 - [External Service Configuration](#external-service-configuration)
   - [SendGrid (Email)](#sendgrid-email)
   - [Cloudflare R2 (File Storage)](#cloudflare-r2-file-storage)
@@ -21,7 +18,7 @@ Complete guide for deploying the CyberX Event Management System on Render.com wi
   - [OpenStack (VM Provisioning)](#openstack-vm-provisioning)
   - [DigitalOcean (VM Provisioning)](#digitalocean-vm-provisioning)
   - [PowerDNS-Admin (DNS Management)](#powerdns-admin-dns-management)
-  - [Render API (Sidecar Management)](#render-api-sidecar-management)
+  - [Sidecars (Gotenberg, step-ca)](#sidecars-gotenberg-step-ca)
 - [Roles & Permissions](#roles--permissions)
 - [Related Documentation](#related-documentation)
 
@@ -30,95 +27,35 @@ Complete guide for deploying the CyberX Event Management System on Render.com wi
 ## Architecture Overview
 
 ```
-┌─────────────────────┐    ┌──────────────────────┐
-│  Render.com          │    │  Supabase             │
-│                      │    │                       │
-│  ┌────────────────┐  │    │  PostgreSQL (Pro)      │
-│  │ Web Service     │──────│  - 8GB storage         │
-│  │ (FastAPI)       │  │    │  - Point-in-time       │
-│  │ uvicorn + APSch │  │    │    recovery (7 days)   │
-│  └────────────────┘  │    │  - Daily backups        │
-│                      │    └──────────────────────┘
-│  ┌────────────────┐  │
-│  │ Gotenberg       │  │    ┌──────────────────────┐
-│  │ (Private Svc)   │  │    │  External Services     │
-│  │ DOCX→PDF        │  │    │                       │
-│  └────────────────┘  │    │  SendGrid (email)      │
-└─────────────────────┘    │  Cloudflare R2 (files)  │
-                           │  Keycloak (SSO)         │
-                           │  Discord (invites)      │
-                           │  OpenStack / DO (VMs)   │
-                           │  PowerDNS (DNS)         │
-                           └──────────────────────┘
+                         Cloudflare
+┌──────────────────────────────────────────────────────────────┐
+│  cyberx-edge (events[.staging].cyberxredteam.org)             │
+│    proxy · /dl/* downloads from R2 · login rate limit ·       │
+│    maintenance page                                           │
+│        │ service binding                                      │
+│  cyberx-portal: Durable Object hosting containers             │
+│    ├─ portal  (backend/Dockerfile: FastAPI + uvicorn)         │
+│    ├─ Gotenberg (Dockerfile.gotenberg: DOCX → PDF)            │
+│    └─ step-ca  (Dockerfile.stepca)                            │
+│  cyberx-cron: every minute → POST /api/internal/jobs/{name}   │
+│  cyberx-webhooks (webhooks.cyberxredteam.org) → Queue →       │
+│    cyberx-queue-consumer → Hyperdrive → database              │
+│  R2: cyberx-tools (production) · cyberx-files-staging         │
+└──────────────────────────────────────────────────────────────┘
+          │ TLS (verify-full)
+   PlanetScale Postgres (AWS us-east-1): branch `main` = production,
+   branch `staging` = staging. Daily backups, 30-day retention (production).
 ```
-
-**Monthly Cost:** ~$32 ($7 Render Starter + $25 Supabase Pro)
 
 ---
 
-## Infrastructure Setup
+## Infrastructure
 
-### 1. Supabase (Database)
-
-See [SUPABASE_SETUP.md](SUPABASE_SETUP.md) for the full Supabase setup guide.
-
-**Quick summary:**
-
-1. Create project at [supabase.com](https://supabase.com) — Pro plan ($25/month)
-2. Copy the **Connection Pooler** URI (Transaction mode):
-   ```
-   postgresql://postgres.xxxxx:[PASSWORD]@aws-0-us-west-1.pooler.supabase.com:6543/postgres
-   ```
-3. URL-encode special characters in password (`@` → `%40`, `#` → `%23`)
-4. The app auto-converts `postgresql://` to `postgresql+asyncpg://`
-
-### 2. Render (Application)
-
-The app deploys as a single **Web Service** on Render:
-
-1. Connect your GitHub repository to Render
-2. Create a **Web Service** from the `render.yaml` blueprint, or manually:
-   - **Runtime:** Python 3.12
-   - **Build command:** `cd backend && pip install -r requirements.txt`
-   - **Start command:** `cd backend && alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1`
-   - **Health check:** `/health`
-   - **Plan:** Starter ($7/month)
-   - **Region:** Virginia (US East) — closest to Supabase US East
-   - **Branch:** `staging` or `main`
-
-3. Set environment variables in the Render dashboard (see [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md)):
-
-   **Auto-generated (use `generateValue: true` in render.yaml):**
-   - `SECRET_KEY`, `CSRF_SECRET_KEY`, `ENCRYPTION_KEY`
-
-   **Manual configuration (set `sync: false` in render.yaml):**
-   - `DATABASE_URL` — Supabase connection string
-   - `ENVIRONMENT` — `staging` or `production`
-   - `FRONTEND_URL` — e.g., `https://events.cyberxredteam.org`
-   - `ALLOWED_HOSTS` — e.g., `events.cyberxredteam.org`
-   - `ADMIN_EMAIL`, `ADMIN_PASSWORD` — bootstraps first admin on fresh DB
-   - All external service credentials (see sections below)
-
-### 3. Gotenberg (PDF Sidecar)
-
-Required for CPE certificate generation (DOCX → PDF conversion).
-
-1. Create a **Private Service** on Render:
-   - **Name:** `cyberx-gotenberg`
-   - **Runtime:** Docker
-   - **Dockerfile:** `Dockerfile.gotenberg` (in repo root)
-   - **Plan:** Starter (512MB RAM minimum)
-   - **Region:** Same as web service
-
-2. The Dockerfile disables Chromium to save RAM (only LibreOffice is used):
-   ```dockerfile
-   FROM gotenberg/gotenberg:8
-   CMD ["gotenberg", "--chromium-disable-javascript=true", "--chromium-auto-start=false"]
-   ```
-
-3. Note the Render service ID (format: `srv_xxxxxxxxxxxx`) for `GOTENBERG_RENDER_SERVICE_ID`
-
-4. The app manages Gotenberg lifecycle automatically (suspend when idle, resume on demand)
+- **Workers and bindings:** [cloudflare/README.md](cloudflare/README.md) lists every Worker, its bindings and secrets.
+- **Deploys:** pushes to `staging` deploy staging; a `v*` tag deploys production after a reviewer approves the `cloudflare-production` environment. Both run `alembic upgrade head` with the PlanetScale migration role first. See [CI_CD_SETUP.md](CI_CD_SETUP.md).
+- **Secrets:** set per Worker and environment with `wrangler secret put <NAME> --env <staging|production>` (never in the repo; it's public). Plain settings live in each Worker's `wrangler.jsonc`.
+- **Database:** PlanetScale database `cyberx`. Roles (app, migrator, read-only) are created by `scripts/db/apply_roles.sh`. Restore and cutover runbooks are in [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md).
+- **Staging** has its own branch, R2 bucket and keys, and holds no production data. Never copy production into staging; seed it instead.
 
 ---
 
@@ -456,37 +393,11 @@ POWERDNS_ACCOUNT_NAME=cyberx                   # account to auto-assign users to
 
 ---
 
-### Render API (Sidecar Management)
+### Sidecars (Gotenberg, step-ca)
 
-Used to manage the lifecycle of sidecar services (Gotenberg, step-ca) on Render.com — suspend when idle, resume on demand.
+On Cloudflare (`SIDECAR_PROVIDER=cloudflare`), Gotenberg and step-ca run as containers of the portal Worker, sized by `GOTENBERG_INSTANCE` / `STEPCA_INSTANCE` in `wrangler.jsonc`. The portal reaches Gotenberg at `GOTENBERG_URL` (`http://gotenberg.cyberx.internal`). Nothing to create by hand.
 
-#### Setup Steps
-
-1. **Create API key:**
-   - Render Dashboard → Account Settings → API Keys → Create API Key
-   - Copy → `RENDER_API_KEY`
-
-2. **Get Owner ID:**
-   ```bash
-   curl -s -H "Authorization: Bearer $RENDER_API_KEY" \
-     https://api.render.com/v1/owners | jq '.[0].owner.id'
-   ```
-   - User format: `usr_xxxxxxxxxxxx`
-   - Team format: `tea_xxxxxxxxxxxx`
-
-3. **Get Gotenberg Service ID:**
-   - Render Dashboard → Services → cyberx-gotenberg
-   - Copy the service ID from the URL or settings → `GOTENBERG_RENDER_SERVICE_ID`
-
-#### Environment Variables
-
-```bash
-RENDER_API_KEY=rnd_xxxxxxxxxxxx
-RENDER_OWNER_ID=usr_xxxxxxxxxxxx               # or tea_xxxx for teams
-RENDER_REPO_URL=https://github.com/org/repo    # for creating new services
-GOTENBERG_RENDER_SERVICE_ID=srv_xxxxxxxxxxxx
-GOTENBERG_URL=                                 # auto-discovered from Render if empty
-```
+The `RENDER_*` and `GOTENBERG_RENDER_SERVICE_ID` settings belong to the old Render sidecar provider. Render was retired on 2026-12-05, so they're unset everywhere.
 
 ---
 
@@ -640,10 +551,9 @@ PATCH /api/admin/users/{id}
 ## Related Documentation
 
 - [ENVIRONMENT_VARIABLES.md](ENVIRONMENT_VARIABLES.md) — Complete env var reference with Web/Worker columns
-- [SUPABASE_SETUP.md](SUPABASE_SETUP.md) — Supabase database setup guide
 - [INSTALL.md](INSTALL.md) — Local development installation
 - [CI_CD_SETUP.md](CI_CD_SETUP.md) — GitHub Actions CI/CD pipeline
-- [RENDER_SUSPEND_STRATEGY.md](RENDER_SUSPEND_STRATEGY.md) — Cost optimization via service suspend/resume
+- [docs/CLOUDFLARE_MIGRATION.md](docs/CLOUDFLARE_MIGRATION.md) — Design and history of the Cloudflare + PlanetScale move
 - [ADMIN_GUIDE.md](ADMIN_GUIDE.md) — Admin user guide
 - [EVENT_MANAGEMENT.md](EVENT_MANAGEMENT.md) — Event lifecycle management
 - [CLOUD_INIT_TEMPLATE_VARIABLES.md](CLOUD_INIT_TEMPLATE_VARIABLES.md) — Cloud-init template variables

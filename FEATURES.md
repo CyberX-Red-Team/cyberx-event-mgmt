@@ -146,7 +146,7 @@
 ## TLS Certificate Management
 
 - Certificate Authority chain configuration per event (signing cert, private key, chain of trust)
-- Dedicated step-ca sidecar instances on Render.com per CA chain
+- Dedicated step-ca sidecar per CA chain (a portal container on Cloudflare)
 - CA sidecar lifecycle management: start, stop, initialize, health check
 - R2 storage for CA files with encrypted private keys
 - TLS certificate issuance via step-ca with configurable duration (default 90 days)
@@ -219,6 +219,6 @@
 ## Deployment
 
 - Docker Compose production stack: PostgreSQL, Redis, FastAPI, Nginx, Certbot, Gotenberg, Prometheus, Grafana, automated backups
-- Render.com blueprint: Python web service + Gotenberg Docker sidecar + step-ca sidecars with Supabase PostgreSQL
+- Cloudflare Workers + Containers (portal, Gotenberg, step-ca) with PlanetScale Postgres
 - Alembic database migrations
 - Environment-based configuration with sensible defaults

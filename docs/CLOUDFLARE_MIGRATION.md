@@ -1,10 +1,10 @@
 # Migration: Render + Supabase → Cloudflare + PlanetScale
 
-Status: **pre-cutover**. Branch `feature/cloudflare-migration` builds the new
-path next to the current one. Everything new is behind config flags whose
-defaults reproduce today's behaviour, and every new deploy workflow is manual.
-Cutover (DNS, deploy triggers, retiring Render/Supabase) is a later PR. See
-[Cutover checklist](#cutover-checklist).
+Status: **complete.** Staging moved 2026-12-01/02, production portal (Phase C)
+2026-12-02, production database (Phase D) 2026-12-03. Render and Supabase were
+deleted on 2026-12-05. This document is kept as the design record and for its
+runbooks (restore, database cutover). Sections written before the cutover
+describe the plan as it was then.
 
 Limits, prices and platform behaviour were checked against the vendors'
 documentation on 2026-11-28; sources are in [Verified facts](#verified-facts-checked-2026-11-28).
