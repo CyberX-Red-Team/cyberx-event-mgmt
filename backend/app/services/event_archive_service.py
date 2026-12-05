@@ -39,7 +39,7 @@ its own bucket and DigitalOcean droplets are tagged by environment).
 """
 import logging
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,8 +69,28 @@ logger = logging.getLogger(__name__)
 class EventArchiveService:
     """Orchestrates the full archive cascade for an event."""
 
+    # Step labels, in cascade order (also the progress "step" values).
+    STEPS = ("jobs", "instances", "vpn", "tls", "ca", "emails", "discord",
+             "reset", "sync", "templates", "redirectors", "finalize")
+
     def __init__(self, session: AsyncSession):
         self.session = session
+        # Items that did not go through (instances the provider didn't confirm,
+        # CA chains whose sidecar wasn't removed). Filled during a real run.
+        self.failures: list[str] = []
+        self._progress: Optional[Callable[[str, dict], Awaitable[None]]] = None
+        self._progress_state: dict = {}
+
+    async def _report(self, step: str, **extra) -> None:
+        """Tell the progress callback (if any) which step is running. Never fails the cascade."""
+        if not self._progress:
+            return
+        if extra:
+            self._progress_state[step] = extra
+        try:
+            await self._progress(step, dict(self._progress_state))
+        except Exception as e:  # progress is best-effort
+            logger.warning("Archive progress update failed: %s", e)
 
     async def archive(
         self,
@@ -80,9 +100,14 @@ class EventArchiveService:
         actor_user_id: Optional[int] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
+        progress: Optional[Callable[[str, dict], Awaitable[None]]] = None,
     ) -> dict:
         """Run the archive cascade. When dry_run=True, mutations are skipped
         but counts are still computed for the preview modal.
+
+        progress: optional ``async (step, state)`` callback, awaited before each
+        step (and after each terminated instance); see archive_job_service.
+        Failed items are collected in ``self.failures``.
 
         Returns a counts dict with keys:
             jobs_cancelled, instances_terminated, vpn_creds_deleted,
@@ -128,41 +153,54 @@ class EventArchiveService:
         # poisoned transaction, and returns a default so the cascade always
         # proceeds to the archive-flag + audit steps. This prevents a single
         # step crash from leaving infra deleted but the event un-archived.
+        self._progress = None if dry_run else progress
+        await self._report("jobs")
         counts["jobs_cancelled"] = await self._safe(
             "jobs", self._cancel_scheduler_jobs(event_id, dry_run))
 
         instance_ids = await self._safe(
             "collect_instances", self._collect_instance_ids(event_id), default=[])
+        await self._report("instances", done=0, total=len(instance_ids))
         terminated, instance_failures = await self._safe(
             "instances", self._terminate_instances(instance_ids, dry_run), default=(0, []))
         counts["instances_terminated"] = terminated
         counts["instances_failed"] = len(instance_failures)
+        self.failures.extend(instance_failures)
 
         vpn_ids = await self._safe(
             "collect_vpn", self._collect_vpn_ids(instance_ids, participant_user_ids),
             default=[])
+        await self._report("vpn")
         counts["vpn_creds_deleted"] = await self._safe(
             "vpn", self._delete_vpn_credentials(vpn_ids, dry_run))
 
+        await self._report("tls")
         counts["tls_certs_deleted"] = await self._safe(
             "tls", self._delete_tls_certificates(event_id, dry_run))
+        await self._report("ca")
         counts["ca_chains_destroyed"] = await self._safe(
             "ca", self._teardown_ca_chains(event_id, dry_run))
+        await self._report("emails")
         counts["emails_purged"] = await self._safe(
             "emails", self._purge_email_queue(participant_user_ids, dry_run))
 
+        await self._report("discord")
         nulled_used, queued_for_bot = await self._safe(
             "discord", self._handle_discord_invites(event_id, dry_run), default=(0, 0))
         counts["invites_nulled_used"] = nulled_used
         counts["invites_queued_for_bot"] = queued_for_bot
 
+        await self._report("reset")
         counts["users_reset"] = await self._safe(
             "reset", self._reset_participants(participant_user_ids, dry_run))
+        await self._report("sync")
         counts["sync_queue_cleared"] = await self._safe(
             "sync", self._clear_keycloak_sync(participant_user_ids, dry_run))
+        await self._report("templates")
         counts["templates_detached"] = await self._safe(
             "templates", self._detach_templates(event_id, dry_run))
 
+        await self._report("redirectors")
         plat_removed, byod_removed = await self._safe(
             "redirectors",
             self._remove_redirectors(event_id, participant_user_ids, dry_run),
@@ -174,6 +212,7 @@ class EventArchiveService:
         # 10. Archive flags + audit (skipped on dry_run). Re-fetch the event in
         # case an earlier step's rollback expired the original instance.
         if not dry_run:
+            await self._report("finalize")
             event = await self.session.get(Event, event_id)
             event.is_archived = True
             event.archived_at = datetime.now(timezone.utc)
@@ -188,6 +227,8 @@ class EventArchiveService:
                 # are left in place and may still be running - check the cloud
                 # console, then delete them individually (force if needed).
                 extra["instance_failures"] = instance_failures
+            if self.failures:
+                extra["failures"] = list(self.failures)
             await audit.log_event_archive(
                 user_id=actor_user_id or 0,
                 event_id=event_id,
@@ -257,7 +298,10 @@ class EventArchiveService:
             return len(instance_ids), []
         try:
             service = InstanceService(self.session)
-            successes, errors = await service.bulk_delete_instances(instance_ids)
+            async def on_progress(done: int, total: int) -> None:
+                await self._report("instances", done=done, total=total)
+
+            successes, errors = await service.bulk_delete_instances(instance_ids, on_progress=on_progress)
             for err in errors:
                 logger.warning("Instance termination error during archive: %s", err)
             return successes, errors
@@ -351,6 +395,7 @@ class EventArchiveService:
                 destroyed += 1
             except Exception as e:
                 logger.error("CA chain %d teardown failed: %s", chain.id, e)
+                self.failures.append(f"CA chain {chain.id} ({chain.name}): {e}")
         try:
             await self.session.commit()
         except Exception as e:

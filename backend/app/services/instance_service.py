@@ -694,12 +694,15 @@ class InstanceService:
         logger.info("Instance soft-deleted in DB: %s (id=%d)", instance.name, instance.id)
         return True
 
-    async def bulk_delete_instances(self, instance_ids: list[int]) -> tuple[int, list[str]]:
-        """Bulk-delete instances from their cloud providers. Returns (success_count, error_messages)."""
+    async def bulk_delete_instances(self, instance_ids: list[int], on_progress=None) -> tuple[int, list[str]]:
+        """Bulk-delete instances from their cloud providers. Returns (success_count, error_messages).
+
+        on_progress: optional ``async (done, total)`` callback, awaited after each instance.
+        """
         successes = 0
         errors = []
 
-        for instance_id in instance_ids:
+        for done, instance_id in enumerate(instance_ids, start=1):
             try:
                 ok = await self.delete_and_track_instance(instance_id)
                 if ok:
@@ -709,5 +712,7 @@ class InstanceService:
             except Exception as e:
                 errors.append(f"Instance {instance_id}: {e}")
                 logger.error("Failed to delete instance %d: %s", instance_id, e)
+            if on_progress:
+                await on_progress(done, len(instance_ids))
 
         return successes, errors

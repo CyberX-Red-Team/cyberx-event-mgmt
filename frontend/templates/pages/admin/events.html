@@ -98,6 +98,27 @@
                     <div class="spinner-border text-danger" role="status"></div>
                     <p class="text-muted mt-2 mb-0">Calculating cascade impact...</p>
                 </div>
+                <div id="archiveResumeNotice" class="alert alert-warning d-none" role="alert"></div>
+                <div id="archiveProgress" class="d-none">
+                    <p class="mb-2"><span id="archiveProgressStatus" class="fw-semibold"></span></p>
+                    <div id="archiveInstancesBar" class="mb-3 d-none">
+                        <div class="d-flex justify-content-between small text-muted mb-1">
+                            <span>Cloud instances</span><span id="archiveInstancesText"></span>
+                        </div>
+                        <div class="progress" style="height: 10px;">
+                            <div id="archiveInstancesFill" class="progress-bar bg-danger" role="progressbar" style="width: 0%"></div>
+                        </div>
+                    </div>
+                    <ul class="list-group mb-3" id="archiveStepList"></ul>
+                    <div id="archiveResult" class="d-none">
+                        <ul class="list-group mb-3" id="archiveResultCounts"></ul>
+                        <div id="archiveFailures" class="d-none">
+                            <p class="fw-semibold text-danger mb-1">Not completed (check these, then archive again to retry):</p>
+                            <ul class="small mb-0" id="archiveFailureList"></ul>
+                        </div>
+                    </div>
+                    <p class="small text-muted mb-0">The archive runs on the server; you can close this window and come back.</p>
+                </div>
                 <div id="archivePreviewContent" class="d-none">
                     <p class="fw-bold text-danger">Archiving this event will destroy the following resources. This action cannot be undone by unarchiving.</p>
                     <ul class="list-group mb-3" id="archivePreviewList"></ul>
@@ -579,7 +600,7 @@
         ['instances_terminated', 'cloud instances will be <strong>terminated</strong> (not recoverable)'],
         ['vpn_creds_deleted', 'VPN credentials will be <strong>permanently deleted</strong> (DB + R2 wipe)'],
         ['tls_certs_deleted', 'TLS certificates will be <strong>permanently deleted</strong> (bundles + keys wiped from R2)'],
-        ['ca_chains_destroyed', 'Certificate Authorities will be <strong>torn down</strong> (Render services + R2 signing keys)'],
+        ['ca_chains_destroyed', 'Certificate Authorities will be <strong>torn down</strong> (step-ca containers + R2 signing keys)'],
         ['emails_purged', 'queued emails will be purged'],
         ['invites_nulled_used', 'used Discord invites will be nulled (already consumed)'],
         ['invites_queued_for_bot', 'unused Discord invites will be queued for bot revocation'],
@@ -589,6 +610,128 @@
         ['redirectors_removed_platform', 'platform-provisioned redirectors will be <strong>removed</strong> (config deleted; box already terminated)'],
         ['redirectors_removed_byod', 'BYOD redirector records will be <strong>removed</strong> (platform data only — your servers are not touched)'],
     ];
+
+    const ARCHIVE_STEPS = [
+        ['jobs', 'Cancel scheduled jobs'],
+        ['instances', 'Terminate cloud instances'],
+        ['vpn', 'Delete VPN credentials'],
+        ['tls', 'Delete TLS certificates'],
+        ['ca', 'Tear down Certificate Authorities'],
+        ['emails', 'Purge queued emails'],
+        ['discord', 'Handle Discord invites'],
+        ['reset', 'Reset participant workflow state'],
+        ['sync', 'Clear Keycloak sync queue'],
+        ['templates', 'Detach instance templates'],
+        ['redirectors', 'Remove redirectors'],
+        ['finalize', 'Mark archived and write audit log'],
+    ];
+    const ARCHIVE_STATUS_TEXT = {
+        running: 'Archiving…',
+        succeeded: 'Archive complete.',
+        partial: 'Archive finished, but some items were not completed.',
+        failed: 'Archive failed.',
+        interrupted: 'Archive was interrupted (the portal restarted). Archive again to resume.',
+    };
+    let archivePollTimer = null;
+
+    function stopArchivePolling() {
+        if (archivePollTimer) { clearTimeout(archivePollTimer); archivePollTimer = null; }
+    }
+
+    function renderArchiveJob(job) {
+        const status = document.getElementById('archiveProgressStatus');
+        status.textContent = ARCHIVE_STATUS_TEXT[job.status] || job.status;
+        status.className = 'fw-semibold ' + ({succeeded: 'text-success', partial: 'text-warning',
+            failed: 'text-danger', interrupted: 'text-warning'}[job.status] || '');
+
+        const inst = (job.progress || {}).instances;
+        const bar = document.getElementById('archiveInstancesBar');
+        if (inst && inst.total) {
+            bar.classList.remove('d-none');
+            document.getElementById('archiveInstancesText').textContent = `${inst.done} / ${inst.total}`;
+            document.getElementById('archiveInstancesFill').style.width = `${Math.round(100 * inst.done / inst.total)}%`;
+        } else {
+            bar.classList.add('d-none');
+        }
+
+        const finished = ['succeeded', 'partial', 'failed'].includes(job.status);
+        const currentIdx = finished ? ARCHIVE_STEPS.length : ARCHIVE_STEPS.findIndex(([k]) => k === job.step);
+        const list = document.getElementById('archiveStepList');
+        list.innerHTML = '';
+        ARCHIVE_STEPS.forEach(([key, label], i) => {
+            const li = document.createElement('li');
+            li.className = 'list-group-item d-flex align-items-center';
+            let icon;
+            if (i < currentIdx) { icon = '<span class="text-success me-2">✓</span>'; }
+            else if (i === currentIdx && job.status === 'running') { icon = '<span class="spinner-border spinner-border-sm text-danger me-2" role="status"></span>'; }
+            else { icon = '<span class="text-muted me-2">•</span>'; li.classList.add('text-muted'); }
+            li.innerHTML = icon;
+            li.appendChild(document.createTextNode(label));
+            list.appendChild(li);
+        });
+
+        const result = document.getElementById('archiveResult');
+        if (finished && job.counts) {
+            result.classList.remove('d-none');
+            document.getElementById('archiveResultCounts').innerHTML = CASCADE_LINES
+                .filter(([key]) => (job.counts[key] || 0) > 0)
+                .map(([key, label]) => `<li class="list-group-item"><strong>${job.counts[key]}</strong> ${label.replace(' will be ', ' ')}</li>`)
+                .join('') || '<li class="list-group-item text-muted">Nothing needed removing.</li>';
+        } else {
+            result.classList.add('d-none');
+        }
+        const failures = job.failures || [];
+        const failBox = document.getElementById('archiveFailures');
+        const failList = document.getElementById('archiveFailureList');
+        failList.innerHTML = '';
+        if (failures.length || job.error) {
+            result.classList.remove('d-none');
+            failBox.classList.remove('d-none');
+            (job.error ? [job.error, ...failures] : failures).forEach(f => {
+                const li = document.createElement('li');
+                li.textContent = f;
+                failList.appendChild(li);
+            });
+        } else {
+            failBox.classList.add('d-none');
+        }
+    }
+
+    function showArchiveProgress(eventId, year, job) {
+        document.getElementById('archivePreviewLoading').classList.add('d-none');
+        document.getElementById('archivePreviewContent').classList.add('d-none');
+        document.getElementById('archiveResumeNotice').classList.add('d-none');
+        document.getElementById('archiveProgress').classList.remove('d-none');
+        const btn = document.getElementById('archiveConfirmBtn');
+        btn.classList.add('d-none');
+        renderArchiveJob(job);
+
+        const poll = async () => {
+            try {
+                const response = await csrfFetch(`/api/admin/events/${eventId}/archive-jobs/latest`);
+                if (response.ok) {
+                    const data = await response.json();
+                    if (data.job) {
+                        job = data.job;
+                        renderArchiveJob(job);
+                    }
+                }
+            } catch (err) {
+                console.error(err);
+            }
+            if (job.status === 'running') {
+                archivePollTimer = setTimeout(poll, 3000);
+            } else {
+                stopArchivePolling();
+                await loadEvents();
+                if (job.status === 'succeeded') showToast(`Event ${year} archived`, 'success');
+                else if (job.status === 'partial') showToast(`Event ${year} archived with some items not completed`, 'warning');
+                else showToast(ARCHIVE_STATUS_TEXT[job.status] || 'Archive did not finish', 'danger');
+            }
+        };
+        stopArchivePolling();
+        if (job.status === 'running') archivePollTimer = setTimeout(poll, 3000);
+    }
 
     window.archiveEvent = async function(eventId, year) {
         const modalEl = document.getElementById('archiveConfirmModal');
@@ -600,18 +743,39 @@
 
         const loading = document.getElementById('archivePreviewLoading');
         const content = document.getElementById('archivePreviewContent');
+        const progress = document.getElementById('archiveProgress');
+        const notice = document.getElementById('archiveResumeNotice');
         const list = document.getElementById('archivePreviewList');
         const input = document.getElementById('archiveConfirmInput');
         const btn = document.getElementById('archiveConfirmBtn');
 
+        stopArchivePolling();
         loading.classList.remove('d-none');
         content.classList.add('d-none');
+        progress.classList.add('d-none');
+        notice.classList.add('d-none');
         list.innerHTML = '';
         input.value = '';
         btn.disabled = true;
+        btn.classList.remove('d-none');
+        btn.textContent = 'Archive event';
 
         const bsModal = bootstrap.Modal.getOrCreateInstance(modalEl);
+        modalEl.addEventListener('hidden.bs.modal', stopArchivePolling, { once: true });
         bsModal.show();
+
+        // A running archive: go straight to its progress.
+        let latest = null;
+        try {
+            const r = await csrfFetch(`/api/admin/events/${eventId}/archive-jobs/latest`);
+            if (r.ok) latest = (await r.json()).job;
+        } catch (err) {
+            console.error(err);
+        }
+        if (latest && latest.status === 'running') {
+            showArchiveProgress(eventId, year, latest);
+            return;
+        }
 
         let counts = {};
         try {
@@ -626,6 +790,13 @@
             showToast(err.message || 'Failed to load archive preview', 'danger');
             bsModal.hide();
             return;
+        }
+
+        if (latest && ['interrupted', 'partial', 'failed'].includes(latest.status)) {
+            notice.textContent = latest.status === 'interrupted'
+                ? 'A previous archive of this event was interrupted. Archiving again resumes it; finished steps are skipped.'
+                : 'A previous archive of this event did not complete everything. Archiving again retries what is left.';
+            notice.classList.remove('d-none');
         }
 
         list.innerHTML = CASCADE_LINES.map(([key, label]) => {
@@ -643,22 +814,26 @@
 
         btn.onclick = async () => {
             btn.disabled = true;
-            btn.textContent = 'Archiving...';
+            btn.textContent = 'Starting...';
             try {
                 const response = await csrfFetch(`/api/admin/events/${eventId}/archive`, {
                     method: 'POST'
                 });
+                if (response.status === 409) {
+                    // Someone else started it: show that run.
+                    const r = await csrfFetch(`/api/admin/events/${eventId}/archive-jobs/latest`);
+                    const data = r.ok ? await r.json() : {};
+                    if (data.job) { showArchiveProgress(eventId, year, data.job); return; }
+                }
                 if (!response.ok) {
                     const error = await response.json();
-                    throw new Error(error.detail || 'Failed to archive event');
+                    throw new Error(error.detail || 'Failed to start archiving');
                 }
                 const result = await response.json();
-                bsModal.hide();
-                showToast(result.message || `Event ${year} archived`, 'success');
-                await loadEvents();
+                showArchiveProgress(eventId, year, result.job);
             } catch (err) {
                 console.error(err);
-                showToast(err.message || 'Failed to archive event', 'danger');
+                showToast(err.message || 'Failed to start archiving', 'danger');
                 btn.disabled = false;
                 btn.textContent = 'Archive event';
             }
