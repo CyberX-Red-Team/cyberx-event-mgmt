@@ -8,6 +8,26 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+# Staging and production share one DigitalOcean team (one API token can see and
+# delete every droplet). Each droplet is tagged with the environment that created
+# it, and delete_instance only removes droplets tagged for its own environment.
+# Untagged droplets predate tagging and all belong to production: production may
+# delete them, other environments may not.
+DROPLET_TAG = "cyberx"
+ENV_TAG_PREFIX = "env:"
+
+
+def env_tag(environment: Optional[str]) -> str:
+    return f"{ENV_TAG_PREFIX}{(environment or 'development').lower()}"
+
+
+def droplet_env(droplet: dict) -> Optional[str]:
+    """The environment a droplet was tagged with, or None if untagged."""
+    for tag in droplet.get("tags") or []:
+        if isinstance(tag, str) and tag.startswith(ENV_TAG_PREFIX):
+            return tag[len(ENV_TAG_PREFIX):]
+    return None
+
 
 class DigitalOceanService:
     """DigitalOcean Droplet client (implements CloudProviderInterface)."""
@@ -89,6 +109,7 @@ class DigitalOceanService:
             "backups": False,
             "ipv6": False,
             "monitoring": True,
+            "tags": [DROPLET_TAG, env_tag(self.settings.ENVIRONMENT)],
         }
 
         # Add SSH keys (required to prevent password authentication)
@@ -157,6 +178,9 @@ class DigitalOceanService:
 
         self._check_configured()
 
+        if not await self._owned_by_this_environment(droplet_id):
+            return False
+
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 resp = await client.delete(
@@ -178,6 +202,30 @@ class DigitalOceanService:
         except Exception as e:
             logger.error("Failed to delete droplet %s: %s", droplet_id, e)
             return False
+
+    async def _owned_by_this_environment(self, droplet_id: str) -> bool:
+        """True if this environment may delete the droplet (see module comment).
+        A droplet that's already gone counts as deletable (delete treats 404 as done)."""
+        here = (self.settings.ENVIRONMENT or "development").lower()
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(f"{self.api_url}/droplets/{droplet_id}", headers=self._headers())
+        except Exception as e:
+            logger.error("Refusing to delete droplet %s: lookup failed (%s)", droplet_id, e)
+            return False
+        if resp.status_code == 404:
+            return True
+        if resp.status_code != 200:
+            logger.error("Refusing to delete droplet %s: lookup returned %d", droplet_id, resp.status_code)
+            return False
+        owner = droplet_env(resp.json().get("droplet") or {})
+        if owner == here or (owner is None and here == "production"):
+            return True
+        logger.error(
+            "Refusing to delete droplet %s: tagged for %s, this is %s",
+            droplet_id, owner or "no environment (untagged, production's)", here,
+        )
+        return False
 
     async def get_instance_status(self, droplet_id: str) -> Optional[dict]:
         """Get Droplet details from DigitalOcean API."""
