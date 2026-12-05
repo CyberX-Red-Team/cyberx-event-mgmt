@@ -5,7 +5,8 @@ Archiving an event is a destructive multi-step operation that:
   - terminates provider VMs (OpenStack/DigitalOcean) and soft-marks instance rows
   - hard-deletes VPN credentials (DB row + R2 config file)
   - hard-deletes TLS certificates (DB row + R2 cert bundle + R2 encrypted key)
-  - tears down the per-event step-ca (Render service stop + R2 signing material)
+  - tears down the per-event step-ca (sidecar container removal + R2 signing
+    material); a chain whose sidecar isn't confirmed removed is kept for a retry
   - purges pending email queue rows whose user is an event participant
   - splits Discord invites: verified→null immediately; unverified→leave for the
     external Discord bot to revoke via GET/POST /api/bot/invites endpoints
@@ -33,8 +34,8 @@ Preserved on archive:
 
 Every external call wraps its own idempotency (404/NoSuchKey → success) and
 honors STAGING_STUB_EXTERNALS which short-circuits the real API call while
-leaving DB mutations intact, so the cascade can be iterated against a
-staging DB restored from a prod dump.
+leaving DB mutations intact (an escape hatch for staging; off since staging got
+its own bucket and DigitalOcean droplets are tagged by environment).
 """
 import logging
 from datetime import datetime, timezone

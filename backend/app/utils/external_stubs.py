@@ -1,11 +1,11 @@
 """Stub flag for external client calls.
 
 When STAGING_STUB_EXTERNALS is set, destructive external calls (R2 object
-deletes, Render service deletes, cloud-provider VM deletes) are skipped
-and logged instead. Used during staging iterations where the DB was
-restored from a prod dump and points at resources that live in a
-different account — invoking the real APIs would either fail noisily
-or, worse, affect prod.
+deletes, sidecar deletes, cloud-provider VM deletes) are skipped and logged
+instead. It was for staging while its DB was a copy of production's and pointed
+at production resources. Staging now has its own data, R2 bucket and keys, and
+DigitalOcean deletes are limited to droplets tagged for the caller's
+environment, so the flag is off; keep it only as an escape hatch.
 
 DB mutations still run as normal; only external side-effects are
 isolated. Production deployments must never set this flag.

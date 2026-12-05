@@ -474,6 +474,45 @@ class TestEventArchiveCascade:
         ).scalars().all()
         assert len(remaining_chains) == 0
 
+    async def test_unconfirmed_sidecar_removal_keeps_the_ca_chain(
+        self, db_session: AsyncSession
+    ):
+        """If the step-ca sidecar isn't confirmed removed, the chain's row and
+        R2 files stay (for a retry); the rest of the cascade still runs."""
+        from app.services.stepca_service import StepCADeletionError
+
+        event, _ = await _seed_archivable_event(db_session)
+        ca = CAChain(
+            name="test CA",
+            event_id=event.id,
+            signing_cert_r2_key="tls/ca-chains/1/signing.crt",
+            signing_key_r2_key="tls/ca-chains/1/signing.key",
+            ca_chain_r2_key="tls/ca-chains/1/chain.pem",
+            render_service_id="cyberx-stepca-test",
+        )
+        db_session.add(ca)
+        await db_session.commit()
+
+        service = EventArchiveService(db_session)
+        with patch(
+            "app.services.event_archive_service.StepCAService"
+        ) as StepCAStub:
+            stub = StepCAStub.return_value
+            stub.delete_from_r2 = MagicMock(return_value=True)
+            stub.delete_instance = AsyncMock(side_effect=StepCADeletionError("not removed"))
+            counts = await service.archive(event.id)
+
+        assert counts["ca_chains_destroyed"] == 0
+        stub.delete_from_r2.assert_not_called()
+        kept = (
+            await db_session.execute(
+                select(CAChain).where(CAChain.event_id == event.id)
+            )
+        ).scalars().all()
+        assert [c.render_service_id for c in kept] == ["cyberx-stepca-test"]
+        refreshed = (await db_session.execute(select(Event).where(Event.id == event.id))).scalar_one()
+        assert refreshed.is_archived is True
+
     async def test_audit_log_written_and_no_audits_deleted(
         self, db_session: AsyncSession
     ):

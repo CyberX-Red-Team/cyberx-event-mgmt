@@ -297,9 +297,14 @@ async def delete_ca_chain(
             detail=f"Cannot delete CA chain with {cert_count} active certificate(s). Revoke them first.",
         )
 
-    # Delete Render service if exists
+    # Remove the step-ca sidecar first: if that fails, delete nothing (the CA
+    # material lives in the sidecar, so dropping the row would orphan it).
+    from app.services.stepca_service import StepCADeletionError
     stepca_service = StepCAService()
-    await stepca_service.delete_instance(chain, db)
+    try:
+        await stepca_service.delete_instance(chain, db)
+    except StepCADeletionError as e:
+        raise HTTPException(status_code=502, detail=str(e))
 
     # Delete R2 files
     for key in [chain.signing_cert_r2_key, chain.signing_key_r2_key,
