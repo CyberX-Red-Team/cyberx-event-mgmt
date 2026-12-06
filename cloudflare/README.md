@@ -7,7 +7,7 @@ staging; `v*` tags deploy production after review (see
 
 | Worker | Dir | Purpose |
 |---|---|---|
-| `cyberx-webhooks` | `workers/webhooks` | Verify SendGrid (ECDSA) / Keycloak (HMAC) webhooks, enqueue, 200 |
+| `cyberx-webhooks` | `workers/webhooks` | Verify SendGrid (ECDSA) / Keycloak (HMAC) webhooks and Amazon SES events via SNS (RSA-SHA256), enqueue, 200 |
 | `cyberx-queue-consumer` | `workers/queue-consumer` | SendGrid → Postgres via Hyperdrive (one transaction per message); Keycloak → portal internal endpoint; retries + DLQ |
 | `cyberx-cron` | `workers/cron` | Every minute: due jobs → DO lease lock → `POST /api/internal/jobs/{name}` |
 | `cyberx-portal` | `workers/portal` | Hosts the FastAPI, Gotenberg and step-ca containers (Durable Object Container API: readiness, restart on new image/env, keep-alive); only Worker holding app secrets |
@@ -62,6 +62,8 @@ Every binding is declared per environment in each `wrangler.jsonc`
 | webhooks | `WEBHOOK_EVENTS` | Queue producer | `cyberx-webhook-events-<env>` |
 | webhooks | `SENDGRID_WEBHOOK_VERIFICATION_KEY` | secret | SendGrid dashboard → Event Webhook → Signature verification public key |
 | webhooks | `KEYCLOAK_WEBHOOK_SECRET` | secret | Same value configured in the Keycloak events plugin |
+| webhooks | `SES_TOPIC_ARN` | var | This environment's SNS topic (`cyberx-ses-events-<env>`); the only topic accepted. Unset → 503 |
+| webhooks | `SES_ACCEPT_ENV` | var | Keep only SES events tagged `env=<this>` (backstop; each env has its own topic) |
 | webhooks | `ALLOW_UNSIGNED_WEBHOOKS` | var | `"false"` in staging/production; fails closed (503) when a key is missing |
 | queue-consumer | queue consumer | Queue | `max_batch_size` 10, `max_retries` 8, DLQ `cyberx-webhook-events-dlq-<env>` |
 | queue-consumer | `DEAD_LETTERS` | Queue producer | same DLQ, for permanent (4xx) failures |

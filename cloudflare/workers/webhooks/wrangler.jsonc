@@ -1,5 +1,6 @@
 // Webhook intake → queue. See docs/CLOUDFLARE_MIGRATION.md §"Phase 1".
 // Secrets (per env): SENDGRID_WEBHOOK_VERIFICATION_KEY, KEYCLOAK_WEBHOOK_SECRET
+// SES events need no secret: SNS signs them (SES_TOPIC_ARN pins the topic).
 //   wrangler secret put SENDGRID_WEBHOOK_VERIFICATION_KEY --env staging
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
@@ -16,13 +17,24 @@
       // Later the events hostname can also route /api/webhooks/* here.
       "routes": [{ "pattern": "webhooks-staging.cyberxredteam.org", "custom_domain": true }],
       // Staging shares production's SendGrid account: keep only events tagged env=staging.
-      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false", "SENDGRID_ACCEPT_ENV": "staging" },
+      // SES events: only this environment's SNS topic is accepted (plus the env tag backstop).
+      "vars": {
+        "ALLOW_UNSIGNED_WEBHOOKS": "false",
+        "SENDGRID_ACCEPT_ENV": "staging",
+        "SES_TOPIC_ARN": "arn:aws:sns:us-east-2:182313260927:cyberx-ses-events-staging",
+        "SES_ACCEPT_ENV": "staging"
+      },
       "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-staging" }] }
     },
     "production": {
       "routes": [{ "pattern": "webhooks.cyberxredteam.org", "custom_domain": true }],
       // Production shares the SendGrid account with staging: keep only events tagged env=production.
-      "vars": { "ALLOW_UNSIGNED_WEBHOOKS": "false", "SENDGRID_ACCEPT_ENV": "production" },
+      "vars": {
+        "ALLOW_UNSIGNED_WEBHOOKS": "false",
+        "SENDGRID_ACCEPT_ENV": "production",
+        "SES_TOPIC_ARN": "arn:aws:sns:us-east-2:182313260927:cyberx-ses-events-production",
+        "SES_ACCEPT_ENV": "production"
+      },
       "queues": { "producers": [{ "binding": "WEBHOOK_EVENTS", "queue": "cyberx-webhook-events-production" }] }
     }
   }

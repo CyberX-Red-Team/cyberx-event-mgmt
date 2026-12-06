@@ -77,6 +77,21 @@ describe("queue consumer: forwarding + retry policy", () => {
     expect(JSON.parse(calls[0]!.body)).toEqual(events);
   });
 
+  it("ses messages take the same ingest path as sendgrid", async () => {
+    const calls: Array<{ path: string; auth: string | null; body: string }> = [];
+    const env: Env = { PORTAL: portal(200, calls), INTERNAL_API_SECRET: "s", SENDGRID_SINK: "portal" };
+    const events = [{ email: "a@b.c", event: "delivered", sg_event_id: "ses:m1", provider: "ses" }];
+    const m = new FakeMessage({ kind: "ses", receivedAt: 1, events });
+    await handleBatch(batchOf(m), env, ctx);
+    expect(m.acked).toBe(true);
+    expect(calls[0]!.path).toBe("/api/internal/webhooks/sendgrid");
+    expect(JSON.parse(calls[0]!.body)).toEqual(events);
+
+    const noDb = new FakeMessage({ kind: "ses", receivedAt: 1, events });
+    await handleBatch(batchOf(noDb), { INTERNAL_API_SECRET: "s" }, ctx);
+    expect(noDb.retried).toBeDefined();
+  });
+
   it("retries sendgrid messages when Hyperdrive is missing", async () => {
     const m = new FakeMessage({ kind: "sendgrid", receivedAt: 1, events: [] });
     await handleBatch(batchOf(m), { INTERNAL_API_SECRET: "s" }, ctx);

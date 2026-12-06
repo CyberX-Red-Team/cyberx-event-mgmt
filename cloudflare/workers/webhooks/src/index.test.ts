@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import vectors from "../../../packages/shared/test-vectors/webhook_signatures.json";
-import type { WebhookMessage } from "../../../packages/shared/src";
+import { clearSnsKeyCache, type WebhookMessage } from "../../../packages/shared/src";
+import { TOPIC, certFetch, notification, signSns } from "../../../packages/shared/src/ses.testkit";
 import { handle, MAX_KEYCLOAK_BODY, type Env } from "./handler";
 
 class FakeQueue {
@@ -164,5 +165,89 @@ describe("routing", () => {
     expect((await handle(new Request("https://w/api/webhooks/health"), env())).status).toBe(200);
     expect((await handle(new Request("https://w/api/webhooks/other", { method: "POST" }), env())).status).toBe(404);
     expect((await handle(new Request("https://w/api/webhooks/sendgrid"), env())).status).toBe(405);
+  });
+});
+
+describe("POST /api/webhooks/ses (SNS)", () => {
+  const sesEnv = (overrides: Partial<Env> = {}) => env({ SES_TOPIC_ARN: TOPIC, SES_ACCEPT_ENV: "staging", ...overrides });
+  const sesReq = (body: unknown) =>
+    new Request("https://webhooks.example/api/webhooks/ses", {
+      method: "POST",
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      headers: { "Content-Type": "text/plain; charset=UTF-8", "x-amz-sns-message-type": "Notification" },
+    });
+  const delivery = (envTag = "staging") => ({
+    eventType: "Delivery",
+    mail: { messageId: "ses-msg-1", destination: ["pat@example.org"], tags: { env: [envTag], template: ["password_reset"] } },
+    delivery: { timestamp: "2026-12-06T03:00:01.000Z", recipients: ["pat@example.org"] },
+  });
+
+  beforeEach(() => clearSnsKeyCache());
+
+  it("queues a verified delivery as an ses message in the ingest shape", async () => {
+    const e = sesEnv();
+    const resp = await handle(sesReq(await notification(delivery())), e, NOW, { fetch: certFetch() });
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toEqual({ status: "queued", queued: 1 });
+    expect(e.WEBHOOK_EVENTS.sent).toHaveLength(1);
+    const msg = e.WEBHOOK_EVENTS.sent[0]!;
+    expect(msg.kind).toBe("ses");
+    expect((msg as { events: unknown[] }).events[0]).toMatchObject({
+      email: "pat@example.org", event: "delivered", sg_event_id: "ses:11111111-2222-3333-4444-555555555555",
+      sg_message_id: "ses-msg-1", template: "password_reset",
+    });
+  });
+
+  it("drops events tagged for another environment (backstop) without queueing", async () => {
+    const e = sesEnv();
+    const resp = await handle(sesReq(await notification(delivery("production"))), e, NOW, { fetch: certFetch() });
+    expect(resp.status).toBe(200);
+    expect(await resp.json()).toMatchObject({ status: "ignored", reason: "environment" });
+    expect(e.WEBHOOK_EVENTS.sent).toHaveLength(0);
+  });
+
+  it("rejects another topic before fetching any certificate", async () => {
+    const fetched: string[] = [];
+    const e = sesEnv({ SES_TOPIC_ARN: "arn:aws:sns:us-east-2:182313260927:cyberx-ses-events-production" });
+    const resp = await handle(sesReq(await notification(delivery())), e, NOW, { fetch: certFetch(fetched) });
+    expect(resp.status).toBe(403);
+    expect(fetched).toEqual([]);
+  });
+
+  it("rejects a bad signature, and fails closed without a configured topic", async () => {
+    const msg = await notification(delivery());
+    const forged = { ...msg, Message: msg.Message.replace("pat@", "eve@") };
+    expect((await handle(sesReq(forged), sesEnv(), NOW, { fetch: certFetch() })).status).toBe(401);
+    expect((await handle(sesReq(msg), sesEnv({ SES_TOPIC_ARN: undefined }), NOW, { fetch: certFetch() })).status).toBe(503);
+    expect((await handle(sesReq("not json"), sesEnv(), NOW, { fetch: certFetch() })).status).toBe(400);
+  });
+
+  it("confirms a verified subscription by visiting its SubscribeURL", async () => {
+    const visited: string[] = [];
+    const subscribe = "https://sns.us-east-2.amazonaws.com/?Action=ConfirmSubscription&TopicArn=x&Token=tok";
+    const fetchFn = (async (input: RequestInfo | URL) => {
+      visited.push(String(input));
+      return String(input) === subscribe ? new Response("<ConfirmSubscriptionResponse/>") : certFetch()(input);
+    }) as typeof fetch;
+    const msg = await signSns({ Type: "SubscriptionConfirmation", MessageId: "c1", TopicArn: TOPIC, Message: "confirm",
+      Timestamp: "2026-12-06T03:00:00.000Z", Token: "tok", SubscribeURL: subscribe });
+    const resp = await handle(sesReq(msg), sesEnv(), NOW, { fetch: fetchFn });
+    expect(resp.status).toBe(200);
+    expect(visited).toContain(subscribe);
+  });
+
+  it("never visits a SubscribeURL outside SNS", async () => {
+    const visited: string[] = [];
+    const msg = await signSns({ Type: "SubscriptionConfirmation", MessageId: "c2", TopicArn: TOPIC, Message: "confirm",
+      Timestamp: "t", Token: "tok", SubscribeURL: "https://evil.example/?Action=ConfirmSubscription" });
+    const resp = await handle(sesReq(msg), sesEnv(), NOW, { fetch: certFetch(visited) });
+    expect(resp.status).toBe(400);
+    expect(visited.some((u) => u.includes("evil.example"))).toBe(false);
+  });
+
+  it("asks SNS to retry when the queue is unavailable", async () => {
+    const e = sesEnv();
+    e.WEBHOOK_EVENTS.fail = true;
+    expect((await handle(sesReq(await notification(delivery())), e, NOW, { fetch: certFetch() })).status).toBe(500);
   });
 });
