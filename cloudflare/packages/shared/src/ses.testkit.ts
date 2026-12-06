@@ -17,8 +17,16 @@ export async function signSns(fields: Omit<SnsEnvelope, "Signature" | "Signature
   return msg;
 }
 
+/** Like workerd: fetch() throws for a redirect mode other than "follow" or "manual". */
+export function assertWorkersRedirect(init?: RequestInit): void {
+  if (init?.redirect !== undefined && init.redirect !== "follow" && init.redirect !== "manual") {
+    throw new TypeError(`Invalid redirect value, must be one of "follow" or "manual"`);
+  }
+}
+
 export function certFetch(log: string[] = []): typeof fetch {
-  return (async (input: RequestInfo | URL) => {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    assertWorkersRedirect(init);
     const url = String(input);
     log.push(url);
     if (url === CERT_URL) return new Response(signer.cert_pem);

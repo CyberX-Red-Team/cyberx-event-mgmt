@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import vectors from "../../../packages/shared/test-vectors/webhook_signatures.json";
 import { clearSnsKeyCache, type WebhookMessage } from "../../../packages/shared/src";
-import { TOPIC, certFetch, notification, signSns } from "../../../packages/shared/src/ses.testkit";
+import { TOPIC, assertWorkersRedirect, certFetch, notification, signSns } from "../../../packages/shared/src/ses.testkit";
 import { handle, MAX_KEYCLOAK_BODY, type Env } from "./handler";
 
 class FakeQueue {
@@ -225,15 +225,29 @@ describe("POST /api/webhooks/ses (SNS)", () => {
   it("confirms a verified subscription by visiting its SubscribeURL", async () => {
     const visited: string[] = [];
     const subscribe = "https://sns.us-east-2.amazonaws.com/?Action=ConfirmSubscription&TopicArn=x&Token=tok";
-    const fetchFn = (async (input: RequestInfo | URL) => {
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      assertWorkersRedirect(init);
       visited.push(String(input));
-      return String(input) === subscribe ? new Response("<ConfirmSubscriptionResponse/>") : certFetch()(input);
+      return String(input) === subscribe ? new Response("<ConfirmSubscriptionResponse/>") : certFetch()(input, init);
     }) as typeof fetch;
     const msg = await signSns({ Type: "SubscriptionConfirmation", MessageId: "c1", TopicArn: TOPIC, Message: "confirm",
       Timestamp: "2026-12-06T03:00:00.000Z", Token: "tok", SubscribeURL: subscribe });
     const resp = await handle(sesReq(msg), sesEnv(), NOW, { fetch: fetchFn });
     expect(resp.status).toBe(200);
     expect(visited).toContain(subscribe);
+  });
+
+  it("does not follow a redirect from the SubscribeURL", async () => {
+    const subscribe = "https://sns.us-east-2.amazonaws.com/?Action=ConfirmSubscription&TopicArn=x&Token=tok";
+    const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe("manual");
+      return String(input) === subscribe
+        ? new Response(null, { status: 302, headers: { Location: "https://evil.example/" } })
+        : certFetch()(input, init);
+    }) as typeof fetch;
+    const msg = await signSns({ Type: "SubscriptionConfirmation", MessageId: "c2", TopicArn: TOPIC, Message: "confirm",
+      Timestamp: "2026-12-06T03:00:00.000Z", Token: "tok", SubscribeURL: subscribe });
+    expect((await handle(sesReq(msg), sesEnv(), NOW, { fetch: fetchFn })).status).toBe(502);
   });
 
   it("never visits a SubscribeURL outside SNS", async () => {
