@@ -2,6 +2,7 @@
 import asyncio
 import io
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -14,8 +15,12 @@ from app.models.cpe_certificate import CPECertificate, CertificateStatus
 from app.models.event import Event, EventParticipation, ParticipationStatus
 from app.models.user import User
 from app.models.vpn import VPNCredential
+from app.utils.memory import memory_note
 
 logger = logging.getLogger(__name__)
+
+# Bulk jobs log progress (with process memory) every this many items.
+BULK_PROGRESS_EVERY = 25
 
 # Module-level caches (downloaded from R2 once per process)
 _template_cache: Optional[bytes] = None
@@ -247,7 +252,16 @@ class CPECertificateService:
         skipped_existing = []
         failed = []
 
-        for user_id in user_ids:
+        total = len(user_ids)
+        started = time.monotonic()
+        logger.info(f"CPE bulk issue: start event={event_id} users={total} {memory_note()}")
+
+        for done, user_id in enumerate(user_ids, start=1):
+            if done > 1 and (done - 1) % BULK_PROGRESS_EVERY == 0:
+                logger.info(
+                    f"CPE bulk issue: {done - 1}/{total} "
+                    f"({time.monotonic() - started:.0f}s) {memory_note()}"
+                )
             try:
                 existing = await self._get_existing_certificate(user_id, event_id)
                 if existing and existing.status != CertificateStatus.REVOKED.value:
@@ -280,6 +294,11 @@ class CPECertificateService:
                 failed.append({"user_id": user_id, "error": str(e)})
 
         await self.session.commit()
+        logger.info(
+            f"CPE bulk issue: done event={event_id} issued={len(issued)} "
+            f"skipped={len(skipped_ineligible) + len(skipped_existing)} failed={len(failed)} "
+            f"({time.monotonic() - started:.0f}s) {memory_note()}"
+        )
 
         return {
             "issued": issued,
@@ -363,7 +382,16 @@ class CPECertificateService:
         failed = []
         skipped_revoked = []
 
-        for cert in certs:
+        total = len(certs)
+        started = time.monotonic()
+        logger.info(f"CPE bulk regenerate: start event={event_id} certificates={total} {memory_note()}")
+
+        for done, cert in enumerate(certs, start=1):
+            if done > 1 and (done - 1) % BULK_PROGRESS_EVERY == 0:
+                logger.info(
+                    f"CPE bulk regenerate: {done - 1}/{total} "
+                    f"({time.monotonic() - started:.0f}s) {memory_note()}"
+                )
             if cert.status == CertificateStatus.REVOKED.value:
                 skipped_revoked.append({
                     "certificate_id": cert.id,
@@ -393,6 +421,10 @@ class CPECertificateService:
                     "error": str(e),
                 })
 
+        logger.info(
+            f"CPE bulk regenerate: done event={event_id} regenerated={len(regenerated)} "
+            f"failed={len(failed)} ({time.monotonic() - started:.0f}s) {memory_note()}"
+        )
         return {
             "regenerated": regenerated,
             "failed": failed,
