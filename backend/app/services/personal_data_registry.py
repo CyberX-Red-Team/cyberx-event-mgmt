@@ -31,6 +31,7 @@ from typing import Any, Optional
 from app.models.archive_job import ArchiveJob
 from app.models.audit_log import AuditLog, EmailEvent, VPNRequest
 from app.models.cpe_certificate import CPECertificate
+from app.models.cpe_job import CPEJob
 from app.models.email_queue import EmailQueue
 from app.models.email_template import EmailTemplate
 from app.models.email_workflow import EmailWorkflow
@@ -296,6 +297,13 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
         # The admin who started an event archive; failures name instances and
         # CA chains, not people.
         key="archive_jobs", model=ArchiveJob, on_delete="keep",
+        other_person_columns=("started_by_user_id",),
+    ),
+    PersonalDataSource(
+        # The admin who started a bulk CPE run. The participant list isn't
+        # stored; failures carry a bare user id or certificate number plus the
+        # error text (no names or emails).
+        key="cpe_jobs", model=CPEJob, on_delete="keep",
         other_person_columns=("started_by_user_id",),
     ),
 )

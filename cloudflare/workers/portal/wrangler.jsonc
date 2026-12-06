@@ -130,8 +130,9 @@
         // apply automatically. See ENVIRONMENT_VARIABLES.md "Data Retention".
         "RETENTION_ENABLED": "true",
         "KEEP_AWAKE": "true",
-        // Start on basic (1 GiB) until a staging bulk-CPE run confirms 512 MiB is enough.
-        "PORTAL_INSTANCE": "basic",
+        // 0.25 vCPU / 512 MiB / 2 GB, as on staging: a 199-certificate bulk CPE run there peaked
+        // at 272.5 MiB (docs/CLOUDFLARE_MIGRATION.md "Container sizing"). Back to "basic" (1 GiB) if needed.
+        "PORTAL_INSTANCE": "custom:0.25:512:2000",
         "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
         "FRONTEND_URL": "https://events.cyberxredteam.org",
         // ORG_ADDRESS (sender\'s postal address for email footers, CAN-SPAM / CASL) is a secret,

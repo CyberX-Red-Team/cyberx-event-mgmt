@@ -354,6 +354,18 @@ platform minimums are 1/16 vCPU, 256 MiB, 2 GB). Production starts on `basic`
 (¼ vCPU, 1 GiB, 4 GB) until a staging bulk-issue run of about 200 certificates
 stays under 350 MiB. Then switch production to 512 MiB.
 
+**Measured on staging (2026-12-06, 512 MiB instance):** a bulk issue of 199
+certificates (Gotenberg + signature overlay + R2) took 343 s and peaked at
+**272.5 MiB** (`VmHWM`, logged by the bulk job every 25 certificates). Memory was
+265 MiB after the first 25 and grew only 7 MiB over the rest, so no leak.
+Production moved to `custom:0.25:512:2000` in v1.13.0.
+
+The same run showed that a request open for more than about 90 s is cut off between
+the portal Worker and the container ("Container port connection closed
+unexpectedly"; the edge answers 503) while the handler keeps running. Long admin
+operations therefore run as background jobs that the page polls: event archive
+(`archive_jobs`) and bulk CPE issue / PDF regeneration (`cpe_jobs`).
+
 Images must be `linux/amd64`. CI runners build that natively; when deploying
 from an Apple-silicon Mac, set `DOCKER_DEFAULT_PLATFORM=linux/amd64`. The image
 (547 MB) is well under the limit, which equals the instance's disk (2 GB minimum).
