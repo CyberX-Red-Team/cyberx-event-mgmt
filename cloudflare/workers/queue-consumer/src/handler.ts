@@ -1,7 +1,7 @@
 /**
  * Consumer for the webhook-events queue.
  *
- * sendgrid → one transaction per message, directly in Postgres via Hyperdrive
+ * sendgrid, ses → one transaction per message, directly in Postgres via Hyperdrive
  *            (SENDGRID_SINK=hyperdrive, default), or forwarded to the portal's
  *            /api/internal/webhooks/sendgrid (SENDGRID_SINK=portal, e.g. while
  *            Hyperdrive isn't provisioned yet). Works while the portal is down.
@@ -60,14 +60,17 @@ export const defaultDeps: Deps = {
 
 export async function processMessage(msg: WebhookMessage, env: Env, getSql: () => postgres.Sql): Promise<void> {
   switch (msg.kind) {
-    case "sendgrid": {
+    // SES events arrive already converted to the SendGrid event shape
+    // (sesEventToIngestEvents), so both go through the same ingest.
+    case "sendgrid":
+    case "ses": {
       if ((env.SENDGRID_SINK ?? "hyperdrive") === "portal") {
         await forward(env, "/api/internal/webhooks/sendgrid", JSON.stringify(msg.events));
         return;
       }
       if (!env.HYPERDRIVE) throw new Error("HYPERDRIVE binding missing (set SENDGRID_SINK=portal to forward instead)");
       const result = await ingestSendgridEvents(pgStore(getSql()), msg.events);
-      log("info", "sendgrid ingested", { ...result, statusChanges: result.statusChanges.length });
+      log("info", `${msg.kind} ingested`, { ...result, statusChanges: result.statusChanges.length });
       return;
     }
     case "keycloak":

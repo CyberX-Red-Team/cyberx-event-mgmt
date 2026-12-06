@@ -15,7 +15,14 @@ export interface KeycloakMessage {
   body: string;
 }
 
-export type WebhookMessage = SendgridMessage | KeycloakMessage;
+/** Amazon SES events (via SNS), already converted to SendGrid-shaped events. */
+export interface SesMessage {
+  kind: "ses";
+  receivedAt: number;
+  events: unknown[];
+}
+
+export type WebhookMessage = SendgridMessage | KeycloakMessage | SesMessage;
 
 /**
  * Queue messages are limited to 128 KB (1 KB = 1000 bytes, ~100 bytes of
