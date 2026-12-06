@@ -1190,9 +1190,24 @@ async function loadEventInfo() {
             // Show Discord card if user has an invite
             var discordCard = document.getElementById('discordCard');
             var discordContent = document.getElementById('discordContent');
-            if (data.participation && (data.participation.discord_invite_link || data.participation.discord_joined || data.participation.discord_verified)) {
+            if (data.participation && (data.participation.discord_invite_link || data.participation.discord_joined || data.participation.discord_verified || data.participation.discord_invite_pending)) {
                 discordCard.style.display = 'block';
-                if (data.participation.discord_verified) {
+                if (data.participation.discord_invite_pending) {
+                    // Requested; the Discord bot creates the invite within a few minutes
+                    discordContent.innerHTML = `
+                        <div class="d-flex align-items-center p-3 bg-light rounded">
+                            <div class="flex-shrink-0">
+                                <div class="rounded-circle bg-info bg-opacity-10 p-2">
+                                    <i data-feather="clock" class="text-info"></i>
+                                </div>
+                            </div>
+                            <div class="ms-3">
+                                <div class="fw-bold">Your Discord invite is being prepared</div>
+                                <div class="small text-muted">This usually takes a few minutes. Refresh this page to see your invite link.</div>
+                            </div>
+                        </div>
+                    `;
+                } else if (data.participation.discord_verified) {
                     // Fully linked — joined Discord and verified via bot
                     discordContent.innerHTML = `
                         <div class="d-flex align-items-center p-3 bg-light rounded">

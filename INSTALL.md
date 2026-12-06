@@ -398,7 +398,7 @@ For webhook events (login tracking, PowerDNS auto-assignment):
 1. Create a bot at https://discord.com/developers/applications
 2. Enable the bot and copy its token
 3. Invite the bot to your server with `Create Instant Invite` permission
-4. Set `DISCORD_BOT_TOKEN` and `DISCORD_INVITE_ENABLED=true`
+4. Set `DISCORD_INVITE_ENABLED=true` (Cipherbot creates the invites; the portal needs no Discord token)
 5. Set the `discord_channel_id` on the event via the admin API
 
 ### VPN (WireGuard)

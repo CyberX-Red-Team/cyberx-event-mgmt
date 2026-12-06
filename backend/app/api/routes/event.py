@@ -109,42 +109,23 @@ async def get_active_event(
 
     participation_data = None
     user_perms = current_user.get_effective_permissions()
-    if part and part.discord_invite_code and "discord.view" in user_perms:
-        discord_invite_link = None
-        discord_joined = False
-
-        if part.discord_invite_used_at:
-            discord_joined = True
-        else:
-            # Lazy check: ask Discord if the invite has been consumed
-            from app.config import get_settings
-            settings = get_settings()
-            if settings.DISCORD_INVITE_ENABLED and settings.DISCORD_BOT_TOKEN:
-                try:
-                    from app.services.discord_invite_service import DiscordInviteService
-                    discord_service = DiscordInviteService()
-                    used = await discord_service.check_invite_used(part.discord_invite_code)
-                    if used:
-                        from datetime import datetime, timezone
-                        part.discord_invite_used_at = datetime.now(timezone.utc)
-                        await db.commit()
-                        discord_joined = True
-                    else:
-                        discord_invite_link = f"https://discord.gg/{part.discord_invite_code}"
-                except Exception as e:
-                    logger.warning(f"Failed to check Discord invite status: {e}")
-                    discord_invite_link = f"https://discord.gg/{part.discord_invite_code}"
-            else:
-                # Discord disabled — don't expose invite links
-                discord_invite_link = None
-
+    if part and "discord.view" in user_perms and (part.discord_invite_code or part.discord_invite_requested_at):
+        from app.config import get_settings
         discord_verified = bool(part.discord_verified_at)
+        # discord_invite_used_at is set by the bot's /verify.
+        discord_joined = bool(part.discord_invite_used_at)
+        discord_invite_link = None
+        if part.discord_invite_code and not discord_joined and get_settings().DISCORD_INVITE_ENABLED:
+            discord_invite_link = f"https://discord.gg/{part.discord_invite_code}"
 
         participation_data = {
             "discord_invite_link": discord_invite_link,
             "discord_invite_code": part.discord_invite_code if not discord_verified else None,
             "discord_joined": discord_joined,
-            "discord_verified": discord_verified
+            "discord_verified": discord_verified,
+            # Requested; Cipherbot hasn't created it yet.
+            "discord_invite_pending": bool(not part.discord_invite_code and part.discord_invite_requested_at
+                                           and not discord_verified),
         }
 
     return {

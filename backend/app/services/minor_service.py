@@ -298,7 +298,7 @@ async def record_consent(
         from app.services.participant_service import ParticipantService
         await ParticipantService(db).activate_participation(minor, event, participation, now)
     elif participation.suspended_at is not None:
-        await _resume(db, minor, participation)
+        await _resume(db, minor, participation, event)
     return consent
 
 
@@ -363,8 +363,16 @@ async def suspend_minor(db: AsyncSession, minor: User, event: Event, reason: str
     return True
 
 
-async def _resume(db: AsyncSession, minor: User, participation: EventParticipation) -> None:
+async def _resume(db: AsyncSession, minor: User, participation: EventParticipation, event: Event) -> None:
     participation.suspended_at = None
+    # Suspension revoked an unverified invite (the code doubles as the !verify
+    # token), so ask Cipherbot for a new one, under the same conditions as activation.
+    if (participation.discord_invite_code is None and participation.discord_verified_at is None
+            and event.discord_channel_id):
+        from app.config import get_settings
+        await db.refresh(minor, attribute_names=["role_obj"])
+        if get_settings().DISCORD_INVITE_ENABLED and "discord.view" in minor.get_effective_permissions():
+            participation.discord_invite_requested_at = datetime.now(timezone.utc)
     if minor.pandas_username:
         from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
         db.add(PasswordSyncQueue(

@@ -138,7 +138,6 @@ POWERDNS_ACCOUNT_NAME=cyberx
 Generates single-use Discord invite links for confirmed participants.
 
 ```env
-DISCORD_BOT_TOKEN=your-bot-token
 DISCORD_INVITE_ENABLED=true
 ```
 

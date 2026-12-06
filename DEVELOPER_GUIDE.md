@@ -230,7 +230,6 @@ Business logic lives in services, not routes. Routes handle HTTP concerns (parsi
 | `license_service.py` | License products/tokens/slots | License management |
 | `tls_certificate_service.py` | TLS cert issuance (step-ca) | Certificate operations |
 | `cpe_certificate_service.py` | CPE document generation | CPE cert operations |
-| `discord_invite_service.py` | Discord invite generation | Discord integration |
 | `download_service.py` | Signed download URLs (R2/nginx) | Secure file downloads |
 | `keycloak_sync_service.py` | User sync with Keycloak | Identity federation |
 | `log_buffer.py` | In-memory log ring buffer | Log viewer feature |
