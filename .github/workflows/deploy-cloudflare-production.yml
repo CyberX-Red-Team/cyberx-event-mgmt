@@ -4,7 +4,7 @@ name: Deploy to Cloudflare (production)
 # cloudflare-production environment. Replaced the Render production deploy
 # (deploy-production.yml, removed at the Phase C cutover).
 #
-# Order: tests -> migrations (migration role; DB_SSL_MODE from the environment)
+# Order: tests (or skipped, see reuse-check) -> migrations (migration role; DB_SSL_MODE from the environment)
 # -> Workers + container image -> smoke test through the edge Worker (/health shows
 # the new commit, then /health/ready proves the database is reachable).
 # Migrations run BEFORE the new code (expand/contract: every migration must work
@@ -33,15 +33,70 @@ permissions:
   contents: read
 
 jobs:
+  # Skip re-running the tests when this release commit's files are identical to a
+  # commit that deployed successfully to staging. A successful staging deploy means
+  # that exact code passed the full suite (or its identical PR's run did), plus
+  # migrations and the smoke test. main only receives release merges from staging,
+  # so this normally holds; anything else (hotfix on main, staging moved without a
+  # deploy, manual runs, API errors) runs the full suite as before.
+  reuse-check:
+    name: Already deployed to staging?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reuse: ${{ steps.check.outputs.reuse }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with successful staging deploys
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          reuse=false; match=""
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tree_now=$(git rev-parse "$SHA^{tree}")
+            # Recent successful staging deploys of pushes (not manual runs).
+            if shas=$(gh run list --workflow deploy-cloudflare-staging.yml --branch staging --event push \
+                --status success --limit 50 --json headSha --jq '.[].headSha' 2>/dev/null); then
+              for s in $shas; do
+                [[ "$s" =~ ^[0-9a-f]{40}$ ]] || continue
+                if [ "$(git rev-parse --verify --quiet "$s^{tree}")" = "$tree_now" ]; then
+                  match=$s; reuse=true; break
+                fi
+              done
+            fi
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+          if [ "$reuse" = true ]; then
+            echo "::notice::Same files as ${match:0:7}, deployed to staging after passing tests: not re-running them"
+          else
+            echo "::notice::Running the full test suite"
+          fi
+
   test:
     name: Run Tests
+    needs: [reuse-check]
+    if: needs.reuse-check.outputs.reuse != 'true'
     uses: ./.github/workflows/test.yml
 
   deploy:
     name: Migrate, deploy, smoke test
-    needs: [test]
-    # Production deploys only from main (or a v* tag on it).
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: [reuse-check, test]
+    # Production deploys only from main (or a v* tag on it), after the tests passed
+    # here or were skipped because staging already ran this exact code. Never after
+    # a failure or cancellation.
+    if: >-
+      !cancelled() && needs.reuse-check.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      (needs.test.result == 'success' ||
+       (needs.test.result == 'skipped' && needs.reuse-check.outputs.reuse == 'true'))
     runs-on: ubuntu-latest
     # The cloudflare-production environment MUST have "Required reviewers" set
     # (Settings -> Environments) so every run waits for manual approval.
