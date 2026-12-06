@@ -229,29 +229,19 @@ Generates unique, single-use Discord server invite links for confirmed participa
 
 #### Setup Steps
 
-1. **Create a Discord application:**
-   - Go to [discord.com/developers/applications](https://discord.com/developers/applications)
-   - Click "New Application" → name it (e.g., "CyberX Invites")
+1. **Cipherbot creates the invites** (it needs `Create Instant Invite` on the channel).
+   Give it a service API key with the `bot.manage_invites` scope.
 
-2. **Create a bot:**
-   - Application → Bot → Add Bot
-   - Copy the bot token → `DISCORD_BOT_TOKEN`
-   - No privileged intents needed
-
-3. **Invite the bot to your server:**
-   - Application → OAuth2 → URL Generator
-   - Scopes: `bot`
-   - Bot Permissions: `Create Instant Invite` (permission integer: 1)
-   - Copy the generated URL and visit it to invite the bot
-
-4. **Get the channel ID:**
+2. **Get the channel ID:**
    - In Discord: User Settings → App Settings → Advanced → Developer Mode = ON
    - Right-click the target text channel → "Copy Channel ID"
    - Set this per-event in the CyberX admin panel (Event Settings → Discord Channel ID)
 
 #### How It Works
 
-When a participant confirms their RSVP, the app calls Discord's API to create a unique invite:
+When a participant confirms their RSVP, the portal marks the participation as needing an invite.
+Cipherbot polls `GET /api/bot/invites/pending-creation`, creates the invite and reports it to
+`POST /api/bot/invites/created`:
 - `POST /channels/{channel_id}/invites`
 - Parameters: `max_uses=1, unique=true, max_age=0` (single-use, never expires until used)
 - The invite link is shown on the participant portal
@@ -259,7 +249,6 @@ When a participant confirms their RSVP, the app calls Discord's API to create a 
 #### Environment Variables
 
 ```bash
-DISCORD_BOT_TOKEN=<bot-token>
 DISCORD_INVITE_ENABLED=true                    # master toggle
 # discord_channel_id is set per-event in the admin UI
 ```

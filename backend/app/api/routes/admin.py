@@ -2738,15 +2738,18 @@ async def regenerate_discord_invite(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("discord.manage"))
 ):
-    """Regenerate a Discord invite for a participant's current event."""
+    """Reset a participant's Discord invite for the current event.
+
+    Cipherbot creates the new invite (pending-creation) and revokes the old one
+    (pending-revocation), usually within a minute or two. Returns "pending".
+    """
     from app.models.event import EventParticipation
     from app.services.event_service import EventService
-    from app.services.discord_invite_service import DiscordInviteService
     from app.config import get_settings
     from datetime import datetime, timezone
 
     settings = get_settings()
-    if not settings.DISCORD_INVITE_ENABLED or not settings.DISCORD_BOT_TOKEN:
+    if not settings.DISCORD_INVITE_ENABLED:
         raise bad_request("Discord invite generation is not enabled")
 
     # Get participant
@@ -2769,23 +2772,25 @@ async def regenerate_discord_invite(
         select(EventParticipation).where(
             EventParticipation.user_id == user_id,
             EventParticipation.event_id == event.id
-        )
+        ).with_for_update()
     )
     participation = part_result.scalar_one_or_none()
     if not participation:
         raise not_found("No participation found for this user and event")
+    if participation.suspended_at:
+        raise bad_request("This participation is suspended")
 
-    # Generate new invite
-    discord_service = DiscordInviteService()
-    invite_code = await discord_service.generate_invite(event.discord_channel_id)
-
-    if not invite_code:
-        raise server_error("Failed to generate Discord invite — Discord API may be unavailable")
-
-    participation.discord_invite_code = invite_code
-    participation.discord_invite_generated_at = datetime.now(timezone.utc)
-    participation.discord_invite_used_at = None  # Reset used status
+    now = datetime.now(timezone.utc)
+    old_code = participation.discord_invite_code
+    if old_code:
+        # The bot revokes it via pending-revocation; a late report of it is refused.
+        participation.discord_invite_replaced_code = old_code
+        participation.discord_invite_replaced_revoked_at = None
+    participation.discord_invite_code = None
+    participation.discord_invite_generated_at = None
+    participation.discord_invite_used_at = None
     participation.discord_verified_at = None  # Re-show "Join Discord Server" in portal
+    participation.discord_invite_requested_at = now
 
     # Clear linked Discord identity so portal stops showing "Discord Linked"
     user.discord_username = None
@@ -2795,8 +2800,9 @@ async def regenerate_discord_invite(
 
     return {
         "success": True,
-        "message": f"Discord invite regenerated for {user.email}",
-        "invite_link": f"https://discord.gg/{invite_code}"
+        "pending": True,
+        "message": f"Discord invite reset for {user.email}; Cipherbot will create the new invite shortly",
+        "invite_link": None,
     }
 
 

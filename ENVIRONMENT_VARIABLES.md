@@ -262,18 +262,20 @@ Controls the background job that syncs participant credentials to Keycloak.
 
 ## Discord Integration
 
-Generates unique, single-use Discord invite links for confirmed participants.
+Unique, single-use Discord invite links for confirmed participants. Cipherbot (the Discord bot) creates
+them: the portal marks a participation as needing an invite, the bot polls
+`GET /api/bot/invites/pending-creation` and reports each invite to `POST /api/bot/invites/created`
+(see `docs/bot-api-spec.md`). The portal holds no Discord token.
 
 | Variable | Required | Web | Worker | Default | Description |
 |----------|----------|-----|--------|---------|-------------|
-| `DISCORD_BOT_TOKEN` | No | Yes | No | `""` | Bot token from Discord Developer Portal. Bot needs `Create Instant Invite` permission. |
 | `DISCORD_INVITE_ENABLED` | No | Yes | No | `false` | Master toggle. Also requires `discord_channel_id` to be set on the event. |
+| `BOT_API_KEY` | No | Yes | No | `""` | Legacy shared bot key; prefer a service API key with the `bot.manage_invites` scope. |
 
 **Setup steps:**
-1. Create a Discord bot at https://discord.com/developers/applications
-2. Invite the bot to your server with `Create Instant Invite` permission
-3. Set the `discord_channel_id` on the event via the admin API
-4. Set `DISCORD_INVITE_ENABLED=true`
+1. Give Cipherbot a service API key with the `bot.manage_invites` scope
+2. Set the `discord_channel_id` on the event via the admin API
+3. Set `DISCORD_INVITE_ENABLED=true`
 
 ---
 

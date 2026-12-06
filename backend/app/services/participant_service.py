@@ -755,21 +755,13 @@ class ParticipantService:
                 )
                 db.add(queue_entry)
 
-        # Generate Discord invite if configured and user has discord.view permission
+        # Request a Discord invite if configured and the user has discord.view.
+        # Cipherbot creates it (GET /api/bot/invites/pending-creation).
         user_perms = user.get_effective_permissions()
         if event and event.discord_channel_id and participation and "discord.view" in user_perms:
-            settings = get_settings()
-            if settings.DISCORD_INVITE_ENABLED and settings.DISCORD_BOT_TOKEN:
-                try:
-                    from app.services.discord_invite_service import DiscordInviteService
-                    discord_service = DiscordInviteService()
-                    invite_code = await discord_service.generate_invite(event.discord_channel_id)
-                    if invite_code:
-                        participation.discord_invite_code = invite_code
-                        participation.discord_invite_generated_at = now
-                        logger.info(f"Generated Discord invite for user {user.id}: {invite_code}")
-                except Exception as e:
-                    logger.warning(f"Failed to generate Discord invite for user {user.id}: {e}")
+            if (get_settings().DISCORD_INVITE_ENABLED and not participation.discord_invite_code
+                    and not participation.discord_invite_requested_at):
+                participation.discord_invite_requested_at = now
 
         if participation is not None:
             participation.activated_at = now
