@@ -44,6 +44,17 @@ describe("SNS signature", () => {
     expect(await verifySnsMessage(confirm, certFetch())).toBe(true);
   });
 
+  it("fetches the certificate without following redirects, as Workers allow", async () => {
+    const msg = await notification({ eventType: "Delivery" });
+    const modes: Array<string | undefined> = [];
+    const redirecting = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      modes.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { Location: "https://evil.example/x.pem" } });
+    }) as typeof fetch;
+    expect(await verifySnsMessage(msg, redirecting)).toBe(false);
+    expect(modes).toEqual(["manual"]);
+  });
+
   it("rejects a tampered message", async () => {
     const msg = await notification({ eventType: "Delivery" });
     expect(await verifySnsMessage({ ...msg, Message: msg.Message.replace("Delivery", "Bounce") }, certFetch())).toBe(false);

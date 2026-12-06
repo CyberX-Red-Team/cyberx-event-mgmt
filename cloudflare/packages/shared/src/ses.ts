@@ -129,7 +129,9 @@ async function signingKey(url: string, fetchFn: typeof fetch): Promise<CryptoKey
   let key = keyCache.get(url);
   if (!key) {
     key = (async () => {
-      const resp = await fetchFn(url, { redirect: "error" });
+      // Workers only accept "follow" | "manual" ("error" throws); with "manual"
+      // a redirect arrives as a 3xx, which !resp.ok refuses.
+      const resp = await fetchFn(url, { redirect: "manual" });
       if (!resp.ok) throw new Error(`signing certificate fetch failed: ${resp.status}`);
       const spki = certificateSpki(pemToDer(await resp.text()));
       return crypto.subtle.importKey("spki", spki as Uint8Array<ArrayBuffer>,
