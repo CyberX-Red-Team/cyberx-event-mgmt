@@ -187,6 +187,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error("  Archive jobs: could not check for interrupted jobs - %s", e)
 
+    # Same for bulk CPE certificate jobs (running them again resumes).
+    try:
+        from app.services.cpe_job_service import mark_stale_jobs_interrupted as mark_stale_cpe_jobs
+        n = await mark_stale_cpe_jobs()
+        if n:
+            logger.warning("  CPE jobs: marked %d interrupted job(s)", n)
+    except Exception as e:
+        logger.error("  CPE jobs: could not check for interrupted jobs - %s", e)
+
     # Start the background scheduler
     # Runs scheduled jobs for email processing, session cleanup, and reminders
     logger.info("  Background scheduler: Starting...")

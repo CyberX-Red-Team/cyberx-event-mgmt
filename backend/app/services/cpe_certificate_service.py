@@ -2,8 +2,9 @@
 import asyncio
 import io
 import logging
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,8 +15,25 @@ from app.models.cpe_certificate import CPECertificate, CertificateStatus
 from app.models.event import Event, EventParticipation, ParticipationStatus
 from app.models.user import User
 from app.models.vpn import VPNCredential
+from app.utils.memory import memory_note
 
 logger = logging.getLogger(__name__)
+
+# Bulk jobs log progress (with process memory) every this many items.
+BULK_PROGRESS_EVERY = 25
+
+# progress(done, total, counts, failures), awaited after every item of a bulk run.
+ProgressCallback = Callable[[int, int, dict, list], Awaitable[None]]
+
+
+async def _report(progress: Optional[ProgressCallback], done: int, total: int, counts: dict, failures: list) -> None:
+    """Call the progress callback; its failure must not stop the bulk run."""
+    if progress is None:
+        return
+    try:
+        await progress(done, total, counts, failures)
+    except Exception as e:
+        logger.warning(f"CPE bulk progress update failed: {e}")
 
 # Module-level caches (downloaded from R2 once per process)
 _template_cache: Optional[bytes] = None
@@ -231,61 +249,92 @@ class CPECertificateService:
     async def bulk_issue(
         self, event_id: int, user_ids: list[int], issued_by_user_id: int,
         skip_eligibility: bool = False,
+        progress: Optional[ProgressCallback] = None,
     ) -> dict:
         """
         Issue certificates in bulk for multiple users.
 
-        Returns summary with lists of issued, skipped_ineligible,
-        skipped_existing, and failed user IDs.
+        Each certificate is committed on its own, so a run that stops halfway
+        (portal restart) keeps what it finished, and running it again skips
+        those people. A failure is rolled back for that person only.
+
+        ``progress(done, total, counts, failures)`` is awaited after every
+        person (see cpe_job_service). Returns summary with lists of issued,
+        skipped_ineligible, skipped_existing, and failed user IDs, plus counts.
         """
-        event = await self.session.get(Event, event_id)
-        if not event:
+        if not await self.session.get(Event, event_id):
             raise ValueError(f"Event {event_id} not found")
 
         issued = []
         skipped_ineligible = []
         skipped_existing = []
         failed = []
+        without_pdf = 0
 
-        for user_id in user_ids:
+        def counts() -> dict:
+            return {
+                "issued": len(issued),
+                "issued_without_pdf": without_pdf,
+                "skipped_existing": len(skipped_existing),
+                "skipped_ineligible": len(skipped_ineligible),
+                "failed": len(failed),
+            }
+
+        total = len(user_ids)
+        started = time.monotonic()
+        logger.info(f"CPE bulk issue: start event={event_id} users={total} {memory_note()}")
+
+        for done, user_id in enumerate(user_ids, start=1):
+            if done > 1 and (done - 1) % BULK_PROGRESS_EVERY == 0:
+                logger.info(
+                    f"CPE bulk issue: {done - 1}/{total} "
+                    f"({time.monotonic() - started:.0f}s) {memory_note()}"
+                )
             try:
+                # Re-read every time: a rollback for an earlier person expires
+                # every loaded object.
+                event = await self.session.get(Event, event_id)
                 existing = await self._get_existing_certificate(user_id, event_id)
                 if existing and existing.status != CertificateStatus.REVOKED.value:
                     skipped_existing.append({
                         "user_id": user_id,
                         "certificate_number": existing.certificate_number,
                     })
-                    continue
-
-                if not skip_eligibility:
-                    eligibility = await self.check_eligibility(user_id, event)
-                    if not eligibility["eligible"]:
-                        skipped_ineligible.append({
-                            "user_id": user_id,
-                            "criteria": eligibility["criteria"],
-                        })
-                        continue
-
-                cert = await self.issue_certificate(
-                    user_id, event_id, issued_by_user_id,
-                    skip_eligibility=skip_eligibility,
-                )
-                issued.append({
-                    "user_id": user_id,
-                    "certificate_number": cert.certificate_number,
-                })
+                elif not skip_eligibility and not (eligibility := await self.check_eligibility(user_id, event))["eligible"]:
+                    skipped_ineligible.append({
+                        "user_id": user_id,
+                        "criteria": eligibility["criteria"],
+                    })
+                else:
+                    cert = await self.issue_certificate(
+                        user_id, event_id, issued_by_user_id,
+                        skip_eligibility=skip_eligibility,
+                    )
+                    number, has_pdf = cert.certificate_number, cert.pdf_storage_key is not None
+                    await self.session.commit()
+                    issued.append({"user_id": user_id, "certificate_number": number})
+                    if not has_pdf:
+                        without_pdf += 1
 
             except Exception as e:
                 logger.error(f"Failed to issue certificate for user {user_id}: {e}")
-                failed.append({"user_id": user_id, "error": str(e)})
+                await self.session.rollback()
+                failed.append({"user_id": user_id, "error": str(e)[:500]})
 
-        await self.session.commit()
+            await _report(progress, done, total, counts(), failed)
+
+        logger.info(
+            f"CPE bulk issue: done event={event_id} issued={len(issued)} "
+            f"skipped={len(skipped_ineligible) + len(skipped_existing)} failed={len(failed)} "
+            f"({time.monotonic() - started:.0f}s) {memory_note()}"
+        )
 
         return {
             "issued": issued,
             "skipped_ineligible": skipped_ineligible,
             "skipped_existing": skipped_existing,
             "failed": failed,
+            "counts": counts(),
         }
 
     async def revoke_certificate(
@@ -330,17 +379,19 @@ class CPECertificateService:
         return cert
 
     async def bulk_regenerate_pdfs(
-        self, event_id: int, certificate_ids: Optional[list[int]] = None
+        self, event_id: int, certificate_ids: Optional[list[int]] = None,
+        progress: Optional[ProgressCallback] = None,
     ) -> dict:
         """
         Regenerate PDFs for certificates missing them.
 
         If certificate_ids provided, regenerate those specific certs.
         If only event_id, regenerate all ISSUED certs missing a PDF.
+        Each PDF is committed on its own (see bulk_issue).
         """
         if certificate_ids:
             query = (
-                select(CPECertificate)
+                select(CPECertificate.id, CPECertificate.certificate_number, CPECertificate.status)
                 .where(
                     CPECertificate.id.in_(certificate_ids),
                     CPECertificate.event_id == event_id,
@@ -348,55 +399,68 @@ class CPECertificateService:
             )
         else:
             query = (
-                select(CPECertificate)
+                select(CPECertificate.id, CPECertificate.certificate_number, CPECertificate.status)
                 .where(
                     CPECertificate.event_id == event_id,
                     CPECertificate.status == CertificateStatus.ISSUED.value,
                     CPECertificate.pdf_storage_key.is_(None),
                 )
             )
-
-        result = await self.session.execute(query)
-        certs = result.scalars().all()
+        # Plain tuples, not ORM objects: a rollback expires loaded objects.
+        targets = (await self.session.execute(query.order_by(CPECertificate.id))).all()
 
         regenerated = []
         failed = []
         skipped_revoked = []
 
-        for cert in certs:
-            if cert.status == CertificateStatus.REVOKED.value:
-                skipped_revoked.append({
-                    "certificate_id": cert.id,
-                    "certificate_number": cert.certificate_number,
-                })
-                continue
+        def counts() -> dict:
+            return {
+                "regenerated": len(regenerated),
+                "skipped_revoked": len(skipped_revoked),
+                "failed": len(failed),
+            }
 
-            try:
-                user = await self.session.get(User, cert.user_id)
-                event = await self.session.get(Event, cert.event_id)
+        total = len(targets)
+        started = time.monotonic()
+        logger.info(f"CPE bulk regenerate: start event={event_id} certificates={total} {memory_note()}")
 
-                pdf_storage_key = await self._generate_and_upload_pdf(cert, user, event)
-                cert.pdf_storage_key = pdf_storage_key
-                cert.pdf_generated_at = datetime.now(timezone.utc)
-                await self.session.flush()
+        for done, (cert_id, number, status) in enumerate(targets, start=1):
+            if done > 1 and (done - 1) % BULK_PROGRESS_EVERY == 0:
+                logger.info(
+                    f"CPE bulk regenerate: {done - 1}/{total} "
+                    f"({time.monotonic() - started:.0f}s) {memory_note()}"
+                )
+            if status == CertificateStatus.REVOKED.value:
+                skipped_revoked.append({"certificate_id": cert_id, "certificate_number": number})
+            else:
+                try:
+                    cert = await self.session.get(CPECertificate, cert_id)
+                    user = await self.session.get(User, cert.user_id)
+                    event = await self.session.get(Event, cert.event_id)
 
-                regenerated.append({
-                    "certificate_id": cert.id,
-                    "certificate_number": cert.certificate_number,
-                })
-                logger.info(f"Regenerated PDF for {cert.certificate_number}")
-            except Exception as e:
-                logger.error(f"Failed to regenerate PDF for {cert.certificate_number}: {e}")
-                failed.append({
-                    "certificate_id": cert.id,
-                    "certificate_number": cert.certificate_number,
-                    "error": str(e),
-                })
+                    pdf_storage_key = await self._generate_and_upload_pdf(cert, user, event)
+                    cert.pdf_storage_key = pdf_storage_key
+                    cert.pdf_generated_at = datetime.now(timezone.utc)
+                    await self.session.commit()
 
+                    regenerated.append({"certificate_id": cert_id, "certificate_number": number})
+                    logger.info(f"Regenerated PDF for {number}")
+                except Exception as e:
+                    logger.error(f"Failed to regenerate PDF for {number}: {e}")
+                    await self.session.rollback()
+                    failed.append({"certificate_id": cert_id, "certificate_number": number, "error": str(e)[:500]})
+
+            await _report(progress, done, total, counts(), failed)
+
+        logger.info(
+            f"CPE bulk regenerate: done event={event_id} regenerated={len(regenerated)} "
+            f"failed={len(failed)} ({time.monotonic() - started:.0f}s) {memory_note()}"
+        )
         return {
             "regenerated": regenerated,
             "failed": failed,
             "skipped_revoked": skipped_revoked,
+            "counts": counts(),
         }
 
     async def get_certificates_for_event(
