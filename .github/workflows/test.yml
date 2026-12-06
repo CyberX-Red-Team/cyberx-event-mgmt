@@ -202,10 +202,11 @@ jobs:
           path: cloudflare/vitest-results.xml
           retention-days: 30
 
+  # Runs alongside the unit tests (no "needs"): it has its own database and app
+  # process, so waiting for the unit job only added its ~8 minutes to every run.
   test-integration:
     name: Integration Tests
     runs-on: ubuntu-latest
-    needs: test
 
     services:
       postgres:

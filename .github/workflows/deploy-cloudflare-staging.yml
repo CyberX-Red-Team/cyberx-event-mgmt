@@ -3,7 +3,7 @@ name: Deploy to Cloudflare (staging)
 # Runs on every push to staging (merged PRs) and on demand. Replaces the Render
 # staging deploy (deploy-staging.yml, removed).
 #
-# Order: tests -> migrations (PlanetScale, migration role) -> Workers + container
+# Order: tests (or the merged PR's passing result, see reuse-check) -> migrations (PlanetScale, migration role) -> Workers + container
 # image -> smoke test through the edge Worker (/health shows the new commit, then
 # /health/ready proves the database is reachable). Migrations run BEFORE the
 # new code (expand/contract: every migration must work with the old code).
@@ -31,13 +31,74 @@ permissions:
   contents: read
 
 jobs:
+  # Skip re-running the tests when this commit's files are exactly those of a
+  # merged PR head whose "Run Tests" run passed: same tree = same code. That's
+  # the case whenever the PR branch was up to date with staging. Otherwise (staging
+  # moved under the PR, a manual run, no PR found) the full suite runs as before.
+  reuse-check:
+    name: Reuse PR test results?
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      reuse: ${{ steps.check.outputs.reuse }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compare with the merged PR head
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          reuse=false
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            # The PR this push merged (GitHub links merge commits to their PR).
+            # Any API error, or anything that isn't a full commit SHA, means "run the tests".
+            pr=""; head=""
+            if found=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" \
+                --jq '[.[] | select(.merged_at != null and .base.ref == "staging")][0] | "\(.number) \(.head.sha)"' 2>/dev/null); then
+              read -r pr head <<< "$found"
+            fi
+            if [[ "$pr" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then
+              git fetch --quiet origin "$head" || true
+              tree_now=$(git rev-parse "$SHA^{tree}")
+              tree_pr=$(git rev-parse --verify --quiet "$head^{tree}" || echo none)
+              passed=$(gh run list --workflow test.yml --commit "$head" --event pull_request \
+                --json conclusion --jq '[.[] | select(.conclusion == "success")] | length' 2>/dev/null || echo 0)
+              echo "PR #$pr head ${head:0:7}: tree ${tree_pr:0:7} vs ${tree_now:0:7}; passing Run Tests runs: $passed"
+              if [ "$tree_now" = "$tree_pr" ] && [ "${passed:-0}" -gt 0 ]; then
+                reuse=true
+              fi
+            fi
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+          if [ "$reuse" = true ]; then
+            echo "::notice::Same files as PR #$pr, whose tests passed: not re-running them"
+          else
+            echo "::notice::Running the full test suite"
+          fi
+
   test:
     name: Run Tests
+    needs: [reuse-check]
+    if: needs.reuse-check.outputs.reuse != 'true'
     uses: ./.github/workflows/test.yml
 
   deploy:
     name: Migrate, deploy, smoke test
-    needs: [test]
+    needs: [reuse-check, test]
+    # Deploy when the tests passed here, or were skipped because the PR's identical
+    # code already passed them. Never after a failure or cancellation.
+    if: >-
+      !cancelled() && needs.reuse-check.result == 'success' &&
+      (needs.test.result == 'success' ||
+       (needs.test.result == 'skipped' && needs.reuse-check.outputs.reuse == 'true'))
     runs-on: ubuntu-latest
     environment:
       name: cloudflare-staging
