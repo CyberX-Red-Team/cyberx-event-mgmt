@@ -216,7 +216,6 @@ class Settings(BaseSettings):
     KEYCLOAK_WEBHOOK_DEBUG: bool = False  # Log raw webhook payloads for debugging
 
     # Discord Integration (optional - for per-event invite links)
-    DISCORD_BOT_TOKEN: str = ""  # Bot token for Discord API
     DISCORD_INVITE_ENABLED: bool = False  # Master toggle
     BOT_API_KEY: str = ""  # Shared secret for external bot API access
 

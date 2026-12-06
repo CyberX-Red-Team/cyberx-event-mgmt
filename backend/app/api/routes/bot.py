@@ -5,7 +5,8 @@ import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -452,6 +453,8 @@ async def list_pending_invite_revocations(
       - event.is_archived = True, or the participation is suspended
       - EventParticipation.discord_invite_code IS NOT NULL
       - EventParticipation.discord_verified_at IS NULL (never used)
+    plus codes an admin reset replaced (discord_invite_replaced_code) that the
+    bot has not revoked yet, on any event.
 
     The bot polls this, calls Discord's DELETE /invites/{code}, then POSTs
     back to /api/bot/invites/{code}/revoked so the platform can null the
@@ -472,7 +475,7 @@ async def list_pending_invite_revocations(
         .order_by(Event.year.desc(), EventParticipation.id)
     )
 
-    return [
+    pending = [
         PendingInviteRevocation(
             event_id=event.id,
             event_year=event.year,
@@ -482,6 +485,28 @@ async def list_pending_invite_revocations(
         )
         for participation, event in result.all()
     ]
+
+    # Codes replaced by an admin reset, on any event, until the bot revokes them.
+    replaced = await db.execute(
+        select(EventParticipation, Event)
+        .join(Event, Event.id == EventParticipation.event_id)
+        .where(
+            EventParticipation.discord_invite_replaced_code.is_not(None),
+            EventParticipation.discord_invite_replaced_revoked_at.is_(None),
+        )
+        .order_by(Event.year.desc(), EventParticipation.id)
+    )
+    pending += [
+        PendingInviteRevocation(
+            event_id=event.id,
+            event_year=event.year,
+            participation_id=participation.id,
+            invite_code=participation.discord_invite_replaced_code,
+            generated_at=None,
+        )
+        for participation, event in replaced.all()
+    ]
+    return pending
 
 
 @router.post(
@@ -504,14 +529,26 @@ async def mark_invite_revoked(
     )
     participation = result.scalar_one_or_none()
 
-    if not participation:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No participation found with that invite code",
+    if participation:
+        participation.discord_invite_code = None
+    else:
+        # A code replaced by an admin reset: keep it (so a late /created report of
+        # it is still refused) and record that it is revoked.
+        result = await db.execute(
+            select(EventParticipation).where(
+                EventParticipation.discord_invite_replaced_code == invite_code
+            )
         )
+        participation = result.scalars().first()
+        if not participation:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No participation found with that invite code",
+            )
+        if participation.discord_invite_replaced_revoked_at is None:
+            participation.discord_invite_replaced_revoked_at = datetime.now(timezone.utc)
 
     event_id = participation.event_id
-    participation.discord_invite_code = None
     await db.commit()
 
     from app.services.audit_service import AuditService
@@ -530,6 +567,159 @@ async def mark_invite_revoked(
         nulled=True,
         message=f"Invite code {invite_code} marked revoked; DB reference cleared.",
     )
+
+
+# ─── Invite creation (Cipherbot creates every invite) ────────────────
+
+class PendingInviteCreation(BaseModel):
+    participation_id: int
+    event_id: int
+    event_year: int
+    channel_id: str
+    requested_at: datetime
+
+
+class InviteCreatedRequest(BaseModel):
+    participation_id: int
+    invite_code: str = Field(min_length=1, max_length=50)
+    channel_id: str = Field(min_length=1, max_length=50)
+
+
+class InviteCreatedResponse(BaseModel):
+    stored: bool
+
+
+PENDING_CREATION_LIMIT = 100
+
+
+def _eligible_for_invite():
+    """Conditions under which a participation may be given a new invite."""
+    return (
+        EventParticipation.discord_invite_requested_at.is_not(None),
+        EventParticipation.discord_invite_code.is_(None),
+        EventParticipation.suspended_at.is_(None),
+        Event.is_archived == False,  # noqa: E712
+        Event.discord_channel_id.is_not(None),
+    )
+
+
+@router.get(
+    "/invites/pending-creation",
+    response_model=list[PendingInviteCreation],
+)
+async def list_pending_invite_creations(
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """Participations that need a Discord invite, oldest request first (max 100).
+
+    The bot creates each invite ({"max_uses": 1, "unique": true, "max_age": 0})
+    and reports it to POST /api/bot/invites/created.
+    """
+    _check_scope(api_key, "bot.manage_invites")
+
+    result = await db.execute(
+        select(EventParticipation, Event)
+        .join(Event, Event.id == EventParticipation.event_id)
+        .where(*_eligible_for_invite())
+        .order_by(EventParticipation.discord_invite_requested_at, EventParticipation.id)
+        .limit(PENDING_CREATION_LIMIT)
+    )
+    return [
+        PendingInviteCreation(
+            participation_id=participation.id,
+            event_id=event.id,
+            event_year=event.year,
+            channel_id=event.discord_channel_id,
+            requested_at=participation.discord_invite_requested_at,
+        )
+        for participation, event in result.all()
+    ]
+
+
+def _not_stored(reason: str, detail: str) -> JSONResponse:
+    # 409 tells the bot to delete the invite it made: only ever sent when the
+    # code was NOT stored.
+    return JSONResponse(status_code=status.HTTP_409_CONFLICT, content={"detail": detail, "reason": reason})
+
+
+@router.post(
+    "/invites/created",
+    response_model=InviteCreatedResponse,
+    responses={409: {"description": "Not stored; the bot deletes the invite"},
+               404: {"description": "Unknown participation; the bot deletes the invite"}},
+)
+async def mark_invite_created(
+    body: InviteCreatedRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """Bot callback: it created a Discord invite for this participation.
+
+    The bot retries the same report until it gets a definite answer, possibly
+    hours later, so:
+      - the code this participation already stores → 200, whatever has changed
+        since (revocation of an invite that is no longer wanted is the
+        pending-revocation flow's job);
+      - 409 / 404 only when the code is not stored (the bot then deletes it);
+      - 200 only after the commit.
+    """
+    _check_scope(api_key, "bot.manage_invites")
+
+    result = await db.execute(
+        select(EventParticipation, Event)
+        .join(Event, Event.id == EventParticipation.event_id)
+        .where(EventParticipation.id == body.participation_id)
+        .with_for_update(of=EventParticipation)  # serialize concurrent retries
+    )
+    row = result.first()
+    if row is None:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown participation")
+    participation, event = row
+
+    if participation.discord_invite_code == body.invite_code:
+        await db.rollback()
+        return InviteCreatedResponse(stored=True)  # retry of a report already stored
+
+    reason = None
+    if participation.discord_invite_code is not None:
+        reason, detail = "already_has_invite", "This participation already has a different invite"
+    elif body.invite_code == participation.discord_invite_replaced_code:
+        reason, detail = "no_longer_eligible", "This invite was replaced by an admin reset"
+    elif (
+        participation.discord_invite_requested_at is None
+        or participation.suspended_at is not None
+        or event.is_archived
+        or not event.discord_channel_id
+    ):
+        reason, detail = "no_longer_eligible", "This participation no longer needs an invite"
+    elif body.channel_id != event.discord_channel_id:
+        reason, detail = "no_longer_eligible", "The event's Discord channel has changed"
+    if reason:
+        await db.rollback()
+        return _not_stored(reason, detail)
+
+    now = datetime.now(timezone.utc)
+    participation.discord_invite_code = body.invite_code
+    participation.discord_invite_generated_at = now
+    participation.discord_invite_used_at = None
+    participation.discord_invite_requested_at = None
+
+    from app.models.audit_log import AuditLog
+    actor_name = api_key.name if api_key else "env-fallback"
+    # Same transaction as the code, so a 200 means both were written.
+    db.add(AuditLog(
+        action="DISCORD_INVITE_CREATED",
+        resource_type="INVITE",
+        resource_id=participation.id,
+        details={"participation_id": participation.id, "event_id": event.id, "invite_code": body.invite_code},
+        ip_address=request.client.host if request.client else None,
+        user_agent=f"bot:{actor_name}",
+    ))
+    await db.commit()  # a failure here raises → 500, nothing stored, the bot retries
+    return InviteCreatedResponse(stored=True)
 
 
 # ─── Verified-role reconciliation roster ─────────────────────────────

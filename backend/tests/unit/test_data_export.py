@@ -156,7 +156,7 @@ async def test_summary_html_escapes_and_has_no_external_assets(db_session):
 SECRET_COLUMNS = {
     "password_hash", "pandas_password", "password_phonetic", "password_reset_token", "confirmation_code",
     "session_token", "private_key", "preshared_key", "ssh_private_key", "ssh_key_passphrase",
-    "agent_token_hash", "vpn_config_token", "encrypted_password", "discord_invite_code", "custom_vars",
+    "agent_token_hash", "vpn_config_token", "encrypted_password", "discord_invite_code", "discord_invite_replaced_code", "custom_vars",
     "payload", "permission_overrides", "sponsor_email", "guardian_email_pending", "cert_bundle_r2_key",
     "private_key_r2_key", "r2_key", "pdf_storage_key", "notes", "issued_by_name", "revoked_by_name",
     "user_email",

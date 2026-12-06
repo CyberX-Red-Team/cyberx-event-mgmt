@@ -486,3 +486,51 @@ async def test_consent_activates_minor_who_has_a_role(client, db_session, active
     assert resp.status_code == 200, resp.text
     m = await _reload(db_session, User, minor.id)
     assert m.pandas_username and m.password_hash
+
+
+# ------------------------------------------------------------ Discord invite on resume
+
+async def _suspended_minor_with_invite(client, db, event, invitee_role, monkeypatch, *, verified):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "DISCORD_INVITE_ENABLED", True)
+    event.discord_channel_id = "1234567890"
+    await db.commit()
+    guardian = await guardian_for(db, event)
+    minor = await make_user(db, "kid@example.org", "Kim", "Kid", confirmation_code="code-kid",
+                            role_id=invitee_role.id)
+    db.add(EventParticipation(user_id=minor.id, event_id=event.id, status="invited"))
+    await db.commit()
+    await accept_as_minor(client, minor)
+    await login(client, guardian.email)
+    assert (await consent(client, minor.id)).status_code == 200
+    ep = (await db.execute(select(EventParticipation).where(EventParticipation.user_id == minor.id))).scalar_one()
+    assert ep.discord_invite_requested_at is not None  # activation asked for an invite
+    # Cipherbot created it; the participant may have verified with it.
+    ep.discord_invite_code, ep.discord_invite_requested_at = "kid-invite", None
+    ep.discord_verified_at = datetime.now(timezone.utc) if verified else None
+    await db.commit()
+    assert (await client.post(f"/api/guardian/minors/{minor.id}/withdraw")).status_code == 200
+    return minor
+
+
+async def test_resume_requests_a_new_invite_when_the_unverified_one_was_revoked(
+        client, db_session, active_event, invitee_role, workflow_calls, monkeypatch):
+    minor = await _suspended_minor_with_invite(client, db_session, active_event, invitee_role, monkeypatch,
+                                               verified=False)
+    ep = (await db_session.execute(select(EventParticipation).where(EventParticipation.user_id == minor.id))).scalar_one()
+    ep.discord_invite_code = None  # the bot revoked it via pending-revocation
+    await db_session.commit()
+
+    assert (await consent(client, minor.id)).status_code == 200
+    ep = await _reload(db_session, EventParticipation, ep.id)
+    assert ep.suspended_at is None and ep.discord_invite_requested_at is not None
+
+
+async def test_resume_leaves_a_verified_participant_alone(
+        client, db_session, active_event, invitee_role, workflow_calls, monkeypatch):
+    minor = await _suspended_minor_with_invite(client, db_session, active_event, invitee_role, monkeypatch,
+                                               verified=True)
+    assert (await consent(client, minor.id)).status_code == 200
+    ep = (await db_session.execute(select(EventParticipation).where(EventParticipation.user_id == minor.id))).scalar_one()
+    assert ep.suspended_at is None
+    assert ep.discord_invite_requested_at is None and ep.discord_invite_code == "kid-invite"
