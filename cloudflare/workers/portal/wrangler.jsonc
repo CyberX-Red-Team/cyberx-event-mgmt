@@ -77,7 +77,12 @@
         // ORG_ADDRESS (sender\'s postal address for email footers, CAN-SPAM / CASL) is a secret,
         // kept out of this public repo: wrangler secret put ORG_ADDRESS --env <env>
         "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",
-        "SENDGRID_SANDBOX_MODE": "true",
+        // Email via Amazon SES (keys: wrangler secret put AWS_SES_ACCESS_KEY_ID / AWS_SES_SECRET_ACCESS_KEY).
+        // Real sends: the staging IAM user may only send from hello@ to the SES simulator,
+        // @cyberxredteam.org and a short allowlist, so other recipients fail with AccessDenied.
+        // Rolling back to SendGrid: EMAIL_PROVIDER "sendgrid" AND SENDGRID_SANDBOX_MODE "true".
+        "EMAIL_PROVIDER": "ses", "AWS_SES_CONFIGURATION_SET": "cyberx-staging",
+        "SENDGRID_SANDBOX_MODE": "false",
         // TEST PHASE (Render staging shares this database and runs the jobs):
         // "external" with the cron Worker off means this portal runs no periodic jobs.
         "SCHEDULER_MODE": "external",
