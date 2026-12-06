@@ -179,6 +179,11 @@ class EventParticipation(Base):
     discord_invite_generated_at = Column(TIMESTAMP(timezone=True), nullable=True)
     discord_invite_used_at = Column(TIMESTAMP(timezone=True), nullable=True)
     discord_verified_at = Column(TIMESTAMP(timezone=True), nullable=True)  # When bot !verify succeeded
+    # Cipherbot creates invites: set when one is wanted, cleared when the bot reports it.
+    discord_invite_requested_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    # Code replaced by an admin reset: listed for the bot to revoke, and refused if reported again.
+    discord_invite_replaced_code = Column(String(50), nullable=True)
+    discord_invite_replaced_revoked_at = Column(TIMESTAMP(timezone=True), nullable=True)
 
     # When event access was set up (credentials, Keycloak sync, Discord invite).
     # Adults are activated on accepting; a minor only once guardian consent is recorded.

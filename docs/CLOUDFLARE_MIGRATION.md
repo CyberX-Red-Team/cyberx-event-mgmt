@@ -169,6 +169,7 @@ Design choices worth calling out:
 | In-app login limiter only | Plus Workers Rate Limiting at the edge (10/min per IP+path; GA, approximate, per Cloudflare location) | edge |
 | Render "service unavailable" page | Maintenance page when the container is unreachable or `MAINTENANCE_MODE=true` | `edge/src/maintenance.ts` |
 | `POST /api/webhooks/sendgrid` (per-event commits, 200 on error) | Webhooks Worker → Queue → consumer, one transaction per message, retries + DLQ | `workers/webhooks`, `workers/queue-consumer` |
+| Amazon SES events (new) | SNS HTTPS subscription → `POST /api/webhooks/ses` on the webhooks Worker (SNS signature v2, topic allowlist) → Queue (`kind: "ses"`, already in the SendGrid event shape) → same ingest | `packages/shared/src/ses.ts`, `workers/webhooks` |
 | `POST /api/webhooks/keycloak` | Webhooks Worker → Queue → consumer → `/api/internal/webhooks/keycloak` | same |
 | APScheduler (2 schedulers) | Cron Trigger every minute → DO lease lock → `/api/internal/jobs/{name}`; `SCHEDULER_MODE=external` | `workers/cron`, `app/api/routes/internal.py` |
 | Gotenberg `pserv` (scaled/suspended via Render API) | Gotenberg container that sleeps when idle **(Phase 3)** | `app/services/sidecar_manager.py` (`CloudflareSidecarManager` stub) |

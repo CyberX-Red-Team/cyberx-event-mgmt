@@ -1640,7 +1640,7 @@ window.resetDiscordInvite = async function() {
     const userId = document.getElementById('userId').value;
     if (!userId) return;
 
-    if (!confirm("Reset this user's Discord invite? This will unlink their current Discord account and generate a new invite link.")) return;
+    if (!confirm("Reset this user's Discord invite? This will unlink their current Discord account. The Discord bot revokes the old invite and creates a new one within a few minutes.")) return;
 
     try {
         const response = await csrfFetch(`/api/admin/participants/${userId}/regenerate-discord-invite`, {

@@ -1,4 +1,4 @@
-"""Email service for SendGrid integration."""
+"""Email service: templates, rendering, and sending (SendGrid or Amazon SES)."""
 import json
 import logging
 import string
@@ -13,6 +13,9 @@ from app.models.user import User
 from app.models.audit_log import EmailEvent
 from app.models.email_template import EmailTemplate
 from app.config import get_settings
+from app.services.email_delivery import (
+    OutgoingAttachment, OutgoingEmail, SesSender, email_sandbox_enabled, unsubscribe_headers,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -22,14 +25,14 @@ settings = get_settings()
 def _log_sandboxed_reset_link(user, template_name: str, custom_vars) -> None:
     """Staging aid: log password-reset links when emails can't be delivered.
 
-    Staging runs SendGrid in sandbox mode, so reset emails never arrive; this
+    Staging runs email in sandbox mode, so reset emails never arrive; this
     puts the link in the service log so reset flows can still be exercised.
     Requires BOTH sandbox mode and a non-production environment, so it can
     never fire in production. The stored copy of the link is redacted once the
     email finishes; this log line is the intended way to retrieve it.
     """
     current = get_settings()
-    if not current.SENDGRID_SANDBOX_MODE or current.ENVIRONMENT == "production":
+    if not email_sandbox_enabled(current) or current.ENVIRONMENT == "production":
         return
     reset_url = (custom_vars or {}).get("reset_url")
     if reset_url:
@@ -161,8 +164,48 @@ def add_one_click_unsubscribe(message: Mail, withdraw_url: Optional[str]) -> Non
     carry a consent-withdrawal link). The mail client POSTs to the URL itself."""
     if not withdraw_url:
         return
-    message.add_header(Header("List-Unsubscribe", f"<{withdraw_url}>"))
-    message.add_header(Header("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"))
+    for name, value in unsubscribe_headers(withdraw_url):
+        message.add_header(Header(name, value))
+
+
+def message_tags(template_name: Optional[str] = None) -> Dict[str, str]:
+    """env (and template) tags: SendGrid custom args / SES message tags."""
+    tags = {SENDGRID_ENV_ARG: settings.ENVIRONMENT or "development"}
+    if template_name:
+        tags[SENDGRID_TEMPLATE_ARG] = template_name[:100]
+    return tags
+
+
+def to_sendgrid_mail(email: OutgoingEmail) -> Mail:
+    """The SendGrid Mail for a provider-neutral message."""
+    sender = Email(email.from_email, email.from_name)
+    recipient = To(email.to_email, email.to_name)
+    if email.sendgrid_template_id:
+        message = Mail(from_email=sender, to_emails=recipient)
+        message.template_id = email.sendgrid_template_id
+        message.dynamic_template_data = email.template_data or {}
+    else:
+        message = Mail(
+            from_email=sender,
+            to_emails=recipient,
+            subject=email.subject,
+            html_content=Content("text/html", email.html or ""),
+            plain_text_content=Content("text/plain", email.text or ""),
+        )
+    add_one_click_unsubscribe(message, email.unsubscribe_url)
+    if email.sandbox:
+        message.mail_settings = MailSettings()
+        message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
+    import base64
+    for att in email.attachments:
+        message.add_attachment(Attachment(
+            FileContent(base64.b64encode(att.content).decode()),
+            FileName(att.filename),
+            FileType(att.mimetype),
+            Disposition("attachment"),
+        ))
+    tag_environment(message, email.tags.get(SENDGRID_TEMPLATE_ARG))
+    return message
 
 
 def append_privacy_footer(html: str, text: str, vars: Dict[str, Any]) -> Tuple[str, str]:
@@ -377,13 +420,25 @@ async def queue_invitation_email_for_user(
 
 
 class EmailService:
-    """Service for sending emails via SendGrid."""
+    """Sends email through SendGrid or Amazon SES (settings.EMAIL_PROVIDER)."""
 
     def __init__(self, session: AsyncSession):
         """Initialize email service."""
         self.session = session
         self.client = SendGridAPIClient(settings.SENDGRID_API_KEY)
         self.from_email = Email(settings.SENDGRID_FROM_EMAIL, settings.SENDGRID_FROM_NAME)
+
+    @property
+    def provider(self) -> str:
+        return get_settings().EMAIL_PROVIDER
+
+    async def _deliver(self, email: OutgoingEmail) -> Optional[str]:
+        """Hand one message to the configured provider; returns its message id.
+        Raises on failure (callers log the failed attempt)."""
+        if self.provider == "ses":
+            return await SesSender(get_settings()).send(email)
+        response = self.client.send(to_sendgrid_mail(email))
+        return response.headers.get("X-Message-Id") if response.headers else None
 
     @staticmethod
     def _get_role_info(user) -> Tuple[str, str]:
@@ -667,32 +722,13 @@ class EmailService:
             data.update(filtered)
         return data
 
-    def _create_sendgrid_dynamic_template_message(
+    def _dynamic_template_data(
         self,
         template: EmailTemplate,
         user: User,
-        recipient_email: str,
-        recipient_name: str,
         custom_vars: Optional[Dict[str, Any]] = None,
-        from_email_override: Optional[Email] = None
-    ) -> Mail:
-        """
-        Create a SendGrid Mail object using dynamic templates.
-
-        This sends template variables to SendGrid's API and lets SendGrid
-        handle the template rendering.
-
-        Args:
-            template: EmailTemplate with sendgrid_template_id set
-            user: User to send to
-            recipient_email: Recipient email address
-            recipient_name: Recipient name
-            custom_vars: Custom template variables to pass to SendGrid
-            from_email_override: Optional sender address override
-
-        Returns:
-            Mail object configured for SendGrid dynamic template
-        """
+    ) -> Dict[str, Any]:
+        """Variables for a SendGrid dynamic template (SendGrid renders it)."""
         dynamic_template_data = self._template_vars(user, custom_vars)
 
         # Log password presence for debugging (never log actual value)
@@ -705,18 +741,7 @@ class EmailService:
             has_password,
             bool(custom_vars),
         )
-
-        # Create message with dynamic template
-        message = Mail(
-            from_email=from_email_override or self.from_email,
-            to_emails=To(recipient_email, recipient_name)
-        )
-
-        # Set the dynamic template ID and data
-        message.template_id = template.sendgrid_template_id
-        message.dynamic_template_data = dynamic_template_data
-
-        return message
+        return dynamic_template_data
 
     async def preview_template(
         self,
@@ -868,12 +893,11 @@ class EmailService:
             custom_vars = send_vars if send_vars else None
 
             # Resolve sender address (workflow override → env default)
-            from_email = self.from_email
+            from_address = settings.SENDGRID_FROM_EMAIL
+            from_name = settings.SENDGRID_FROM_NAME
             if override_from_email or override_from_name:
-                from_email = Email(
-                    override_from_email or settings.SENDGRID_FROM_EMAIL,
-                    override_from_name or settings.SENDGRID_FROM_NAME
-                )
+                from_address = override_from_email or settings.SENDGRID_FROM_EMAIL
+                from_name = override_from_name or settings.SENDGRID_FROM_NAME
                 logger.info(
                     f"Using sender override: {override_from_email or settings.SENDGRID_FROM_EMAIL} "
                     f"<{override_from_name or settings.SENDGRID_FROM_NAME}>"
@@ -889,18 +913,26 @@ class EmailService:
                 recipient_email = settings.TEST_EMAIL_OVERRIDE
                 recipient_name = f"TEST: {recipient_name}"
 
+            unsubscribe_url = (
+                (custom_vars or {}).get("future_contact_withdraw_url")
+                or (custom_vars or {}).get("survey_opt_out_url")
+            )
+            email = OutgoingEmail(
+                from_email=from_address,
+                from_name=from_name,
+                to_email=recipient_email,
+                to_name=recipient_name,
+                unsubscribe_url=unsubscribe_url,
+                tags=message_tags(template.name),
+                sandbox=email_sandbox_enabled(settings),
+            )
+
             # Check if using SendGrid dynamic template or local rendering
             if template.sendgrid_template_id and getattr(template, "engine", "format") != "jinja":
                 # Use SendGrid dynamic template
                 logger.info(f"Using SendGrid dynamic template: {template.sendgrid_template_id}")
-                message = self._create_sendgrid_dynamic_template_message(
-                    template=template,
-                    user=user,
-                    recipient_email=recipient_email,
-                    recipient_name=recipient_name,
-                    custom_vars=custom_vars,
-                    from_email_override=from_email
-                )
+                email.sendgrid_template_id = template.sendgrid_template_id
+                email.template_data = self._dynamic_template_data(template, user, custom_vars)
                 subject = f"[Dynamic Template: {template.name}]"  # For logging only
             else:
                 # Use local template rendering (legacy)
@@ -922,54 +954,29 @@ class EmailService:
                 if settings.TEST_EMAIL_OVERRIDE:
                     subject = f"[TEST for {original_email}] {subject}"
 
-                # Create message
-                message = Mail(
-                    from_email=from_email,
-                    to_emails=To(recipient_email, recipient_name),
-                    subject=subject,
-                    html_content=Content("text/html", html_content),
-                    plain_text_content=Content("text/plain", text_content)
-                )
+                email.subject = subject
+                email.html = html_content
+                email.text = text_content
 
-            add_one_click_unsubscribe(
-                message,
-                (custom_vars or {}).get("future_contact_withdraw_url") or (custom_vars or {}).get("survey_opt_out_url"),
-            )
-
-            # Enable sandbox mode if configured (emails validated but not delivered)
-            if settings.SENDGRID_SANDBOX_MODE:
-                message.mail_settings = MailSettings()
-                message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
+            if email.sandbox:
                 logger.info(f"Sandbox mode enabled for email to {recipient_email}")
 
             # Add attachment if provided
             if attachment_content and attachment_filename:
-                import base64
-                encoded_content = base64.b64encode(attachment_content.encode()).decode()
-                attachment = Attachment(
-                    FileContent(encoded_content),
-                    FileName(attachment_filename),
-                    FileType("text/plain"),
-                    Disposition("attachment")
+                email.attachments.append(
+                    OutgoingAttachment(attachment_filename, attachment_content.encode(), "text/plain")
                 )
-                message.add_attachment(attachment)
 
             # Send email
             logger.info(
-                f"Sending email: template={template.name}, to={recipient_email}, "
-                f"subject='{subject}', sandbox={settings.SENDGRID_SANDBOX_MODE}"
+                f"Sending email: provider={self.provider}, template={template.name}, "
+                f"to={recipient_email}, subject='{subject}', sandbox={email.sandbox}"
             )
-            tag_environment(message, template.name)
-            response = self.client.send(message)
+            message_id = await self._deliver(email)
             logger.info(
-                f"Email sent successfully: status_code={response.status_code}, "
+                f"Email sent successfully: provider={self.provider}, "
                 f"to={recipient_email}, template={template.name}"
             )
-
-            # Get message ID from headers
-            message_id = None
-            if response.headers:
-                message_id = response.headers.get("X-Message-Id")
 
             # Log the email event
             await self._log_email_event(
@@ -1061,30 +1068,18 @@ class EmailService:
                 recipient_name = f"TEST: {recipient_name}"
                 email_subject = f"[TEST for {original_email}] {subject}"
 
-            # Create message
-            message = Mail(
-                from_email=self.from_email,
-                to_emails=To(recipient_email, recipient_name),
+            message_id = await self._deliver(OutgoingEmail(
+                from_email=settings.SENDGRID_FROM_EMAIL,
+                from_name=settings.SENDGRID_FROM_NAME,
+                to_email=recipient_email,
+                to_name=recipient_name,
                 subject=email_subject,
-                html_content=Content("text/html", html_body),
-                plain_text_content=Content("text/plain", text_body or "")
-            )
-
-            add_one_click_unsubscribe(message, list_unsubscribe_url)
-
-            # Enable sandbox mode if configured
-            if settings.SENDGRID_SANDBOX_MODE:
-                message.mail_settings = MailSettings()
-                message.mail_settings.sandbox_mode = SandBoxMode(enable=True)
-
-            # Send email
-            tag_environment(message, CUSTOM_EMAIL_TEMPLATE)
-            response = self.client.send(message)
-
-            # Get message ID from headers
-            message_id = None
-            if response.headers:
-                message_id = response.headers.get("X-Message-Id")
+                html=html_body,
+                text=text_body or "",
+                unsubscribe_url=list_unsubscribe_url,
+                tags=message_tags(CUSTOM_EMAIL_TEMPLATE),
+                sandbox=email_sandbox_enabled(settings),
+            ))
 
             # Log the email event
             await self._log_email_event(
@@ -1120,7 +1115,7 @@ class EmailService:
         custom_subject: Optional[str] = None
     ) -> Tuple[bool, str, Optional[str], Optional[str]]:
         """
-        Send a test email to verify SendGrid configuration.
+        Send a test email to verify the email provider configuration.
 
         Returns:
             Tuple of (success, message, message_id, template_name)
@@ -1174,7 +1169,7 @@ class EmailService:
 <body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333;">
 <h2>CyberX Email Test</h2>
 <p>This is a test email from the CyberX Event Management System.</p>
-<p>If you received this email, your SendGrid integration is working correctly.</p>
+<p>If you received this email, email delivery is working correctly.</p>
 <hr>
 <p style="color: #666; font-size: 12px;">
 Sent at: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}<br>
@@ -1187,27 +1182,21 @@ From: CyberX Red Team
 
 This is a test email from the CyberX Event Management System.
 
-If you received this email, your SendGrid integration is working correctly.
+If you received this email, email delivery is working correctly.
 
 Sent at: {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}
 From: CyberX Red Team"""
 
-            # Create and send message
-            message = Mail(
-                from_email=self.from_email,
-                to_emails=To(to_email),
+            # Create and send message (a test is a real send, even in sandbox mode)
+            message_id = await self._deliver(OutgoingEmail(
+                from_email=settings.SENDGRID_FROM_EMAIL,
+                from_name=settings.SENDGRID_FROM_NAME,
+                to_email=to_email,
                 subject=subject,
-                html_content=Content("text/html", html_content),
-                plain_text_content=Content("text/plain", text_content)
-            )
-
-            tag_environment(message, TEST_EMAIL_TEMPLATE)
-            response = self.client.send(message)
-
-            # Get message ID from headers
-            message_id = None
-            if response.headers:
-                message_id = response.headers.get("X-Message-Id")
+                html=html_content,
+                text=text_content,
+                tags=message_tags(TEST_EMAIL_TEMPLATE),
+            ))
 
             return True, "Test email sent successfully", message_id, template_name
 

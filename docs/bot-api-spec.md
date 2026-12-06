@@ -256,6 +256,8 @@ These power cleanup after an event is archived. They are polled/called by the bo
 
 Returns unused Discord invites on **archived** events, or on **suspended** participations (for example a participant under 18 whose guardian consent was withdrawn), where `discord_invite_code IS NOT NULL AND discord_verified_at IS NULL`, that the bot should revoke via Discord's `DELETE /invites/{code}`. Used invites are nulled by the platform on archive and never appear here.
 
+It also lists codes an admin **reset** replaced (any event), with `generated_at: null`, until the bot reports them revoked.
+
 #### Response `200 OK`
 
 ```json
@@ -274,7 +276,44 @@ Returns unused Discord invites on **archived** events, or on **suspended** parti
 
 **Scope required:** `bot.manage_invites`
 
-Bot callback after it has revoked the invite on Discord (or confirmed a 404). The platform nulls `EventParticipation.discord_invite_code` and writes a `DISCORD_INVITE_REVOKED` audit row. Returns `404` if no participation holds that code.
+Bot callback after it has revoked the invite on Discord (or confirmed a 404). The platform nulls `EventParticipation.discord_invite_code` and writes a `DISCORD_INVITE_REVOKED` audit row. For a code replaced by an admin reset, the platform records the revocation and keeps the code, so a late `/invites/created` report of it is refused. Returns `404` if no participation holds that code.
+
+## Invite creation endpoints
+
+Cipherbot creates every participant invite; the portal holds no Discord token. Accepting an invitation (with `DISCORD_INVITE_ENABLED`, a `discord_channel_id` on the event and the `discord.view` permission), or an admin reset, sets `discord_invite_requested_at` on the participation.
+
+### GET /api/bot/invites/pending-creation
+
+**Scope required:** `bot.manage_invites`
+
+Participations that need an invite: `discord_invite_requested_at IS NOT NULL`, `discord_invite_code IS NULL`, the event not archived and with a `discord_channel_id`, the participation not suspended. Oldest request first, at most 100 per call.
+
+```json
+[
+  {"participation_id": 812, "event_id": 3, "event_year": 2027, "channel_id": "1234567890", "requested_at": "2027-02-01T18:00:00Z"}
+]
+```
+
+The bot creates the invite with `POST /channels/{channel_id}/invites` and `{"max_uses": 1, "unique": true, "max_age": 0}`.
+
+### POST /api/bot/invites/created
+
+**Scope required:** `bot.manage_invites`
+
+```json
+{"participation_id": 812, "invite_code": "abc123", "channel_id": "1234567890"}
+```
+
+| Status | Meaning | Bot action |
+|--------|---------|------------|
+| `200 {"stored": true}` | Stored (committed before the response). Also returned for a re-sent code the participation already stores, whatever has changed since. | Done |
+| `409 {"detail", "reason": "already_has_invite"}` | The participation stores a different code. Not stored. | Delete the invite |
+| `409 {"detail", "reason": "no_longer_eligible"}` | No longer requested, suspended, event archived or channel changed, or the code was replaced by an admin reset. Not stored. | Delete the invite |
+| `404` | Unknown participation. Not stored. | Delete the invite |
+
+Any other status (401/403/422/5xx) is not a definite answer: the bot keeps the invite and re-sends the same report.
+
+On success the platform sets `discord_invite_code` and `discord_invite_generated_at`, clears `discord_invite_used_at` and the request marker, and writes a `DISCORD_INVITE_CREATED` audit row in the same transaction.
 
 ---
 

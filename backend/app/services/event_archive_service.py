@@ -450,8 +450,19 @@ class EventArchiveService:
                 # Leave populated so the external bot can pick it up via
                 # /api/bot/invites/pending-revocation and revoke via Discord API.
                 queued_for_bot += 1
-        if not dry_run and nulled_used:
+        if not dry_run:
+            # Replaced codes the bot already revoked: no longer needed once archived
+            # (a late report of one is refused anyway: the event is archived).
+            from sqlalchemy import update
             try:
+                await self.session.execute(
+                    update(EventParticipation)
+                    .where(
+                        EventParticipation.event_id == event_id,
+                        EventParticipation.discord_invite_replaced_revoked_at.is_not(None),
+                    )
+                    .values(discord_invite_replaced_code=None, discord_invite_replaced_revoked_at=None)
+                )
                 await self.session.commit()
             except Exception as e:
                 logger.error("Discord invite null commit failed: %s", e)
