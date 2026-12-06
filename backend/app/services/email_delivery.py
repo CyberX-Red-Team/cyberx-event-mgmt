@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.policy import SMTP
-from email.utils import formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -52,6 +52,17 @@ class OutgoingEmail:
 
 def email_sandbox_enabled(settings) -> bool:
     return bool(getattr(settings, "EMAIL_SANDBOX_MODE", False) or getattr(settings, "SENDGRID_SANDBOX_MODE", False))
+
+
+def ses_from_address(email: OutgoingEmail) -> str:
+    """FromEmailAddress for SES: "Name <address>" (RFC 2047-encoded when not ASCII).
+
+    SES rewrites the raw message's From header to FromEmailAddress, so a bare
+    address here drops the display name the MIME From header carries.
+    """
+    if not email.from_name:
+        return email.from_email
+    return formataddr((email.from_name, email.from_email), charset="utf-8")
 
 
 def unsubscribe_headers(url: Optional[str]) -> List[Tuple[str, str]]:
@@ -172,10 +183,11 @@ class SesSender:
             raise SesSendError("SendGrid dynamic templates can't be sent through SES; "
                                "render the template in the portal instead")
         self._check_config()
+        raw = build_mime(email)  # also refuses header injection in the names
         return {
-            "FromEmailAddress": email.from_email,
+            "FromEmailAddress": ses_from_address(email),
             "Destination": {"ToAddresses": [email.to_email]},
-            "Content": {"Raw": {"Data": build_mime(email)}},
+            "Content": {"Raw": {"Data": raw}},
             "ConfigurationSetName": self.settings.AWS_SES_CONFIGURATION_SET,
             "EmailTags": [{"Name": k, "Value": ses_tag_value(v)} for k, v in email.tags.items()],
         }

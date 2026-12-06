@@ -136,10 +136,29 @@ def test_tag_values_are_made_ses_safe():
 
 # -------------------------------------------------------------------- sender
 
+def test_from_address_keeps_the_display_name_encoded_for_ses():
+    from email.header import decode_header, make_header
+    from email.utils import parseaddr
+    from app.services.email_delivery import ses_from_address
+    assert ses_from_address(_email(from_name="")) == "hello@cyberxredteam.org"
+    assert ses_from_address(_email(from_name='CyberX "Red" Team, Inc')) == \
+        '"CyberX \\"Red\\" Team, Inc" <hello@cyberxredteam.org>'
+    encoded = ses_from_address(_email(from_name="Équipe CyberX"))
+    assert encoded.isascii()
+    name, addr = parseaddr(encoded)
+    assert addr == "hello@cyberxredteam.org" and str(make_header(decode_header(name))) == "Équipe CyberX"
+
+
+def test_header_injection_in_the_sender_name_is_refused():
+    with pytest.raises(ValueError):
+        SesSender(_ses_settings()).request(_email(from_name="CyberX\r\nBcc: victim@example.org"))
+
+
 def test_request_always_names_the_configuration_set_and_tags():
     params = SesSender(_ses_settings()).request(_email())
     assert params["ConfigurationSetName"] == "cyberx-staging"
-    assert params["FromEmailAddress"] == "hello@cyberxredteam.org"
+    # SES replaces the raw From header with FromEmailAddress, so it carries the name.
+    assert params["FromEmailAddress"] == "CyberX Red Team <hello@cyberxredteam.org>"
     assert params["Destination"] == {"ToAddresses": ["success@simulator.amazonses.com"]}
     assert params["EmailTags"] == [{"Name": "env", "Value": "staging"}, {"Name": "template", "Value": "invite"}]
     assert _parse(params["Content"]["Raw"]["Data"])["Subject"] == "Your invitation"
