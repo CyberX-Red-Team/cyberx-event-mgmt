@@ -174,7 +174,8 @@ async function ses(request: Request, env: Env, now: number, deps: Deps): Promise
 
   if (msg.Type === "SubscriptionConfirmation") {
     if (!isSnsUrl(msg.SubscribeURL, region)) return json(400, { detail: "Unexpected SubscribeURL" });
-    const resp = await deps.fetch(msg.SubscribeURL!, { redirect: "error" });
+    // "manual": Workers reject redirect "error"; a 3xx is then refused by !resp.ok.
+    const resp = await deps.fetch(msg.SubscribeURL!, { redirect: "manual" });
     if (!resp.ok) {
       log("error", "sns subscription confirmation failed", { status: resp.status });
       return json(502, { detail: "Subscription confirmation failed" });
