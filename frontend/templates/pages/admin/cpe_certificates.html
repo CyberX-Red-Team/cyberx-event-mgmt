@@ -21,9 +21,7 @@
     .status-revoked { color: #dc3545; }
     .pdf-yes { color: #198754; }
     .pdf-no { color: #dc3545; font-weight: bold; }
-    #bulkRegenProgress {
-        display: none;
-    }
+    #cpeJobPanel .progress { height: 1.25rem; }
 </style>
 {% endblock %}
 
@@ -130,6 +128,19 @@
 
     <!-- Tabs (hidden until event selected) -->
     <div id="cpeContent" style="display: none;">
+        <!-- Bulk issue / regenerate job (runs in the background; see cpe_job_service) -->
+        <div id="cpeJobPanel" class="alert mb-3" style="display: none;">
+            <div class="d-flex justify-content-between align-items-start">
+                <div class="fw-semibold" id="cpeJobTitle"></div>
+                <button type="button" class="btn-close" id="cpeJobClose" aria-label="Close" onclick="hideCpeJobPanel()" style="display: none;"></button>
+            </div>
+            <div class="progress my-2" id="cpeJobProgressWrap">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" id="cpeJobBar" role="progressbar" style="width: 0%;"></div>
+            </div>
+            <div class="small" id="cpeJobCounts"></div>
+            <ul class="small mb-0 mt-2" id="cpeJobFailures" style="display: none;"></ul>
+        </div>
+
         <ul class="nav nav-tabs" role="tablist">
             <li class="nav-item">
                 <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#eligibilityTab" type="button">
@@ -205,10 +216,6 @@
                         </div>
                     </div>
                     <div class="card-body">
-                        <div id="bulkRegenProgress" class="alert alert-info">
-                            <div class="spinner-border spinner-border-sm me-2"></div>
-                            <span id="bulkRegenStatus">Starting Gotenberg and regenerating PDFs... This may take a few minutes.</span>
-                        </div>
                         <div id="certsLoading" class="text-center py-4">
                             <div class="spinner-border spinner-border-sm me-2"></div> Loading certificates...
                         </div>
@@ -273,6 +280,7 @@ var eligibilityData = [];
 var certificatesData = [];
 var revokeModal = null;
 var revokeCertId = null;
+var cpeJobTimer = null;   // polling timer for the running bulk job
 
 // =============================================================================
 // Initialization
@@ -352,6 +360,8 @@ function applyArchivedReadOnlyUI(isArchived) {
 function onEventChange() {
     var selector = document.getElementById('eventSelector');
     currentEventId = selector.value ? parseInt(selector.value) : null;
+    stopCpeJobPolling();
+    hideCpeJobPanel();
 
     if (currentEventId) {
         document.getElementById('noEventMessage').style.display = 'none';
@@ -359,6 +369,7 @@ function onEventChange() {
         applyArchivedReadOnlyUI(isCurrentEventArchived());
         loadEligibility();
         loadCertificates();
+        checkLatestCpeJob();
     } else {
         document.getElementById('noEventMessage').style.display = 'block';
         document.getElementById('cpeContent').style.display = 'none';
@@ -466,7 +477,7 @@ function updateEligSelection() {
     var checked = document.querySelectorAll('.elig-check:checked');
     var count = checked.length;
     document.getElementById('eligSelectedCount').textContent = count;
-    document.getElementById('issueSelectedBtn').disabled = count === 0;
+    document.getElementById('issueSelectedBtn').disabled = count === 0 || cpeJobTimer !== null;
 }
 
 function getSelectedUserIds() {
@@ -524,37 +535,160 @@ async function issueAllEligible() {
         showToast('No eligible participants without certificates', 'warning');
         return;
     }
-    if (!confirm('Issue certificates for ' + eligible.length + ' eligible participants?')) return;
+    if (!confirm('Issue certificates for ' + eligible.length + ' eligible participants? This runs in the background; you can leave this page and come back.')) return;
     await bulkIssue(eligible);
 }
 
 async function bulkIssue(userIds) {
     var skipEligibility = document.getElementById('skipEligibilityCheck').checked;
+    await startCpeJob('/api/admin/cpe/issue/bulk', {
+        event_id: currentEventId,
+        user_ids: userIds,
+        skip_eligibility: skipEligibility
+    });
+}
+
+// =============================================================================
+// Bulk jobs (issue / regenerate run in the background; the page polls)
+// =============================================================================
+var CPE_JOB_POLL_MS = 2000;
+
+async function startCpeJob(url, body) {
     try {
-        var response = await csrfFetch('/api/admin/cpe/issue/bulk', {
+        var response = await csrfFetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                event_id: currentEventId,
-                user_ids: userIds,
-                skip_eligibility: skipEligibility
-            })
+            body: JSON.stringify(body)
         });
         var data = await response.json();
-        if (response.ok) {
-            var msg = 'Issued: ' + data.issued_count;
-            if (data.skipped_existing_count) msg += ', Already existed: ' + data.skipped_existing_count;
-            if (data.skipped_ineligible_count) msg += ', Ineligible: ' + data.skipped_ineligible_count;
-            if (data.failed_count) msg += ', Failed: ' + data.failed_count;
-            showToast(msg, data.failed_count ? 'warning' : 'success');
-            loadEligibility();
-            loadCertificates();
+        if (response.status === 202 && data.job) {
+            renderCpeJob(data.job);
+            pollCpeJob(data.job.id);
         } else {
-            showToast(data.detail || 'Bulk issue failed', 'danger');
+            showToast(data.detail || 'Could not start the job', 'danger');
         }
     } catch (error) {
         showToast('Error: ' + error.message, 'danger');
     }
+}
+
+async function checkLatestCpeJob() {
+    var eventId = currentEventId;
+    try {
+        var response = await csrfFetch('/api/admin/cpe/events/' + eventId + '/jobs/latest');
+        if (!response.ok || eventId !== currentEventId) return;
+        var job = (await response.json()).job;
+        // Show a job that is still running (resume polling) or was cut short.
+        if (job && (job.status === 'running' || job.status === 'interrupted')) {
+            renderCpeJob(job);
+            if (job.status === 'running') pollCpeJob(job.id);
+        }
+    } catch (error) {
+        // Non-fatal: the page works without the job panel.
+    }
+}
+
+function pollCpeJob(jobId) {
+    stopCpeJobPolling();
+    setBulkButtonsDisabled(true);
+    var eventId = currentEventId;
+    cpeJobTimer = setInterval(async function() {
+        if (eventId !== currentEventId) { stopCpeJobPolling(); return; }
+        try {
+            var response = await csrfFetch('/api/admin/cpe/jobs/' + jobId);
+            if (!response.ok) return;  // transient: try again next tick
+            var job = (await response.json()).job;
+            renderCpeJob(job);
+            if (job.status !== 'running') {
+                stopCpeJobPolling();
+                showToast(cpeJobSummary(job), job.status === 'succeeded' ? 'success' : 'warning');
+                loadEligibility();
+                loadCertificates();
+            }
+        } catch (error) {
+            // Network blip: keep polling.
+        }
+    }, CPE_JOB_POLL_MS);
+}
+
+function stopCpeJobPolling() {
+    if (cpeJobTimer) clearInterval(cpeJobTimer);
+    cpeJobTimer = null;
+    setBulkButtonsDisabled(false);
+}
+
+function setBulkButtonsDisabled(disabled) {
+    document.querySelectorAll(
+        '#issueSelectedBtn, #eligibilityTab button[onclick="issueAllEligible()"], #certificatesTab button[onclick="bulkRegeneratePdfs()"]'
+    ).forEach(function(el) {
+        if (el.id === 'issueSelectedBtn' && !disabled) {
+            el.disabled = getSelectedUserIds().length === 0;
+        } else {
+            el.disabled = disabled;
+        }
+    });
+}
+
+function hideCpeJobPanel() {
+    document.getElementById('cpeJobPanel').style.display = 'none';
+}
+
+function cpeJobSummary(job) {
+    var c = job.counts || {};
+    var parts = [];
+    if (job.kind === 'issue') {
+        parts.push('Issued: ' + (c.issued || 0));
+        if (c.issued_without_pdf) parts.push('without PDF: ' + c.issued_without_pdf + ' (use Regenerate Missing PDFs)');
+        if (c.skipped_existing) parts.push('Already had one: ' + c.skipped_existing);
+        if (c.skipped_ineligible) parts.push('Ineligible: ' + c.skipped_ineligible);
+    } else {
+        parts.push('Regenerated: ' + (c.regenerated || 0));
+        if (c.skipped_revoked) parts.push('Skipped revoked: ' + c.skipped_revoked);
+    }
+    if (c.failed) parts.push('Failed: ' + c.failed);
+    return parts.join(', ');
+}
+
+function renderCpeJob(job) {
+    var panel = document.getElementById('cpeJobPanel');
+    var what = job.kind === 'issue' ? 'Issuing certificates' : 'Regenerating PDFs';
+    var running = job.status === 'running';
+    var title;
+    var cls;
+    if (running) {
+        title = what + '\u2026 ' + (job.total ? job.done + ' / ' + job.total : 'starting (waking the PDF converter)');
+        cls = 'alert-info';
+    } else if (job.status === 'succeeded') {
+        title = what + ': done';
+        cls = 'alert-success';
+    } else if (job.status === 'partial') {
+        title = what + ': finished with failures';
+        cls = 'alert-warning';
+    } else if (job.status === 'interrupted') {
+        title = what + ' was interrupted (the portal restarted). Everything finished so far is saved; run it again to continue.';
+        cls = 'alert-warning';
+    } else {
+        title = what + ' failed: ' + (job.error || 'unknown error');
+        cls = 'alert-danger';
+    }
+    panel.className = 'alert mb-3 ' + cls;
+    document.getElementById('cpeJobTitle').textContent = title;
+    var pct = job.total ? Math.round(100 * job.done / job.total) : (running ? 0 : 100);
+    var bar = document.getElementById('cpeJobBar');
+    bar.style.width = pct + '%';
+    bar.classList.toggle('progress-bar-animated', running);
+    document.getElementById('cpeJobProgressWrap').style.display = (job.status === 'failed') ? 'none' : '';
+    document.getElementById('cpeJobCounts').textContent = cpeJobSummary(job);
+    var list = document.getElementById('cpeJobFailures');
+    var failures = job.failures || [];
+    list.innerHTML = failures.map(function(f) {
+        var who = f.certificate_number ? f.certificate_number : ('User ' + f.user_id);
+        return '<li>' + escapeHtml(who) + ': ' + escapeHtml(f.error || '') + '</li>';
+    }).join('') + (job.counts && job.counts.failed > failures.length
+        ? '<li>\u2026and ' + (job.counts.failed - failures.length) + ' more (see the portal logs)</li>' : '');
+    list.style.display = failures.length ? '' : 'none';
+    document.getElementById('cpeJobClose').style.display = running ? 'none' : '';
+    panel.style.display = 'block';
 }
 
 // =============================================================================
@@ -682,34 +816,8 @@ async function regeneratePdf(certId) {
 }
 
 async function bulkRegeneratePdfs() {
-    if (!confirm('This will start Gotenberg, regenerate all missing PDFs, then suspend Gotenberg. This may take several minutes. Continue?')) return;
-
-    var progress = document.getElementById('bulkRegenProgress');
-    var status = document.getElementById('bulkRegenStatus');
-    progress.style.display = 'block';
-    status.textContent = 'Starting Gotenberg and regenerating PDFs... This may take a few minutes.';
-
-    try {
-        var response = await csrfFetch('/api/admin/cpe/certificates/regenerate/bulk', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ event_id: currentEventId })
-        });
-        var data = await response.json();
-        if (response.ok) {
-            var msg = 'Regenerated: ' + data.regenerated_count;
-            if (data.failed_count) msg += ', Failed: ' + data.failed_count;
-            if (data.skipped_revoked_count) msg += ', Skipped revoked: ' + data.skipped_revoked_count;
-            showToast(msg, data.failed_count ? 'warning' : 'success');
-            loadCertificates();
-        } else {
-            showToast(data.detail || 'Bulk regeneration failed', 'danger');
-        }
-    } catch (error) {
-        showToast('Error: ' + error.message, 'danger');
-    } finally {
-        progress.style.display = 'none';
-    }
+    if (!confirm('Regenerate all missing PDFs? This runs in the background; you can leave this page and come back.')) return;
+    await startCpeJob('/api/admin/cpe/certificates/regenerate/bulk', { event_id: currentEventId });
 }
 
 // =============================================================================

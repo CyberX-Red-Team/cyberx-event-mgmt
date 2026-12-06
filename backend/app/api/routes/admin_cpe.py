@@ -138,6 +138,13 @@ async def issue_certificate(
 
     await _reject_if_event_archived(db, request_body.event_id)
 
+    from app.services.cpe_job_service import running_job
+    if job := await running_job(db, request_body.event_id):
+        # Two runs at once could both issue a certificate to the same person.
+        raise HTTPException(
+            status_code=409, detail=f"A bulk certificate job is running for this event (job {job.id}); try again when it finishes",
+        )
+
     render = get_sidecar_manager()
     service = CPECertificateService(db)
     audit = AuditService(db)
@@ -190,61 +197,74 @@ async def issue_certificate(
             await render.stop_gotenberg()
 
 
-@router.post("/issue/bulk")
+async def _event_for_bulk_job(db: AsyncSession, event_id: int) -> Event:
+    """404 if the event doesn't exist, 400 if it's archived."""
+    event = await db.get(Event, event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+    await _reject_if_event_archived(db, event_id)
+    return event
+
+
+@router.post("/issue/bulk", status_code=202)
 async def bulk_issue_certificates(
     request_body: BulkIssueRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("cpe.manage")),
 ):
-    """Issue CPE certificates in bulk for multiple users.
+    """Start issuing CPE certificates in bulk, in the background.
 
-    Automatically manages the Gotenberg sidecar (Render or Cloudflare) for PDF generation.
+    Returns 202 with the job; poll GET /jobs/{id} (or /events/{event_id}/jobs/latest)
+    for progress. A run over many people takes minutes, longer than a request
+    may stay open. Running it again after an interruption skips everyone who
+    already has a certificate.
     """
-    from app.services.sidecar_manager import get_sidecar_manager
+    from app.services.cpe_job_service import CPEJobInProgressError, start_issue_job
 
-    await _reject_if_event_archived(db, request_body.event_id)
-
-    render = get_sidecar_manager()
-    service = CPECertificateService(db)
-    audit = AuditService(db)
-
+    await _event_for_bulk_job(db, request_body.event_id)
+    if not request_body.user_ids:
+        raise HTTPException(status_code=400, detail="No participants selected")
     try:
-        if render.enabled:
-            ready = await render.start_gotenberg()
-            if not ready:
-                logger.warning("Gotenberg not ready - certificates will be created without PDFs")
-
-        result = await service.bulk_issue(
-            event_id=request_body.event_id,
-            user_ids=request_body.user_ids,
-            issued_by_user_id=current_user.id,
-            skip_eligibility=request_body.skip_eligibility,
+        job = await start_issue_job(
+            db, request_body.event_id, request_body.user_ids,
+            actor_user_id=current_user.id, skip_eligibility=request_body.skip_eligibility,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
         )
+    except CPEJobInProgressError as e:
+        raise HTTPException(
+            status_code=409, detail=f"A certificate job is already running for this event (job {e.job.id})",
+        )
+    return {"status": "started", "job": job.to_dict()}
 
-        if result["issued"]:
-            await audit.log_bulk_certificate_issue(
-                user_id=current_user.id,
-                event_id=request_body.event_id,
-                count=len(result["issued"]),
-                ip_address=request.client.host if request.client else None,
-            )
 
-        return {
-            "status": "ok",
-            "issued_count": len(result["issued"]),
-            "skipped_ineligible_count": len(result["skipped_ineligible"]),
-            "skipped_existing_count": len(result["skipped_existing"]),
-            "failed_count": len(result["failed"]),
-            **result,
-        }
+@router.get("/jobs/{job_id}")
+async def get_cpe_job(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cpe.manage")),
+):
+    """One bulk issue / regenerate job: status, done/total, counts, failures."""
+    from app.services.cpe_job_service import get_job
 
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    job = await get_job(db, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="CPE job not found")
+    return {"job": job.to_dict()}
 
-    finally:
-        if render.enabled:
-            await render.stop_gotenberg()
+
+@router.get("/events/{event_id}/jobs/latest")
+async def get_latest_cpe_job(
+    event_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cpe.manage")),
+):
+    """The event's most recent bulk job, or null (the page resumes showing a running one)."""
+    from app.services.cpe_job_service import get_latest_job
+
+    job = await get_latest_job(db, event_id)
+    return {"job": job.to_dict() if job else None}
 
 
 @router.get("/certificates/{event_id}")
@@ -433,56 +453,27 @@ async def regenerate_certificate_pdf(
             await render.stop_gotenberg()
 
 
-@router.post("/certificates/regenerate/bulk")
+@router.post("/certificates/regenerate/bulk", status_code=202)
 async def bulk_regenerate_pdfs(
     request_body: BulkRegenerateRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("cpe.manage")),
 ):
-    """
-    Bulk regenerate PDFs for certificates.
-
-    Automatically manages the Gotenberg sidecar (Render or Cloudflare): scales to
-    Standard, resumes, waits for ready, then suspends after.
+    """Start regenerating PDFs in the background (see bulk_issue_certificates).
 
     If certificate_ids is omitted, regenerates all ISSUED certs missing
-    PDFs for the event.
+    PDFs for the event. The job fails if Gotenberg doesn't come up.
     """
-    await _reject_if_event_archived(db, request_body.event_id)
+    from app.services.cpe_job_service import CPEJobInProgressError, start_regenerate_job
 
-    from app.services.sidecar_manager import get_sidecar_manager
-
-    render = get_sidecar_manager()
-    service = CPECertificateService(db)
-
+    await _event_for_bulk_job(db, request_body.event_id)
     try:
-        # Start Gotenberg (scale + resume + wait)
-        if render.enabled:
-            ready = await render.start_gotenberg()
-            if not ready:
-                raise HTTPException(
-                    status_code=503,
-                    detail="Gotenberg service did not become ready in time"
-                )
-
-        result = await service.bulk_regenerate_pdfs(
-            event_id=request_body.event_id,
-            certificate_ids=request_body.certificate_ids,
+        job = await start_regenerate_job(
+            db, request_body.event_id, request_body.certificate_ids, actor_user_id=current_user.id,
         )
-        await db.commit()
+    except CPEJobInProgressError as e:
+        raise HTTPException(
+            status_code=409, detail=f"A certificate job is already running for this event (job {e.job.id})",
+        )
+    return {"status": "started", "job": job.to_dict()}
 
-        return {
-            "status": "ok",
-            "regenerated_count": len(result["regenerated"]),
-            "failed_count": len(result["failed"]),
-            "skipped_revoked_count": len(result["skipped_revoked"]),
-            **result,
-        }
-
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    finally:
-        # Always suspend Gotenberg after bulk operation
-        if render.enabled:
-            await render.stop_gotenberg()
