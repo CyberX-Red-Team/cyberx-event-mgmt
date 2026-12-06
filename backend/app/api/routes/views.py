@@ -30,7 +30,8 @@ templates = Jinja2Templates(directory=str(templates_path))
 templates.env.globals["app_version"] = get_version()
 _settings = get_settings()
 templates.env.globals["app_environment"] = _settings.ENVIRONMENT
-templates.env.globals["sendgrid_sandbox_mode"] = _settings.SENDGRID_SANDBOX_MODE
+from app.services.email_delivery import email_sandbox_enabled  # noqa: E402
+templates.env.globals["sendgrid_sandbox_mode"] = email_sandbox_enabled(_settings)
 templates.env.globals["url_prefix"] = "/admin"
 
 

@@ -68,6 +68,15 @@ class Settings(BaseSettings):
             raise ValueError(f"SIDECAR_PROVIDER must be 'render' or 'cloudflare', got {v!r}")
         return provider
 
+    @field_validator("EMAIL_PROVIDER", mode="before")
+    @classmethod
+    def _check_email_provider(cls, v):
+        # A typo must not silently keep sending through the other provider.
+        provider = str(v).strip().lower()
+        if provider not in ("sendgrid", "ses"):
+            raise ValueError(f"EMAIL_PROVIDER must be 'sendgrid' or 'ses', got {v!r}")
+        return provider
+
     # Application
     ENVIRONMENT: str = "development"  # development, staging, or production
     SECRET_KEY: str = ""  # Required for web service, optional for scripts
@@ -91,6 +100,20 @@ class Settings(BaseSettings):
     SENDGRID_SANDBOX_MODE: bool = False  # Enable to validate emails without sending
     SENDGRID_WEBHOOK_VERIFICATION_KEY: str = ""  # Verification key for webhook signature validation
     TEST_EMAIL_OVERRIDE: str = ""  # If set, all emails go to this address instead
+
+    # Email delivery provider: "sendgrid" (default) or "ses" (Amazon SES v2).
+    # Sender address/name still come from SENDGRID_FROM_EMAIL / SENDGRID_FROM_NAME.
+    EMAIL_PROVIDER: str = "sendgrid"
+    # Validate-but-don't-deliver for any provider (SENDGRID_SANDBOX_MODE also enables it).
+    EMAIL_SANDBOX_MODE: bool = False
+    # Amazon SES (only when EMAIL_PROVIDER=ses). One IAM user per environment,
+    # allowed only ses:SendEmail as the From address through this environment's
+    # configuration set, so every send must name the set.
+    AWS_SES_ACCESS_KEY_ID: str = ""
+    AWS_SES_SECRET_ACCESS_KEY: str = ""
+    AWS_SES_REGION: str = "us-east-2"
+    AWS_SES_CONFIGURATION_SET: str = ""  # cyberx-production / cyberx-staging
+    AWS_SES_MAX_SEND_RATE: float = 10.0  # messages/second; the account allows 14
 
     # PowerDNS (optional - only needed if using PowerDNS integration)
     POWERDNS_API_URL: str = ""

@@ -69,6 +69,20 @@ Both services share the same codebase and config. The **Web** and **Worker** col
 | `SENDGRID_WEBHOOK_VERIFICATION_KEY` | No | Yes | No | `""` | ECDSA public key for verifying SendGrid Event Webhook signatures. Get from SendGrid Dashboard > Settings > Mail Settings > Event Webhook > Signature Verification. |
 | `TEST_EMAIL_OVERRIDE` | No | Yes | Yes | `""` | If set, **all** outbound emails are redirected to this address instead of the actual recipient. Useful for testing with real SendGrid delivery. |
 
+## Email provider (SendGrid or Amazon SES)
+
+`EMAIL_PROVIDER` picks how mail is delivered; everything else (templates, footers, opt-out headers, the `env`/`template` tags, `TEST_EMAIL_OVERRIDE`) is the same for both. The From address and name still come from `SENDGRID_FROM_EMAIL` / `SENDGRID_FROM_NAME`.
+
+| Variable | Required | Web | Worker | Default | Description |
+|----------|----------|-----|--------|---------|-------------|
+| `EMAIL_PROVIDER` | No | Yes | Yes | `sendgrid` | `sendgrid` or `ses`. Anything else fails at startup. Switching back is this one setting. |
+| `EMAIL_SANDBOX_MODE` | No | Yes | Yes | `false` | Validate but don't deliver, for either provider. `SENDGRID_SANDBOX_MODE=true` also turns it on. With SES, the message is built but SES is not called. |
+| `AWS_SES_ACCESS_KEY_ID` | With `ses` | Yes | Yes | `""` | Access key of this environment's send-only IAM user (`cyberx-ses-production` / `cyberx-ses-staging`). Worker secret. |
+| `AWS_SES_SECRET_ACCESS_KEY` | With `ses` | Yes | Yes | `""` | Its secret key. Worker secret. Rotate yearly. |
+| `AWS_SES_REGION` | No | Yes | Yes | `us-east-2` | The project's SES Region. |
+| `AWS_SES_CONFIGURATION_SET` | With `ses` | Yes | Yes | `""` | `cyberx-production` or `cyberx-staging`. Required: the IAM user may only send through its own set, and the set is what publishes bounce/complaint events. Sends are refused without it. |
+| `AWS_SES_MAX_SEND_RATE` | No | Yes | Yes | `10` | Messages per second the portal sends to SES (the account allows 14). Throttled calls are also retried with backoff. |
+
 ---
 
 ## Email Job & Queue
