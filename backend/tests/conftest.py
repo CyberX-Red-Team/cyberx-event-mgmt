@@ -162,10 +162,12 @@ async def client(async_engine, db_session: AsyncSession, test_settings: Settings
     def override_get_settings():
         return test_settings
 
-    # NOTE: there are two distinct get_db callables - app.database.get_db and
-    # app.dependencies.get_db - and routes use both. Overriding only one leaves
-    # the other pointing at the real DATABASE_URL, which is what caused the
-    # "database session isolation issues" that got the integration tests skipped.
+    # app.dependencies.get_db is a re-export of app.database.get_db (#31), so these
+    # two lines set the same key; the second is kept so the fixture stays correct
+    # if someone ever defines a separate get_db again. NOTE: this client shares ONE
+    # session across all requests, unlike production (one session per request).
+    # To test that a route's writes are really saved, use `split_client` in
+    # tests/integration/test_split_sessions.py.
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[dependencies_get_db] = override_get_db
     app.dependency_overrides[get_settings] = override_get_settings

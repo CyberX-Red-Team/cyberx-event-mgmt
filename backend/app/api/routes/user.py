@@ -58,19 +58,21 @@ async def update_theme_preference(
     Returns:
         Updated theme preference
     """
+    # current_user is in `db` (one session per request, #31). Read what the error
+    # path logs up front: a rollback expires every object in the session, and
+    # reloading an expired attribute outside an await fails under asyncio.
+    email = current_user.email
     try:
-        # Merge user into this session (may have been loaded in a different session)
-        user = await db.merge(current_user)
-        user.theme_preference = request.theme
+        current_user.theme_preference = request.theme
         await db.commit()
 
-        logger.info(f"User {current_user.email} updated theme preference to {request.theme}")
+        logger.info(f"User {email} updated theme preference to {request.theme}")
 
-        return ThemePreferenceResponse(theme=user.theme_preference)
+        return ThemePreferenceResponse(theme=request.theme)
 
     except Exception as e:
         await db.rollback()
-        logger.error(f"Error updating theme preference for user {current_user.email}: {e}")
+        logger.error(f"Error updating theme preference for user {email}: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update theme preference"

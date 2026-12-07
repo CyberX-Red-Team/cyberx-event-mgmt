@@ -4,7 +4,7 @@ import secrets
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 from sqlalchemy.orm import selectinload
 
 from app.api.exceptions import not_found, forbidden, bad_request, conflict, server_error
@@ -660,8 +660,13 @@ async def reset_participant_password(
     reset_token = secrets.token_urlsafe(32)
     reset_expires = datetime.now(timezone.utc) + timedelta(minutes=15)
 
-    participant.password_reset_token = reset_token
-    participant.password_reset_expires = reset_expires
+    # Write through the session we commit: participant was loaded by the service, and
+    # setting attributes on it doesn't reach `db` if the two ever differ (#31).
+    await db.execute(
+        update(User)
+        .where(User.id == participant.id)
+        .values(password_reset_token=reset_token, password_reset_expires=reset_expires)
+    )
     await db.commit()
 
     # Trigger PASSWORD_RESET workflow (sends reset link email)

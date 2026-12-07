@@ -6,7 +6,11 @@ from fastapi import Cookie, Depends, HTTPException, status, Header, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import AsyncSessionLocal
+# get_db is re-exported, not redefined. FastAPI caches a dependency by its function
+# object, so two get_db functions gave a request two separate sessions: an object
+# loaded through one (current_user, or a service's object) and changed was lost when
+# the route committed the other (issue #31). One function, one session per request.
+from app.database import get_db  # noqa: F401  (re-exported)
 from app.models.user import User, UserRole
 from app.models.instance import Instance
 from app.services.auth_service import AuthService
@@ -14,20 +18,6 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
-
-
-async def get_db() -> AsyncSession:
-    """
-    Dependency to get database session.
-
-    Yields:
-        Database session
-    """
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-        finally:
-            await session.close()
 
 
 async def get_auth_service(
