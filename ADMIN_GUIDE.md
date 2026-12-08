@@ -1305,6 +1305,7 @@ If a person needs both admin capabilities AND event participation:
 | **Invitation Recipients** | Sponsors only (`role = 'sponsor'`) | Invitees + Sponsors (`role IN ('invitee', 'sponsor')`) |
 | **Admin Users** | Not invited | Not invited |
 | **VPN Requests** | Sponsors only | All confirmed users (invitees + sponsors) |
+| **Instance & Redirector Provisioning** | Sponsors only (instances still get a VPN) | All cleared users, once `vpn_available` is on |
 | **Email Workflows** | Sponsors only | All users (invitees + sponsors) |
 | **Portal Access** | All roles (limited for invitees) | All roles (full access for confirmed users) |
 | **Invitation Count** | ~5-20 (sponsors) | 100-500+ (all invitees + sponsors) |
@@ -1482,18 +1483,22 @@ The `bulk_invite` workflow email typically includes:
 
 **Note**: VPN availability is independent of registration status
 
-`vpn_available` also opens self-service redirector provisioning to everyone. While the event is in test mode, sponsors can provision redirectors before that.
+`vpn_available` also opens self-service instance and redirector provisioning to everyone. While the event is in test mode, sponsors can provision before that, to rehearse templates, cloud-init and VPN auto-assignment. Their instances are **real VMs that cost money** and each holds an `INSTANCE_AUTO_ASSIGN` VPN credential. Delete them before opening the event. You can find them in the audit log: their `INSTANCE_CREATE` / `REDIRECTOR_INSTANCE_PROVISIONED` entries have `test_mode_rehearsal: true`.
 
 #### Instance and Redirector Limits
 
-Set these under **Admin → Settings → Provider Instance Limits**. 0 means unlimited for each one.
+| Limit | Where to set it | Applies to |
+|-------|-----------------|-----------|
+| Max instances per template | **Admin → Instance Templates** (edit a template). Blank or 0 = no template limit. | Live instances from that template, for everyone, admins included. |
+| OpenStack / DigitalOcean Max Instances | **Admin → Settings → Provider Instance Limits**. 0 = unlimited. | Live instances on that provider. Enforced on template provisioning (participant instances and redirectors) for everyone, admins included. |
+| Max Redirectors per User | **Admin → Settings → Provider Instance Limits**. 0 = unlimited. | Live instances a sponsor or participant created from redirector templates. Admins are exempt. |
 
-| Setting | Applies to |
-|---------|-----------|
-| OpenStack / DigitalOcean Max Instances | All live instances on that provider, from every source (admins included) |
-| Max Redirectors per User | Live instances a sponsor or participant has created from redirector templates. Admins are exempt. Deleting an instance frees the slot. |
+- **Which limit wins:** both the template and provider limits are checked, and whichever is hit first refuses (409, with the reason shown to the user).
+- **What counts:** deleted instances don't count. Instances in `ERROR` (the provider call failed) still count until someone deletes them.
+- **Admin creates:** an admin's raw creates on the Instances page (single and bulk) don't use templates, so neither limit applies to them, but they do count toward the provider total.
+- **Defaults:** every limit starts as "no limit". Set them before the event opens.
 
-The per-user redirector limit defaults to 0 (unlimited), so set it before the event opens. See `docs/REDIRECTOR_MANAGEMENT.md` for the full provisioning rules.
+See `docs/REDIRECTOR_MANAGEMENT.md` for the redirector rules.
 
 ---
 

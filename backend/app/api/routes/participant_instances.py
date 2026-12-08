@@ -10,12 +10,16 @@ from sqlalchemy.orm import selectinload
 
 from app.api.utils.clearance import require_cleared
 from app.dependencies import get_db, require_permission
-from app.api.exceptions import not_found, bad_request, forbidden, server_error
+from app.api.exceptions import not_found, bad_request, conflict, forbidden, server_error
 from app.services.audit_service import AuditService
 from app.models.user import User
 from app.models.event import Event
 from app.models.instance import Instance
-from app.services.instance_service import InstanceDeletionError, InstanceService
+from app.services.instance_service import (
+    InstanceDeletionError,
+    InstanceService,
+    ProvisioningRefused,
+)
 from app.services.instance_template_service import InstanceTemplateService
 from app.schemas.instance_template import (
     InstanceTemplateResponse,
@@ -23,6 +27,7 @@ from app.schemas.instance_template import (
 )
 from app.schemas.instance import InstanceResponse, InstanceListResponse
 from app.services.redirector_service import RedirectorService
+from app.utils.provisioning import ProvisioningBusy, is_sponsor, provisioning_open
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/participants", tags=["Participant Portal"])
@@ -58,10 +63,10 @@ async def list_available_templates(
 ):
     """List instance templates available for participant provisioning.
 
-    Requirements:
-    - Event must be active
-    - Event must have vpn_available=True
-    - Template must be active
+    Empty unless there is an active event and provisioning is open for this user:
+    the event's vpn_available is on, or the event is in test mode and the user is
+    a sponsor (the same rule as VPN requests). Only active templates are listed,
+    each with its max_instances and current_instance_count.
     """
     # Get active event
     result = await db.execute(
@@ -72,8 +77,7 @@ async def list_available_templates(
     if not active_event:
         return []
 
-    # Check VPN availability
-    if not active_event.vpn_available:
+    if not provisioning_open(current_user, active_event):
         return []
 
     # List templates for active event
@@ -84,10 +88,13 @@ async def list_available_templates(
         page_size=100,
     )
 
+    counts = await service.get_instance_counts([t.id for t in templates])
+
     # Build responses with computed fields
     items = []
     for template in templates:
         item_dict = InstanceTemplateResponse.model_validate(template).model_dump()
+        item_dict["current_instance_count"] = counts.get(template.id, 0)
 
         if template.cloud_init_template:
             item_dict["cloud_init_template_name"] = template.cloud_init_template.name
@@ -111,38 +118,45 @@ async def provision_instance(
     """Provision a new instance from a template (participant self-service).
 
     Requirements:
-    - Event must be active
-    - Event must have vpn_available=True
-    - Template must be active and under max_instances limit
+    - Minor clearance (require_cleared)
+    - The template is assigned to an event, and that event is active (else 400)
+    - Provisioning is open: vpn_available, or test mode for sponsors (else 403).
+      A test-mode sponsor rehearsal still gets a VPN.
+    - Under the template's max_instances and the provider cap (else 409). The
+      template cap is checked and the instance created under a per-template lock.
     """
     # Get template
     template = await template_service.get_template(data.template_id)
     if not template:
         raise not_found("Template", data.template_id)
 
+    event = template.event
+    if event is None:
+        raise bad_request("Template is not assigned to an event")
+
     # Verify event is active
-    if not template.event.is_active:
+    if not event.is_active:
         raise bad_request("Event is not active")
 
-    # Verify VPN is available
-    if not template.event.vpn_available:
-        raise bad_request("VPN system must be enabled for participant provisioning")
+    if not provisioning_open(current_user, event):
+        raise forbidden(f"Instance provisioning is not available yet for {event.name}")
+    rehearsal = bool(not event.vpn_available and event.test_mode and is_sponsor(current_user))
 
-    # Check if template allows provisioning
-    can_provision, reason = await template_service.check_can_provision(data.template_id)
-    if not can_provision:
-        raise bad_request(reason)
-
-    # Create instance
+    # Check caps and create (under the template lock)
     try:
-        instance = await instance_service.create_from_template(
+        instance = await instance_service.provision_from_template(
             template_id=data.template_id,
             name=data.name,
             assigned_to_user_id=current_user.id,
             created_by_user_id=current_user.id,
             visibility=data.visibility,
             notes=data.notes,
+            test_mode_rehearsal=rehearsal,
         )
+    except ProvisioningRefused as e:
+        raise conflict(str(e))
+    except ProvisioningBusy:
+        raise conflict("Another instance is being created from this template. Try again in a moment.")
     except ValueError as e:
         raise bad_request(str(e))
     except Exception as e:
@@ -158,6 +172,7 @@ async def provision_instance(
             "provider": instance.provider,
             "template_id": data.template_id,
             "source": "participant_self_service",
+            **({"test_mode_rehearsal": True} if rehearsal else {}),
         },
         ip_address=request.client.host if request.client else None,
     )

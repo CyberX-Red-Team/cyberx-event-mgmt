@@ -43,11 +43,13 @@ async def list_templates(
     )
 
     total_pages = (total + page_size - 1) // page_size
+    counts = await service.get_instance_counts([t.id for t in templates])
 
     # Build responses with computed fields
     items = []
     for template in templates:
         item_dict = InstanceTemplateResponse.model_validate(template).model_dump()
+        item_dict["current_instance_count"] = counts.get(template.id, 0)
 
         # Add computed fields
         if template.event:
@@ -91,6 +93,9 @@ async def create_template(
             license_product_id=data.license_product_id,
             event_id=data.event_id,
             created_by_user_id=current_user.id,
+            max_instances=data.max_instances,
+            is_redirector=data.is_redirector,
+            ssh_username=data.ssh_username,
         )
     except ValueError as e:
         raise bad_request(str(e))
@@ -112,7 +117,9 @@ async def get_template(
     if not template:
         raise not_found("Template", template_id)
 
-    return InstanceTemplateResponse.model_validate(template)
+    response = InstanceTemplateResponse.model_validate(template)
+    response.current_instance_count = await service.get_instance_count(template_id)
+    return response
 
 
 @router.patch("/{template_id}", response_model=InstanceTemplateResponse)

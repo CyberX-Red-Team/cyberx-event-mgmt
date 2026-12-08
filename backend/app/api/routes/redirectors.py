@@ -47,13 +47,13 @@ from app.services.redirector_service import (
     StreamSniCollisionError,
     NoBridgePortAvailableError,
 )
-from app.services.instance_service import InstanceService
-from app.services.instance_template_service import InstanceTemplateService
+from app.services.instance_service import InstanceService, ProvisioningRefused
 from app.utils.provisioning import (
     USER_REDIRECTOR_LOCK_NS,
     ProvisioningBusy,
     get_redirector_max_per_user,
     is_admin,
+    is_sponsor,
     provision_lock,
     provisioning_open,
 )
@@ -660,7 +660,8 @@ async def provision_redirector_instance(
     - participants under 18 need guardian clearance (require_cleared);
     - provisioning must be open: the event's VPN is available, or the event is in
       test mode and the user is a sponsor;
-    - provider caps (admin Settings) apply, via check_can_provision;
+    - the template's max_instances and the provider caps apply (409), checked
+      under a per-template lock in InstanceService.provision_from_template;
     - at most ``redirector_max_per_user`` live redirector instances per user
       (0 = unlimited), checked and created under a per-user advisory lock.
     Admins bypass the availability gate and the per-user cap, not the provider caps.
@@ -703,11 +704,8 @@ async def provision_redirector_instance(
             detail=f"Redirector provisioning is not available yet for {event.name}.",
         )
 
-    # Provider caps (and, with #35, per-template caps). Best-effort, as for
-    # participant instances: a global lock would serialize all provisioning.
-    can_provision, reason = await InstanceTemplateService(db).check_can_provision(template.id)
-    if not can_provision:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
+    # A test-mode sponsor rehearsal still gets a VPN, as for participant instances.
+    rehearsal = bool(not event.vpn_available and event.test_mode and is_sponsor(current_user))
 
     limit = 0 if admin else await get_redirector_max_per_user(db)
     try:
@@ -722,12 +720,19 @@ async def provision_redirector_instance(
                     ),
                 )
             try:
-                instance = await InstanceService(db).create_from_template(
+                # Checks the template and provider caps under the template lock
+                # (lock order: this per-user lock, then the template lock).
+                instance = await InstanceService(db).provision_from_template(
                     template_id=payload.template_id,
                     name=payload.name,
                     assigned_to_user_id=current_user.id,
                     created_by_user_id=current_user.id,
+                    test_mode_rehearsal=rehearsal,
                 )
+            except ProvisioningRefused as e:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+            except ProvisioningBusy:
+                raise  # template lock timed out; handled below
             except ValueError as e:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
             except Exception:
@@ -742,7 +747,7 @@ async def provision_redirector_instance(
     except ProvisioningBusy:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Another redirector request of yours is still being processed. Try again in a moment.",
+            detail="Another request for this redirector is still being processed. Try again in a moment.",
         )
 
     audit = AuditService(db)
@@ -758,6 +763,7 @@ async def provision_redirector_instance(
             "provider": template.provider,
             "per_user_count_before": count_before,
             "limit": limit,
+            **({"test_mode_rehearsal": True} if rehearsal else {}),
         },
         ip_address=request.client.host if request.client else None,
     )

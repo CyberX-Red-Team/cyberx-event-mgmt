@@ -20,6 +20,7 @@ from app.api.utils.dependencies import (
     get_participant_service
 )
 from app.models.user import User
+from app.utils.provisioning import provisioning_open
 from app.models.vpn import VPNCredential
 from app.models.event import Event
 from app.models.app_setting import AppSetting
@@ -620,8 +621,7 @@ async def request_vpn_credentials(
 
     # Check VPN availability
     # Sponsors can request VPN in test mode, everyone else needs vpn_available
-    is_sponsor = current_user.role == 'sponsor' or current_user.is_sponsor_role
-    vpn_allowed = active_event.vpn_available or (active_event.test_mode and is_sponsor)
+    vpn_allowed = provisioning_open(current_user, active_event)
 
     if not vpn_allowed:
         raise forbidden(f"VPN access for {active_event.name} is not yet available. Please check back closer to the event date.")

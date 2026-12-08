@@ -64,6 +64,9 @@ class InstanceTemplate(Base):
         nullable=True
     )
     is_active = Column(Boolean, default=True, nullable=False)
+    # Max live (non-deleted) instances from this template; NULL or 0 = no template limit (#35).
+    # The provider caps in admin Settings apply on top.
+    max_instances = Column(Integer, nullable=True)
     is_redirector = Column(Boolean, default=False, nullable=False)
     ssh_username = Column(String(50), default="root", nullable=False)
 
