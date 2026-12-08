@@ -199,6 +199,28 @@ class VPNBulkDeleteRequest(BaseModel):
     vpn_ids: List[int] = Field(..., description="List of VPN credential IDs to delete")
 
 
+DELETE_ALL_CONFIRM_PHRASE = "DELETE ALL VPN CREDENTIALS"
+
+
+class VPNDeleteAllRequest(BaseModel):
+    """Delete-all needs the phrase typed out (#46)."""
+
+    confirm: str = Field(..., description=f'Must be exactly "{DELETE_ALL_CONFIRM_PHRASE}"')
+
+
+class VPNDeleteByEventRequest(BaseModel):
+    """Delete one event's whole VPN pool. expected_count must match the pool now."""
+
+    event_id: int
+    expected_count: int = Field(..., ge=0)
+
+
+class VPNDeleteUnscopedRequest(BaseModel):
+    """Delete every unscoped row. expected_count must match the unscoped count now."""
+
+    expected_count: int = Field(..., ge=0)
+
+
 class VPNBulkDeleteResponse(BaseModel):
     """Response from queueing a bulk VPN deletion job.
 
@@ -218,7 +240,8 @@ class VPNDeleteJobResponse(BaseModel):
 
     id: int
     status: str  # pending | processing | completed | failed
-    mode: str  # by_ids | all
+    mode: str  # by_ids | all | by_event | unscoped
+    event_id: Optional[int] = None  # by_event only
     total_credentials: Optional[int] = None
     processed_credentials: int
     deleted_count: int

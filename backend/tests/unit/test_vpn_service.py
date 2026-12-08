@@ -1250,41 +1250,33 @@ class TestVPNServiceBatchOperations:
 class TestVPNServiceDeletionEdgeCases:
     """Test VPN credential deletion edge cases."""
 
-    async def test_delete_credentials_with_error(self, db_session: AsyncSession, mocker):
-        """Test delete_credentials handles database errors gracefully."""
+    async def test_delete_credentials_reports_r2_failure(self, db_session: AsyncSession):
+        """An R2 file that won't delete is reported; the row is still deleted
+        (only the archive keeps rows on R2 failure)."""
         service = VPNService(db_session)
 
-        # Create test credential
         vpn = VPNCredential(
             interface_ip="10.20.200.1",
             ipv4_address="10.20.200.1",
             private_key="key==",
-            endpoint="216.208.235.11:51020",
+            endpoint="vpn.example.org:51820",
             key_type="cyber",
-            is_available=True
+            is_available=True,
+            r2_key="vpn-configs/broken.conf",
         )
         db_session.add(vpn)
         await db_session.commit()
+        vpn_id = vpn.id
 
-        # Mock session.delete to raise an exception
-        original_delete = db_session.delete
-        call_count = [0]
+        with patch.object(VPNService, '_delete_from_r2', return_value=False):
+            deleted, failed_ids, errors = await service.delete_credentials([vpn_id, 99999])
 
-        async def mock_delete(obj):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                raise Exception("Database error")
-            return await original_delete(obj)
-
-        mocker.patch.object(db_session, 'delete', side_effect=mock_delete)
-
-        # Try to delete - should handle error
-        deleted, failed_ids, errors = await service.delete_credentials([vpn.id])
-
-        assert deleted == 0
-        assert vpn.id in failed_ids
-        assert len(errors) == 1
-        assert "Database error" in errors[0]
+        assert deleted == 1
+        assert failed_ids == [99999]
+        assert "VPN 99999: Not found" in errors
+        assert "R2 file not deleted: vpn-configs/broken.conf" in errors
+        db_session.expire_all()
+        assert (await db_session.get(VPNCredential, vpn_id)) is None
 
     async def test_delete_all_credentials(self, pool_event, db_session: AsyncSession):
         """Test deleting all VPN credentials."""

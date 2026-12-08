@@ -1250,47 +1250,25 @@ PublicKey = {final_public_key}
 
     async def delete_credentials(self, vpn_ids: List[int]) -> Tuple[int, List[int], List[str]]:
         """
-        Delete multiple VPN credentials by ID.
+        Delete multiple VPN credentials by ID, with their R2 config files.
 
-        Args:
-            vpn_ids: List of VPN credential IDs to delete
+        Goes through the shared chunked helper (commits per chunk; R2 deletes
+        off the event loop). A row whose file couldn't be deleted is still
+        deleted and reported in the errors.
 
         Returns:
-            Tuple of (deleted_count, failed_ids, error_messages)
+            Tuple of (deleted_count, failed_ids, error_messages); failed_ids are
+            ids with no such row.
         """
-        deleted_count = 0
-        failed_ids = []
-        errors = []
+        from app.services.vpn_delete_service import delete_credentials_chunked
 
-        for vpn_id in vpn_ids:
-            try:
-                # Get the credential
-                result = await self.session.execute(
-                    select(VPNCredential).where(VPNCredential.id == vpn_id)
-                )
-                vpn = result.scalar_one_or_none()
-
-                if not vpn:
-                    failed_ids.append(vpn_id)
-                    errors.append(f"VPN {vpn_id}: Not found")
-                    continue
-
-                # Delete raw config from R2
-                if vpn.r2_key:
-                    self._delete_from_r2(vpn.r2_key)
-
-                # Delete the credential
-                await self.session.delete(vpn)
-                deleted_count += 1
-
-            except Exception as e:
-                failed_ids.append(vpn_id)
-                errors.append(f"VPN {vpn_id}: {str(e)}")
-
-        # Commit all deletes
-        await self.session.commit()
-
-        return deleted_count, failed_ids, errors
+        result = await delete_credentials_chunked(
+            self.session, vpn_ids, self._delete_from_r2,
+            parallelism=get_settings().VPN_IMPORT_R2_PARALLELISM,
+        )
+        errors = [f"VPN {i}: Not found" for i in result.missing_ids]
+        errors += [f"R2 file not deleted: {key}" for key in result.failed_keys]
+        return len(result.deleted_ids), list(result.missing_ids), errors
 
     async def delete_all_credentials(self) -> int:
         """

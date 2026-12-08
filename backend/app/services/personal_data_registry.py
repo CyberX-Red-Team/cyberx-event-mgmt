@@ -194,7 +194,10 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
         name_columns=("assigned_to_name",),
         extra_scrub={"assigned_to_username": None},
         not_personal_columns=("assigned_to_instance_id",),
-        notes="Network access. Kept (never recycled) until event close-out deletes it.",
+        notes=("Network access. Belongs to one event (event_id); kept, never recycled, "
+               "until that event's archive deletes its whole pool. Rows with no event "
+               "(imported before v1.14) appear as unscoped on the VPN page until an "
+               "admin attributes or deletes them."),
     ),
     PersonalDataSource(
         key="instances",

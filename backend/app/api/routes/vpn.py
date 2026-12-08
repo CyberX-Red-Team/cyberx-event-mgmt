@@ -30,7 +30,7 @@ from app.services.vpn_service import VPNService, VPNEventError
 from app.services.event_service import EventService
 from app.services.audit_service import AuditService
 from app.services.vpn_import_service import VPNImportService
-from app.services.vpn_delete_service import VPNDeleteService
+from app.services.vpn_delete_service import DeleteCountMismatch, VPNDeleteService
 from app.services.participant_service import ParticipantService
 from app.models.vpn_import_job import VPNImportJob
 from app.models.vpn_delete_job import VPNDeleteJob
@@ -51,6 +51,10 @@ from app.schemas.vpn import (
     VPNMyCredentialsResponse,
     VPNBulkDeleteRequest,
     VPNBulkDeleteResponse,
+    VPNDeleteAllRequest,
+    VPNDeleteByEventRequest,
+    VPNDeleteUnscopedRequest,
+    DELETE_ALL_CONFIRM_PHRASE,
     VPNDeleteJobResponse,
     VPNDeleteJobListResponse,
     VPNRequestBatchesResponse,
@@ -1013,10 +1017,14 @@ def _serialize_delete_job(job: VPNDeleteJob) -> VPNDeleteJobResponse:
         items = job.errors.get("items")
         if isinstance(items, list):
             error_items = [str(x) for x in items]
+    event_id = None
+    if isinstance(job.target_ids, dict) and job.target_ids.get("event_id") is not None:
+        event_id = int(job.target_ids["event_id"])
     return VPNDeleteJobResponse(
         id=job.id,
         status=job.status,
         mode=job.mode,
+        event_id=event_id,
         total_credentials=job.total_credentials,
         processed_credentials=job.processed_credentials,
         deleted_count=job.deleted_count,
@@ -1062,24 +1070,108 @@ async def bulk_delete_vpn_credentials(
     )
 
 
+async def _audit_delete_job(db, request: Request, user: User, job: VPNDeleteJob, **details) -> None:
+    ip_address, user_agent = extract_client_metadata(request)
+    await AuditService(db).log(
+        action="VPN_DELETE_QUEUED",
+        user_id=user.id,
+        resource_type="VPN",
+        details={"job_id": job.id, "mode": job.mode,
+                 "count": job.total_credentials, **details},
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
 @router.post("/delete-all", response_model=VPNBulkDeleteResponse)
 async def delete_all_vpn_credentials(
+    data: VPNDeleteAllRequest,
+    request: Request,
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Queue a delete of every VPN credential (admin only).
+    Queue a delete of every VPN credential, in every event (admin only).
 
-    The deletion runs asynchronously in a background task. Progress can be
-    polled via ``GET /api/vpn/delete-jobs/{job_id}``. Requires admin role.
+    The body must carry ``{"confirm": "DELETE ALL VPN CREDENTIALS"}`` (400
+    otherwise): this also wipes the next event's pool. Prefer archiving the
+    event, or delete-by-event. Progress: ``GET /api/vpn/delete-jobs/{job_id}``.
     """
+    if data.confirm != DELETE_ALL_CONFIRM_PHRASE:
+        raise bad_request(f'Type "{DELETE_ALL_CONFIRM_PHRASE}" to confirm')
     delete_service = VPNDeleteService(db)
     job = await delete_service.queue_delete_all(user_id=current_user.id)
+    await _audit_delete_job(db, request, current_user, job)
     await db.commit()
 
     return VPNBulkDeleteResponse(
         success=True,
         message=f"Delete-all queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
+        job_id=job.id,
+        status=job.status,
+    )
+
+
+@router.post("/delete-by-event", response_model=VPNBulkDeleteResponse)
+async def delete_vpn_credentials_by_event(
+    data: VPNDeleteByEventRequest,
+    request: Request,
+    current_user: User = Depends(require_permission("vpn.manage_pool")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Queue a delete of one event's whole VPN pool (#46).
+
+    ``expected_count`` must equal the pool size now (409 otherwise), so
+    nobody deletes rows they didn't see. Archiving the event does this too;
+    this is for a pool imported into the wrong event, or a cancelled event.
+    """
+    event = (await db.execute(select(Event).where(Event.id == data.event_id))).scalar_one_or_none()
+    if event is None:
+        raise not_found("Event", data.event_id)
+    delete_service = VPNDeleteService(db)
+    try:
+        job = await delete_service.queue_delete_by_event(
+            data.event_id, data.expected_count, user_id=current_user.id
+        )
+    except DeleteCountMismatch as e:
+        raise conflict(str(e))
+    await _audit_delete_job(db, request, current_user, job, event_id=data.event_id)
+    await db.commit()
+
+    return VPNBulkDeleteResponse(
+        success=True,
+        message=f"Delete of event {data.event_id}'s VPN pool queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
+        job_id=job.id,
+        status=job.status,
+    )
+
+
+@router.post("/delete-unscoped", response_model=VPNBulkDeleteResponse)
+async def delete_unscoped_vpn_credentials(
+    data: VPNDeleteUnscopedRequest,
+    request: Request,
+    current_user: User = Depends(require_permission("vpn.manage_pool")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Queue a delete of every unscoped VPN credential (no event; imported
+    before pools were per event). ``expected_count`` must equal the unscoped
+    count now (409 otherwise).
+    """
+    delete_service = VPNDeleteService(db)
+    try:
+        job = await delete_service.queue_delete_unscoped(
+            data.expected_count, user_id=current_user.id
+        )
+    except DeleteCountMismatch as e:
+        raise conflict(str(e))
+    await _audit_delete_job(db, request, current_user, job)
+    await db.commit()
+
+    return VPNBulkDeleteResponse(
+        success=True,
+        message=f"Delete of unscoped VPN credentials queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
         job_id=job.id,
         status=job.status,
     )
