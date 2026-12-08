@@ -196,23 +196,8 @@
 </div>
 
 <script>
-// CSRF token helper
-function getCSRFToken() {
-    return document.cookie.split('; ')
-        .find(row => row.startsWith('csrf_token='))
-        ?.split('=')[1] || '';
-}
-
-// Fetch wrapper with CSRF
-async function csrfFetch(url, options = {}) {
-    return fetch(url, {
-        ...options,
-        headers: {
-            ...options.headers,
-            'X-CSRF-Token': getCSRFToken()
-        }
-    });
-}
+// getCSRFToken / csrfFetch come from /static/js/csrf.js (layouts/base.html), which
+// retries once when the CSRF cookie was missing or replaced (#32).
 
 // Load provider limits
 async function loadProviderLimits() {

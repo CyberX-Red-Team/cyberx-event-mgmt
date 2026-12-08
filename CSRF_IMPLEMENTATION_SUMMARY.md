@@ -21,14 +21,15 @@ This document summarizes the complete implementation of CSRF (Cross-Site Request
 **Implementation Details:**
 - Extends `BaseHTTPMiddleware` from Starlette
 - Uses `itsdangerous.URLSafeTimedSerializer` for secure token signing
-- Token max age: 1 hour (3600 seconds)
+- No token age limit: tokens are checked by signature only, and the cookie is a browser-session cookie (#32)
+- New token on login and logout (whenever the response sets or clears `session_token`)
 - Validates tokens on POST, PUT, DELETE, PATCH requests
 - Automatically generates and sets CSRF cookie on first request
 - Returns 403 Forbidden with descriptive error messages on validation failure
 
 **Key Features:**
 - **Signed Tokens:** Prevents token tampering using HMAC-SHA256
-- **Time-based Expiry:** Tokens expire after 1 hour for security
+- **Session-bounded lifetime:** No separate expiry (an expiring token caused 403-and-retry on every action once it lapsed mid-session, #32). A token is useless without a valid session, and it's replaced at login and logout.
 - **Cookie-based Storage:** Token stored in `csrf_token` cookie
 - **Header Validation:** Expects token in `X-CSRF-Token` header
 - **Double Submit Pattern:** Validates that header token matches cookie token
@@ -259,7 +260,7 @@ python scripts/test_csrf_protection.py
 | Threat | Mitigation | Effectiveness |
 |--------|-----------|---------------|
 | **Basic CSRF Attack** | Double-submit cookie pattern | ✅ High |
-| **Token Reuse** | Time-based expiry (1 hour) | ✅ High |
+| **Login CSRF / token fixation** | New token issued at login and logout | ✅ High |
 | **Token Tampering** | HMAC-SHA256 signing | ✅ Very High |
 | **Token Prediction** | Cryptographically random values | ✅ Very High |
 | **Session Riding** | SameSite=lax cookie policy | ✅ High |
@@ -269,7 +270,7 @@ python scripts/test_csrf_protection.py
 
 1. **Token Generation:** `secrets.token_urlsafe(32)` - cryptographically secure random
 2. **Token Signing:** `URLSafeTimedSerializer` with secret key - prevents tampering
-3. **Token Expiry:** 1 hour max age - limits window of attack
+3. **Token Rotation:** new token at login and logout; the session cookie (24 h) bounds its use
 4. **Double Submit:** Cookie + Header validation - requires both to match
 5. **SameSite Policy:** `lax` - blocks cross-site cookie sending in most cases
 6. **Secure Cookie:** HTTPS-only in production - prevents cookie theft over HTTP
@@ -280,9 +281,9 @@ python scripts/test_csrf_protection.py
    - **Impact:** Token validation doesn't scale across multiple server instances
    - **Mitigation:** For production, consider Redis-backed token store
 
-2. **Token Refresh:** Tokens expire after 1 hour, requiring new page load
-   - **Impact:** Long-running sessions may need to refresh page
-   - **Mitigation:** Implement token refresh endpoint or increase max_age
+2. **Token not bound to the session:** the token is signed but not tied to a specific session
+   - **Impact:** an attacker who can already read a victim's cookies gains nothing extra; double-submit still requires reading the cookie
+   - **Mitigation:** rotation at login and logout; binding to a session hash is a possible future hardening
 
 3. **Exempt URLs:** Some endpoints bypass CSRF protection
    - **Impact:** Webhooks and public endpoints are vulnerable if misconfigured
@@ -354,16 +355,14 @@ python scripts/test_csrf_protection.py
 
 ### Issue: CSRF Token Expired
 
-**Symptoms:** Request fails with "CSRF token invalid or expired"
+**Symptoms:** Request fails with "CSRF token missing" or "CSRF token invalid"
 
 **Causes & Solutions:**
-1. **Token older than 1 hour**
-   - Refresh page to get new token
-   - Consider increasing `token_max_age` in middleware config
+1. **Cookie missing** (first request, or the browser cleared it)
+   - The 403 response sets a new cookie; `csrfFetch` (static/js/csrf.js) retries once automatically
 
-2. **Server restarted**
-   - Tokens signed with previous secret key are invalid
-   - Users must refresh page to get new token
+2. **Secret key changed** (`CSRF_SECRET_KEY` / `SECRET_KEY` rotated)
+   - Tokens signed with the old key are invalid; the middleware issues a new cookie and `csrfFetch` retries
 
 ### Issue: Exempt Endpoint Still Requires Token
 
