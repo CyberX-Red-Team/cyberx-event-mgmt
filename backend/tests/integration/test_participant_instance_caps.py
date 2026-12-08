@@ -210,10 +210,11 @@ async def test_vpn_route_uses_same_rule(client, db_session, event, sponsor_role,
 
 # --------------------------------------------------------------------------- VPN assignment (service)
 
-async def _auto_vpn(db):
+async def _auto_vpn(db, event_id):
     db.add(VPNCredential(interface_ip="10.9.0.2", ipv4_address="10.9.0.2", private_key="k",
                          endpoint="vpn.example.org:51820", key_type="cyber",
-                         assignment_type="INSTANCE_AUTO_ASSIGN", is_available=True))
+                         assignment_type="INSTANCE_AUTO_ASSIGN", is_available=True,
+                         event_id=event_id))
     await db.commit()
 
 
@@ -226,7 +227,7 @@ async def _auto_vpn(db):
 async def test_assign_vpn_rules(db_session, event, vpn_available, test_mode, rehearsal, assigned):
     event.vpn_available, event.test_mode = vpn_available, test_mode
     await db_session.commit()
-    await _auto_vpn(db_session)
+    await _auto_vpn(db_session, event.id)
     data = await InstanceService(db_session)._assign_vpn_if_enabled(
         event_id=event.id, name="box", template_id=None, user_data="#cloud-config",
         test_mode_rehearsal=rehearsal,

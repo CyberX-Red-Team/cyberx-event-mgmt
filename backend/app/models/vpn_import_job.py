@@ -48,6 +48,14 @@ class VPNImportJob(Base):
     file_size_bytes = Column(BigInteger, nullable=False)
     assignment_type = Column(String(50), nullable=False)
     endpoint_override = Column(String(255), nullable=True)
+    # Event whose pool the imported credentials join (#46). Nullable for job
+    # rows created before pools were per event; the worker fails such jobs
+    # rather than creating unscoped credentials.
+    event_id = Column(
+        Integer,
+        ForeignKey("events.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     # R2 key where the staged ZIP lives until processing completes. Cleared
     # when the job completes so the staged upload is not retained forever.

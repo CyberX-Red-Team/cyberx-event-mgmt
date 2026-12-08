@@ -85,9 +85,12 @@ class VPNImportService:
         assignment_type: str,
         endpoint: Optional[str],
         user_id: Optional[int],
+        *,
+        event_id: int,
     ) -> VPNImportJob:
         """
-        Upload the raw ZIP to R2 and create a pending import job.
+        Upload the raw ZIP to R2 and create a pending import job whose
+        credentials join ``event_id``'s pool (#46).
 
         Returns the persisted ``VPNImportJob``. The caller is responsible for
         ``commit()``-ing the surrounding transaction.
@@ -107,6 +110,7 @@ class VPNImportService:
             file_size_bytes=len(zip_bytes),
             assignment_type=assignment_type,
             endpoint_override=endpoint,
+            event_id=event_id,
             r2_key=r2_key,
             status=VPNImportJobStatus.PENDING.value,
         )
@@ -257,6 +261,10 @@ class VPNImportService:
 
     async def _run_import(self, job: VPNImportJob) -> None:
         """The actual import work, called from process_job inside a try/except."""
+        # Never create unscoped credentials (#46): a job queued before pools
+        # were per event, or whose event was deleted, fails instead.
+        if job.event_id is None:
+            raise RuntimeError("Import job has no target event; re-upload")
         if not job.r2_key:
             raise RuntimeError("Job has no staged ZIP to process")
 
@@ -379,6 +387,7 @@ class VPNImportService:
                 fwmark=parsed["fwmark"],
                 file_hash=rec["file_hash"],
                 assignment_type=job.assignment_type,
+                event_id=job.event_id,
                 is_available=True,
                 is_active=True,
             )

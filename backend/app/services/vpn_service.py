@@ -6,7 +6,7 @@ import io
 import hashlib
 from datetime import datetime, timezone
 from typing import Optional, List, Tuple
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import User
@@ -164,6 +164,27 @@ def split_addresses(addresses: list[str]) -> tuple[str, Optional[str], Optional[
     return interface_ip, ipv4_address, ipv6_local, ipv6_global
 
 
+class VPNEventError(ValueError):
+    """An event-pool precondition failed (#46). ``status_code`` maps it to HTTP."""
+
+    def __init__(self, message: str, status_code: int = 409):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _event_pool(event_id: Optional[int]):
+    """
+    WHERE clause for one event's pool (#46).
+
+    ``VPNCredential.event_id == None`` would compile to ``IS NULL`` and hand
+    out unscoped rows, so a missing event matches nothing instead. Unscoped
+    (NULL) rows are never assigned.
+    """
+    if event_id is None:
+        return VPNCredential.id.is_(None)  # matches no row
+    return VPNCredential.event_id == event_id
+
+
 class VPNService:
     """Service for managing VPN credentials."""
 
@@ -241,10 +262,12 @@ class VPNService:
     _SORTABLE_VPN_COLUMNS = {
         "id", "ipv4_address", "endpoint", "assignment_type",
         "is_available", "assigned_at", "assigned_to_user_id", "created_at",
+        "event_id",
     }
 
     _GROUPABLE_VPN_COLUMNS = {
         "assignment_type", "endpoint", "is_available", "assigned_to_user_id",
+        "event_id",
     }
 
     async def list_credentials(
@@ -258,12 +281,25 @@ class VPNService:
         sort_by: str = "id",
         sort_order: str = "asc",
         group_by: Optional[str] = None,
+        event_id: Optional[int] = None,
+        unscoped: bool = False,
     ) -> Tuple[List[VPNCredential], int]:
-        """List VPN credentials with filtering and pagination."""
+        """List VPN credentials with filtering and pagination.
+
+        ``event_id`` limits the list to one event's pool; ``unscoped=True``
+        to rows with no event (takes precedence over ``event_id``).
+        """
         query = select(VPNCredential)
         count_query = select(func.count(VPNCredential.id))
 
         # Apply filters
+        if unscoped:
+            query = query.where(VPNCredential.event_id.is_(None))
+            count_query = count_query.where(VPNCredential.event_id.is_(None))
+        elif event_id is not None:
+            query = query.where(VPNCredential.event_id == event_id)
+            count_query = count_query.where(VPNCredential.event_id == event_id)
+
         if is_available is not None:
             query = query.where(VPNCredential.is_available == is_available)
             count_query = count_query.where(VPNCredential.is_available == is_available)
@@ -337,10 +373,12 @@ class VPNService:
     async def assign_vpn(
         self,
         user_id: int,
-        username: Optional[str] = None
+        username: Optional[str] = None,
+        *,
+        event_id: Optional[int],
     ) -> Tuple[bool, str, Optional[VPNCredential]]:
         """
-        Assign an available VPN credential to a user.
+        Assign an available VPN credential from ``event_id``'s pool to a user.
 
         Uses SELECT FOR UPDATE with skip_locked to prevent race conditions
         when multiple requests try to assign the same VPN credential.
@@ -353,6 +391,7 @@ class VPNService:
         result = await self.session.execute(
             select(VPNCredential)
             .where(
+                _event_pool(event_id),
                 VPNCredential.is_available == True,
                 VPNCredential.assignment_type == "USER_REQUESTABLE"  # Only user-requestable VPNs
             )
@@ -387,10 +426,14 @@ class VPNService:
         self,
         user_id: int,
         count: int,
-        username: Optional[str] = None
+        username: Optional[str] = None,
+        *,
+        event_id: Optional[int],
     ) -> Tuple[int, str, List[VPNCredential]]:
         """
         Request multiple VPN credentials for a user (participant self-service).
+
+        Only rows in ``event_id``'s pool are assigned (#46).
 
         Uses SELECT FOR UPDATE with skip_locked to prevent race conditions
         when multiple concurrent requests try to assign VPN credentials.
@@ -399,6 +442,7 @@ class VPNService:
             user_id: User requesting the VPNs
             count: Number of VPNs requested (max 25)
             username: Optional username to record in assignment
+            event_id: Event whose pool to draw from (required keyword)
 
         Returns:
             Tuple of (assigned_count, message, list of assigned VPNs)
@@ -416,6 +460,7 @@ class VPNService:
         result = await self.session.execute(
             select(VPNCredential)
             .where(
+                _event_pool(event_id),
                 VPNCredential.is_available == True,
                 VPNCredential.assignment_type == "USER_REQUESTABLE"  # Only user-requestable VPNs
             )
@@ -459,11 +504,12 @@ class VPNService:
 
         return len(assigned_vpns), f"Assigned {len(assigned_vpns)} VPN credentials", assigned_vpns
 
-    async def get_available_count(self) -> int:
-        """Get count of available VPN credentials for user requests."""
+    async def get_available_count(self, *, event_id: Optional[int]) -> int:
+        """Get count of available user-requestable VPNs in ``event_id``'s pool."""
         result = await self.session.execute(
             select(func.count(VPNCredential.id))
             .where(
+                _event_pool(event_id),
                 VPNCredential.is_available == True,
                 VPNCredential.assignment_type == 'USER_REQUESTABLE'
             )
@@ -473,7 +519,9 @@ class VPNService:
     async def bulk_assign(
         self,
         user_ids: List[int],
-        usernames: Optional[dict] = None
+        usernames: Optional[dict] = None,
+        *,
+        event_id: Optional[int],
     ) -> Tuple[int, List[int], List[str]]:
         """
         Bulk assign VPN credentials to multiple users (one VPN per user).
@@ -492,7 +540,7 @@ class VPNService:
 
         for user_id in user_ids:
             username = usernames.get(user_id)
-            success, message, _ = await self.assign_vpn(user_id, username)
+            success, message, _ = await self.assign_vpn(user_id, username, event_id=event_id)
             if success:
                 success_count += 1
             else:
@@ -501,38 +549,137 @@ class VPNService:
 
         return success_count, failed_ids, errors
 
-    async def get_statistics(self) -> dict:
-        """Get VPN statistics."""
-        # Total count
-        total_result = await self.session.execute(select(func.count(VPNCredential.id)))
-        total = total_result.scalar() or 0
-
-        # Available count
-        available_result = await self.session.execute(
-            select(func.count(VPNCredential.id)).where(VPNCredential.is_available == True)
+    async def get_unscoped_count(self) -> int:
+        """Count credentials with no event (never assigned; #46)."""
+        result = await self.session.execute(
+            select(func.count(VPNCredential.id)).where(VPNCredential.event_id.is_(None))
         )
-        available = available_result.scalar() or 0
+        return result.scalar() or 0
+
+    async def get_statistics(self, event_id: Optional[int] = None) -> dict:
+        """Get VPN statistics, for one event's pool when ``event_id`` is given.
+
+        ``unscoped_count`` (rows with no event) is always global.
+        """
+        total_q = select(func.count(VPNCredential.id))
+        available_q = select(func.count(VPNCredential.id)).where(VPNCredential.is_available == True)
+        if event_id is not None:
+            total_q = total_q.where(VPNCredential.event_id == event_id)
+            available_q = available_q.where(VPNCredential.event_id == event_id)
+
+        total = (await self.session.execute(total_q)).scalar() or 0
+        available = (await self.session.execute(available_q)).scalar() or 0
 
         return {
             "total_credentials": total,
             "available_count": available,
-            "assigned_count": total - available
+            "assigned_count": total - available,
+            "unscoped_count": await self.get_unscoped_count(),
         }
+
+    async def attribute_unscoped(
+        self,
+        event_id: int,
+        *,
+        vpn_ids: Optional[List[int]] = None,
+        expected_count: Optional[int] = None,
+    ) -> List[int]:
+        """
+        Attribute unscoped credentials (``event_id IS NULL``) to an event (#46).
+
+        With ``vpn_ids``, exactly those rows, which must all exist and be
+        unscoped. Without them, every unscoped row, and ``expected_count``
+        must equal the current unscoped count so nobody attributes rows they
+        didn't see. The event must exist and not be archived.
+
+        Does not commit. Returns the attributed ids.
+
+        Raises:
+            VPNEventError: precondition failed (``status_code`` 400/404/409)
+        """
+        from app.models.event import Event
+
+        event = (
+            await self.session.execute(select(Event).where(Event.id == event_id))
+        ).scalar_one_or_none()
+        if event is None:
+            raise VPNEventError("Event not found", status_code=404)
+        if event.is_archived:
+            raise VPNEventError(
+                "Event is archived; delete these credentials instead", status_code=409
+            )
+
+        if vpn_ids is not None:
+            ids = sorted(set(vpn_ids))
+            if not ids:
+                raise VPNEventError("vpn_ids is empty", status_code=400)
+            rows = (
+                await self.session.execute(
+                    select(VPNCredential.id, VPNCredential.event_id)
+                    .where(VPNCredential.id.in_(ids))
+                    .with_for_update()
+                )
+            ).all()
+            found = {r[0]: r[1] for r in rows}
+            missing = [i for i in ids if i not in found]
+            if missing:
+                raise VPNEventError(f"VPN credentials not found: {missing[:20]}", status_code=409)
+            scoped = [i for i in ids if found[i] is not None]
+            if scoped:
+                raise VPNEventError(
+                    f"VPN credentials already belong to an event: {scoped[:20]}",
+                    status_code=409,
+                )
+        else:
+            if expected_count is None:
+                raise VPNEventError(
+                    "expected_count is required when vpn_ids is not given", status_code=400
+                )
+            ids = [
+                r[0]
+                for r in (
+                    await self.session.execute(
+                        select(VPNCredential.id)
+                        .where(VPNCredential.event_id.is_(None))
+                        .order_by(VPNCredential.id)
+                        .with_for_update()
+                    )
+                ).all()
+            ]
+            if len(ids) != expected_count:
+                raise VPNEventError(
+                    f"Unscoped count is {len(ids)}, not {expected_count}; reload and try again",
+                    status_code=409,
+                )
+            if not ids:
+                return []
+
+        await self.session.execute(
+            update(VPNCredential)
+            .where(VPNCredential.id.in_(ids), VPNCredential.event_id.is_(None))
+            .values(event_id=event_id)
+            .execution_options(synchronize_session=False)
+        )
+        return ids
 
     # ─── Instance VPN Assignment Methods ────────────────────────────────────
 
     async def assign_vpn_to_instance(
         self,
-        instance_id: int
+        instance_id: int,
+        *,
+        event_id: Optional[int],
     ) -> Tuple[bool, str, Optional[VPNCredential]]:
         """
-        Assign an available INSTANCE_AUTO_ASSIGN VPN to an instance.
+        Assign an available INSTANCE_AUTO_ASSIGN VPN from ``event_id``'s pool
+        to an instance.
 
         Uses SELECT FOR UPDATE with skip_locked to prevent race conditions
         when multiple instances are being created concurrently.
 
         Args:
-            instance_id: Instance ID to assign VPN to
+            instance_id: Instance ID to assign VPN to (0 = reserve only)
+            event_id: Event whose pool to draw from (required keyword)
 
         Returns:
             Tuple of (success, message, vpn_credential)
@@ -544,6 +691,7 @@ class VPNService:
         result = await self.session.execute(
             select(VPNCredential)
             .where(
+                _event_pool(event_id),
                 VPNCredential.is_available == True,
                 VPNCredential.assignment_type == "INSTANCE_AUTO_ASSIGN"
             )
@@ -574,6 +722,32 @@ class VPNService:
             logger.info("Reserved VPN %d for instance (ID pending)", vpn.id)
         return True, "VPN assigned to instance successfully", vpn
 
+    async def release_instance_reservation(self, vpn_id: int) -> None:
+        """
+        Return a VPN reserved for an instance that was never created (#46).
+
+        Rolls back first (the failed step may have poisoned the transaction),
+        then makes the row available again, but only while it is still unlinked
+        (no instance, no user). Its ``event_id`` is unchanged, so it goes back
+        to the same event's pool. Commits.
+
+        Safe because the config is only handed out through cloud-init, which
+        finds it via a saved instance's ``vpn_config_token``.
+        """
+        await self.session.rollback()
+        await self.session.execute(
+            update(VPNCredential)
+            .where(
+                VPNCredential.id == vpn_id,
+                VPNCredential.assigned_to_instance_id.is_(None),
+                VPNCredential.assigned_to_user_id.is_(None),
+            )
+            .values(is_available=True, assigned_instance_at=None)
+            .execution_options(synchronize_session=False)
+        )
+        await self.session.commit()
+        logger.info("Released VPN %d reserved for a failed instance creation", vpn_id)
+
     async def get_instance_vpn(self, instance_id: int) -> Optional[VPNCredential]:
         """
         Get VPN credential assigned to an instance.
@@ -594,9 +768,10 @@ class VPNService:
         )
         return result.scalar_one_or_none()
 
-    async def get_available_instance_vpn_count(self) -> int:
+    async def get_available_instance_vpn_count(self, *, event_id: Optional[int]) -> int:
         """
-        Get count of available INSTANCE_AUTO_ASSIGN VPN credentials.
+        Get count of available INSTANCE_AUTO_ASSIGN VPN credentials in
+        ``event_id``'s pool.
 
         Returns:
             Number of available instance VPN credentials
@@ -604,6 +779,7 @@ class VPNService:
         result = await self.session.execute(
             select(func.count(VPNCredential.id))
             .where(
+                _event_pool(event_id),
                 VPNCredential.is_available == True,
                 VPNCredential.assignment_type == "INSTANCE_AUTO_ASSIGN"
             )
@@ -676,34 +852,38 @@ class VPNService:
 
         return success_count, skipped_count, errors
 
-    async def get_instance_pool_stats(self) -> dict:
+    async def get_instance_pool_stats(self, event_id: Optional[int] = None) -> dict:
         """
-        Get statistics for INSTANCE_AUTO_ASSIGN VPN pool.
+        Get statistics for INSTANCE_AUTO_ASSIGN VPN pool, for one event when
+        ``event_id`` is given.
 
         Returns:
-            Dict with total, available, and assigned counts
+            Dict with total, available, and assigned counts, plus the global
+            ``unscoped_count`` (rows with no event).
         """
-        # Total INSTANCE_AUTO_ASSIGN VPNs
-        total_result = await self.session.execute(
+        total_q = (
             select(func.count(VPNCredential.id))
             .where(VPNCredential.assignment_type == "INSTANCE_AUTO_ASSIGN")
         )
-        total = total_result.scalar() or 0
-
-        # Available INSTANCE_AUTO_ASSIGN VPNs
-        available_result = await self.session.execute(
+        available_q = (
             select(func.count(VPNCredential.id))
             .where(
                 VPNCredential.assignment_type == "INSTANCE_AUTO_ASSIGN",
                 VPNCredential.is_available == True
             )
         )
-        available = available_result.scalar() or 0
+        if event_id is not None:
+            total_q = total_q.where(VPNCredential.event_id == event_id)
+            available_q = available_q.where(VPNCredential.event_id == event_id)
+
+        total = (await self.session.execute(total_q)).scalar() or 0
+        available = (await self.session.execute(available_q)).scalar() or 0
 
         return {
             "total": total,
             "available": available,
-            "assigned": total - available
+            "assigned": total - available,
+            "unscoped_count": await self.get_unscoped_count(),
         }
 
     # ────────────────────────────────────────────────────────────────────────
@@ -712,10 +892,15 @@ class VPNService:
         self,
         zip_content: bytes,
         endpoint: Optional[str] = None,
-        assignment_type: str = "USER_REQUESTABLE"
+        assignment_type: str = "USER_REQUESTABLE",
+        *,
+        event_id: int,
     ) -> Tuple[int, int, List[str]]:
         """
         Import VPN credentials from a ZIP file containing WireGuard configuration files.
+
+        Unused by the app (imports go through ``VPNImportService``); kept for
+        tests and a candidate for removal. Every row joins ``event_id``'s pool.
 
         Validates files by content (presence of PrivateKey, Address, Endpoint)
         rather than file extension, allowing flexibility in file naming.
@@ -751,7 +936,8 @@ class VPNService:
 
                         # Validate and parse WireGuard config by content
                         vpn = await self._parse_and_create_vpn(
-                            config_content, filename, endpoint, assignment_type
+                            config_content, filename, endpoint, assignment_type,
+                            event_id=event_id,
                         )
                         if vpn:
                             imported_count += 1
@@ -777,7 +963,9 @@ class VPNService:
         config_content: str,
         filename: str,
         endpoint: Optional[str] = None,
-        assignment_type: str = "USER_REQUESTABLE"
+        assignment_type: str = "USER_REQUESTABLE",
+        *,
+        event_id: int,
     ) -> Optional[VPNCredential]:
         """
         Parse a WireGuard config file and create a VPN credential.
@@ -829,6 +1017,7 @@ class VPNService:
             fwmark=parsed["fwmark"],
             file_hash=file_hash,
             assignment_type=assignment_type,
+            event_id=event_id,
             is_available=True,
             is_active=True,
         )

@@ -9,12 +9,12 @@ from app.dependencies import (
     get_current_active_user,
     require_permission,
 )
-from app.api.exceptions import not_found, forbidden, bad_request
+from app.api.exceptions import not_found, forbidden, bad_request, conflict
 from app.api.utils.pagination import calculate_pagination
 from app.api.utils.dependencies import get_event_service
 from app.models.user import User, participation_summary
 from app.models.event import generate_slug
-from app.services.event_service import EventService
+from app.services.event_service import EventHasVPNCredentials, EventService
 from app.schemas.event import (
     EventCreate,
     EventUpdate,
@@ -299,8 +299,15 @@ async def delete_event(
     current_user: User = Depends(require_permission("events.delete")),
     service: EventService = Depends(get_event_service)
 ):
-    """Delete an event. Admin only."""
-    success = await service.delete_event(event_id)
+    """Delete an event. Admin only.
+
+    Refused (409) while the event still has VPN credentials (#46): archive it
+    or delete its VPN pool first.
+    """
+    try:
+        success = await service.delete_event(event_id)
+    except EventHasVPNCredentials as e:
+        raise conflict(str(e))
     if not success:
         raise not_found("Event not found")
 

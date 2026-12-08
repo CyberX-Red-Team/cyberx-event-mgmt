@@ -275,6 +275,38 @@ async def test_provider_error_is_500_not_leaked(client, db_session, admin_user, 
     assert "secret-ish" not in r.text
 
 
+async def test_failed_provider_create_releases_vpn_and_answers_500(client, db_session, event, template,
+                                                                    admin_user, monkeypatch):
+    """The provider raises (#46): the reserved VPN goes back to the event's pool, and
+    the route still answers its own 500. Releasing rolls the session back, which
+    expires loaded rows, so the error handler must not read ORM attributes."""
+    from app.models.vpn import VPNCredential
+    from app.services.digitalocean_service import DigitalOceanService
+
+    async def boom(self, *a, **kw):
+        raise RuntimeError("provider exploded")
+
+    monkeypatch.setattr(DigitalOceanService, "create_instance", boom)
+    event.vpn_available = True
+    vpn = VPNCredential(interface_ip="10.250.0.9", ipv4_address="10.250.0.9", private_key="k",
+                        endpoint="vpn.example.org:51820", key_type="vpn",
+                        assignment_type="INSTANCE_AUTO_ASSIGN", is_available=True,
+                        event_id=event.id)
+    db_session.add(vpn)
+    await db_session.commit()
+    vpn_id = vpn.id
+
+    await _as(client, admin_user, PASSWORDS["admin"])
+    r = await _provision(client, template)
+    assert r.status_code == 500, r.text
+    assert r.json()["detail"] == "Failed to provision redirector instance."
+
+    db_session.expire_all()
+    row = await db_session.get(VPNCredential, vpn_id)
+    assert row.is_available is True and row.assigned_to_instance_id is None
+    assert (await db_session.execute(select(func.count(Instance.id)))).scalar_one() == 0
+
+
 # --------------------------------------------------------------------------- minors, audit
 
 async def test_uncleared_minor_refused(client, db_session, event, template, invitee_role, provider_calls):

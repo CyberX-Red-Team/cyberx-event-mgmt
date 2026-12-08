@@ -9,6 +9,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -82,13 +83,23 @@ def mock_r2(monkeypatch):
     return storage
 
 
+@pytest_asyncio.fixture
+async def import_event(db_session: AsyncSession):
+    """The event whose pool imported credentials join (#46)."""
+    from app.models.event import Event
+    event = Event(name="Import Event", slug="import-event", year=2031, terms_version="1.0")
+    db_session.add(event)
+    await db_session.commit()
+    return event
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestVPNImportServiceStaging:
     """Stage-upload step (HTTP handler entry point)."""
 
     async def test_stage_upload_creates_pending_job(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         zip_bytes = _make_zip({"a.conf": SAMPLE_CONFIG_1})
@@ -99,6 +110,7 @@ class TestVPNImportServiceStaging:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -118,7 +130,7 @@ class TestVPNImportServiceProcessing:
     """End-to-end processing of a staged job."""
 
     async def test_process_job_imports_configs(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         zip_bytes = _make_zip(
@@ -133,6 +145,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -154,7 +167,7 @@ class TestVPNImportServiceProcessing:
         assert len(creds) == 2
 
     async def test_process_job_skips_duplicates_in_zip(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         # Same content in two filenames -> same hash -> one import
@@ -170,6 +183,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -183,7 +197,7 @@ class TestVPNImportServiceProcessing:
         assert len(list(result.scalars().all())) == 1
 
     async def test_process_job_skips_existing_credentials(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         # Pre-seed a credential whose hash matches SAMPLE_CONFIG_1
         import hashlib
@@ -210,6 +224,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -221,7 +236,7 @@ class TestVPNImportServiceProcessing:
         assert job.skipped_count == 1  # the duplicate
 
     async def test_process_job_records_invalid_config_errors(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         zip_bytes = _make_zip(
@@ -236,6 +251,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -251,7 +267,7 @@ class TestVPNImportServiceProcessing:
         assert "bad.conf" in items[0]
 
     async def test_process_job_handles_invalid_zip(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         # Stage a non-zip blob
@@ -261,6 +277,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -272,7 +289,7 @@ class TestVPNImportServiceProcessing:
         assert "Invalid ZIP" in job.last_error
 
     async def test_process_job_skips_hidden_and_directory_entries(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         buf = io.BytesIO()
@@ -289,6 +306,7 @@ class TestVPNImportServiceProcessing:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -306,7 +324,7 @@ class TestVPNImportServiceClaim:
     """Job claiming."""
 
     async def test_claim_returns_oldest_pending(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         # Create three jobs with intentionally distinct created_at values
@@ -316,6 +334,7 @@ class TestVPNImportServiceClaim:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
         older.created_at = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -327,6 +346,7 @@ class TestVPNImportServiceClaim:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -402,7 +422,7 @@ class TestVPNImportServiceRetryAndDelete:
     """Retry and manual delete behaviors."""
 
     async def test_retry_failed_job_with_staged_zip(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         job = await service.stage_upload(
@@ -411,6 +431,7 @@ class TestVPNImportServiceRetryAndDelete:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
@@ -426,7 +447,7 @@ class TestVPNImportServiceRetryAndDelete:
         assert result.processed_files == 0
 
     async def test_retry_non_failed_job_returns_none(
-        self, db_session: AsyncSession, mock_r2
+        self, import_event, db_session: AsyncSession, mock_r2
     ):
         service = VPNImportService(db_session)
         job = await service.stage_upload(
@@ -435,6 +456,7 @@ class TestVPNImportServiceRetryAndDelete:
             assignment_type="USER_REQUESTABLE",
             endpoint=None,
             user_id=None,
+            event_id=import_event.id,
         )
         await db_session.commit()
 
