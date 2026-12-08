@@ -20,7 +20,7 @@ class ActionStatus(str, enum.Enum):
     PENDING = "pending"          # Awaiting response
     CONFIRMED = "confirmed"      # Participant confirmed
     DECLINED = "declined"        # Participant declined
-    EXPIRED = "expired"          # Past deadline
+    EXPIRED = "expired"          # Closed unanswered (event archived)
     CANCELLED = "cancelled"      # Admin cancelled
 
 

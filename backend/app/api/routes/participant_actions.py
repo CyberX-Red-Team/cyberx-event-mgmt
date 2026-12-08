@@ -100,9 +100,14 @@ async def respond_to_action(
     if action.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    # Verify not already responded
+    # Only pending actions can be answered (not answered, cancelled or expired)
     if action.status != ActionStatus.PENDING.value:
-        raise HTTPException(status_code=400, detail="Action already responded to")
+        raise HTTPException(status_code=409, detail="This action is no longer open")
+
+    # An archived event's actions are closed, even if a row was left pending (#48)
+    action_event = await db.get(Event, action.event_id) if action.event_id else None
+    if action_event is not None and action_event.is_archived:
+        raise HTTPException(status_code=409, detail="This event is over; the action is closed")
 
     # Validate status
     if data.status not in [ActionStatus.CONFIRMED.value, ActionStatus.DECLINED.value]:
