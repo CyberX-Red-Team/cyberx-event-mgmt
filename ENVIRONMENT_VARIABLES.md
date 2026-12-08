@@ -255,7 +255,8 @@ Controls the background job that syncs participant credentials to Keycloak.
 
 **Notes:**
 - Only syncs users with role `invitee` or `sponsor` (admins are excluded)
-- Sync is queued on: participant confirmation, password change, password reset, admin manual trigger
+- Sync is queued on: participant confirmation, password change, password reset, admin manual trigger, user deactivation/reactivation (admin edit or bulk action), and a minor's access being suspended/resumed
+- Deactivated users (and minors not cleared for the event) are **disabled** in Keycloak, not deleted; reactivation re-enables them. These enable/disable rows are queued only when `PASSWORD_SYNC_ENABLED` is `true` and `KEYCLOAK_URL` is set, and pending ones expire after 14 days (daily data-retention job)
 - The job gracefully handles Keycloak being unreachable -- it will succeed on the next interval once Keycloak is up
 
 ---

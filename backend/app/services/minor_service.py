@@ -346,13 +346,10 @@ async def suspend_minor(db: AsyncSession, minor: User, event: Event, reason: str
     if participation is None or participation.activated_at is None or participation.suspended_at:
         return False
     participation.suspended_at = datetime.now(timezone.utc)
-    # Unused Discord invite: listed for the bot to revoke via pending-revocation.
-    if minor.pandas_username:
-        from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
-        db.add(PasswordSyncQueue(
-            user_id=minor.id, username=minor.pandas_username,
-            operation=SyncOperation.DISABLE_USER.value,
-        ))
+    # Unused Discord invite: listed for the bot to revoke via pending-revocation
+    # (the suspended participation is the signal; nothing to do here).
+    from app.services.keycloak_sync_service import queue_keycloak_state_sync
+    await queue_keycloak_state_sync(db, minor, event)
     await cancel_in_person(db, minor, event)
     from app.services.session_revocation import revoke_user_sessions
     await revoke_user_sessions(db, [minor.id])
@@ -373,12 +370,9 @@ async def _resume(db: AsyncSession, minor: User, participation: EventParticipati
         await db.refresh(minor, attribute_names=["role_obj"])
         if get_settings().DISCORD_INVITE_ENABLED and "discord.view" in minor.get_effective_permissions():
             participation.discord_invite_requested_at = datetime.now(timezone.utc)
-    if minor.pandas_username:
-        from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
-        db.add(PasswordSyncQueue(
-            user_id=minor.id, username=minor.pandas_username,
-            operation=SyncOperation.ENABLE_USER.value,
-        ))
+    # Current state, not blindly "enabled": a deactivated minor stays disabled.
+    from app.services.keycloak_sync_service import queue_keycloak_state_sync
+    await queue_keycloak_state_sync(db, minor, event)
     await db.commit()
     await _audit(db, "MINOR_ACCESS_RESUMED", None, minor.id, participation.event_id)
 

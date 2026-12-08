@@ -17,8 +17,12 @@ Archiving an event is a destructive multi-step operation that:
     reset_credentials=False — we preserve history + pandas passwords), and
     clears User.confirmed_in_person (set by answering an in_person_attendance
     action; it's global, so it must not carry into the next event)
-  - clears pending PasswordSyncQueue rows for participants and flips
-    User.keycloak_synced=False on those users
+  - clears pending credential PasswordSyncQueue rows (create_user /
+    update_password) for participants and flips User.keycloak_synced=False on
+    those users. Pending enable_user/disable_user rows are kept: the event's
+    Keycloak may still be up, so a deactivated user must still be disabled
+    there. They hold no password, and the daily data_retention job expires
+    them after 14 days.
   - detaches instance templates by nulling their event_id (templates become
     reusable across events)
   - removes redirectors tied to the event so they drop out of every UI:
@@ -33,7 +37,8 @@ Unarchiving does not restore expired actions or confirmed_in_person.
 
 Preserved on archive:
   - CPECertificate, ParticipantAction, AuditLog, InstanceTemplate (row kept),
-    EventParticipation rows, PasswordSyncQueue(synced=True), User identity
+    EventParticipation rows, PasswordSyncQueue(synced=True), pending
+    PasswordSyncQueue enable_user/disable_user rows, User identity
     fields. Redirectors NOT tied to the event (no event-instance link and not
     owned by a participant — e.g. standalone admin infrastructure) are left
     intact.
@@ -55,7 +60,7 @@ from app.models.email_queue import EmailQueue, EmailQueueStatus
 from app.models.event import Event, EventParticipation
 from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
-from app.models.password_sync_queue import PasswordSyncQueue
+from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
 from app.models.redirector import Redirector
 from app.models.tls_certificate import CAChain, TLSCertificate
 from app.models.user import User
@@ -70,6 +75,9 @@ from app.tasks.scheduler import get_scheduler
 from app.utils.external_stubs import externals_stubbed
 
 logger = logging.getLogger(__name__)
+
+# Pending sync rows that archive purges (they carry an encrypted password).
+_CREDENTIAL_OPERATIONS = (SyncOperation.CREATE_USER.value, SyncOperation.UPDATE_PASSWORD.value)
 
 
 class EventArchiveService:
@@ -564,6 +572,7 @@ class EventArchiveService:
                     select(PasswordSyncQueue.id).where(
                         PasswordSyncQueue.user_id.in_(participant_user_ids),
                         PasswordSyncQueue.synced == False,  # noqa: E712
+                        PasswordSyncQueue.operation.in_(_CREDENTIAL_OPERATIONS),
                     )
                 )
             ).scalars().all()
@@ -575,6 +584,7 @@ class EventArchiveService:
                     delete(PasswordSyncQueue).where(
                         PasswordSyncQueue.user_id.in_(participant_user_ids),
                         PasswordSyncQueue.synced == False,  # noqa: E712
+                        PasswordSyncQueue.operation.in_(_CREDENTIAL_OPERATIONS),
                     )
                 )
             await self.session.execute(
