@@ -74,6 +74,9 @@
         "PORTAL_INSTANCE": "custom:0.25:512:2000",
         "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
         "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
+        // Staging's own R2 bucket (not shared with production): confirms the daily orphan
+        // VPN config sweep may run here (#17). Must equal the R2_BUCKET secret, else it's skipped.
+        "R2_SWEEP_BUCKET": "cyberx-files-staging",
         // ORG_ADDRESS (sender\'s postal address for email footers, CAN-SPAM / CASL) is a secret,
         // kept out of this public repo: wrangler secret put ORG_ADDRESS --env <env>
         "ALLOWED_HOSTS": "staging.events.cyberxredteam.org",

@@ -143,6 +143,7 @@ A daily job (`app/tasks/data_retention.py`) applies the retention periods publis
 **Notes:**
 - Each run writes one `DATA_RETENTION_RUN` audit entry holding counts only, and each person it deletes gets a `RETENTION_DELETE` entry holding only their user ID and the rule (`never_registered_invitees` or `inactive_accounts`). Both are kept past `RETENTION_LOG_DAYS`. Admin > Settings > Privacy & Data Retention shows the latest run and has a "Dry run now" button (`POST /api/admin/retention/dry-run`).
 - Review a dry run against a copy of production data before setting `RETENTION_ENABLED=true`.
+- **Orphan VPN config files** (`orphan_vpn_configs` rule): files under `vpn-configs/` in R2 that no VPN credential references and that are more than a day old are deleted. They're left behind when an R2 delete fails during a VPN delete. The rule runs only when `R2_SWEEP_BUCKET` equals `R2_BUCKET` (and R2 isn't stubbed): a bucket shared with another environment would lose that environment's files. It follows `RETENTION_ENABLED` like the other rules, so it only counts until retention is enabled.
 - Participant deletion (manual, data-deletion request, or retention) always removes the person's email/name copies from other tables. CPE certificate records keep the printed name so certificates stay verifiable.
 
 ---
@@ -342,6 +343,7 @@ Used for generating time-limited, secure download links for participant resource
 | `R2_SECRET_ACCESS_KEY` | No | Yes | No | `""` | R2 S3-compatible secret key. |
 | `R2_BUCKET` | No | Yes | No | `""` | R2 bucket name. |
 | `R2_CUSTOM_DOMAIN` | No | Yes | No | `""` | Custom domain for R2 bucket (optional, uses R2 default URL if empty). |
+| `R2_SWEEP_BUCKET` | No | Yes | Yes | `""` | Set to the same value as `R2_BUCKET` to confirm that bucket belongs to this environment only. Turns on the daily orphan VPN config sweep (see Data Retention). Leave empty if any other environment uses the bucket. |
 
 ### nginx Mode (`DOWNLOAD_LINK_MODE=nginx`)
 
