@@ -102,6 +102,19 @@ For instances provisioned through the platform's cloud infrastructure (OpenStack
 - An active event with an SSH key pair generated
 - The cloud-init template must install nginx with stream module
 
+**Who can provision a new instance, and when** (`POST /api/redirectors/provision-and-register`).
+Every provisioned instance is a paid VM, so the request is checked in this order before any provider call:
+
+1. **Minor clearance.** A participant under 18 needs an active guardian consent for the current event (the same rule as VPN, instances, TLS and CPE). Otherwise the request gets 403.
+2. **Template and event.** The template must be an active redirector template, and its event must be the active, unarchived event with an SSH key pair. Otherwise 422.
+3. **Availability.** The event's `vpn_available` must be on. While the event is in `test_mode`, sponsors may provision before that, to rehearse. This is the same rule as VPN requests. Otherwise 403. Admins skip this check.
+4. **Provider caps.** The provider's max instances in admin Settings apply to everyone, admins included, and so does the per-template cap once #35 lands. Otherwise 409 with the reason.
+5. **Per-user cap.** `redirector_max_per_user` in admin Settings (default 0 = unlimited) limits the user's **live** instances from redirector templates. Deleted instances don't count. If the user is at the cap, they get 409. Admins skip this check.
+
+Step 5 and the create itself run under a per-user Postgres advisory lock (`app/utils/provisioning.py`), so two simultaneous requests can't both slip under the cap. A second request that waits more than 20 s for the lock gets 409 "try again". Each request that holds the lock uses one extra pooled database connection for its duration. The provider cap (step 4) is best-effort under concurrency, as it is for participant instances.
+
+Each provision writes a `REDIRECTOR_INSTANCE_PROVISIONED` audit entry with the template, provider, `limit` and `per_user_count_before`.
+
 ---
 
 ## Permissions

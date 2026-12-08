@@ -25,10 +25,11 @@ import logging
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select, or_
+from sqlalchemy import func, select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.utils.clearance import require_cleared
 from app.dependencies import get_db, require_permission
 from app.models.user import User
 from app.models.redirector import Redirector, StreamConfig
@@ -47,6 +48,15 @@ from app.services.redirector_service import (
     NoBridgePortAvailableError,
 )
 from app.services.instance_service import InstanceService
+from app.services.instance_template_service import InstanceTemplateService
+from app.utils.provisioning import (
+    USER_REDIRECTOR_LOCK_NS,
+    ProvisioningBusy,
+    get_redirector_max_per_user,
+    is_admin,
+    provision_lock,
+    provisioning_open,
+)
 from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
 from app.models.cloud_init_template import CloudInitTemplate
@@ -404,6 +414,19 @@ def _is_redirector_template(template: InstanceTemplate) -> bool:
     return False
 
 
+async def _count_user_redirector_instances(db: AsyncSession, user_id: int) -> int:
+    """Live (not deleted) instances this user created from redirector templates."""
+    return (await db.execute(
+        select(func.count(Instance.id))
+        .join(InstanceTemplate, Instance.instance_template_id == InstanceTemplate.id)
+        .where(
+            Instance.created_by_user_id == user_id,
+            Instance.deleted_at.is_(None),
+            _is_redirector_template_filter(),
+        )
+    )).scalar_one()
+
+
 # ---------------------------------------------------------------------------
 # CyberX Redirector endpoints (static paths — must precede /{redirector_id})
 # ---------------------------------------------------------------------------
@@ -628,10 +651,19 @@ async def create_from_instance(
 async def provision_redirector_instance(
     payload: ProvisionRedirectorRequest,
     request: Request,
-    current_user: User = Depends(require_permission("redirectors.manage")),
+    current_user: User = Depends(require_cleared("redirectors.manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """Provision a new cloud instance from a redirector template.
+
+    Each VM costs money, so non-admins are gated (#128):
+    - participants under 18 need guardian clearance (require_cleared);
+    - provisioning must be open: the event's VPN is available, or the event is in
+      test mode and the user is a sponsor;
+    - provider caps (admin Settings) apply, via check_can_provision;
+    - at most ``redirector_max_per_user`` live redirector instances per user
+      (0 = unlimited), checked and created under a per-user advisory lock.
+    Admins bypass the availability gate and the per-user cap, not the provider caps.
 
     Returns the instance ID and status. The frontend polls /instance-status/{id}
     until ACTIVE, then calls /from-instance to complete registration.
@@ -639,7 +671,10 @@ async def provision_redirector_instance(
     # Validate template
     result = await db.execute(
         select(InstanceTemplate)
-        .options(selectinload(InstanceTemplate.cloud_init_template))
+        .options(
+            selectinload(InstanceTemplate.cloud_init_template),
+            selectinload(InstanceTemplate.event),
+        )
         .where(InstanceTemplate.id == payload.template_id)
     )
     template = result.scalar_one_or_none()
@@ -649,12 +684,11 @@ async def provision_redirector_instance(
             detail="Invalid or inactive redirector template.",
         )
 
-    event_svc = EventService(db)
-    event = await event_svc.get_active_event()
-    if not event:
+    event = template.event
+    if not event or not event.is_active or event.is_archived:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No active event.",
+            detail="This template's event is not the active event.",
         )
     if not event.ssh_private_key:
         raise HTTPException(
@@ -662,14 +696,54 @@ async def provision_redirector_instance(
             detail="Active event has no SSH key pair.",
         )
 
-    # Provision via existing InstanceService
-    instance_svc = InstanceService(db)
-    instance = await instance_svc.create_from_template(
-        template_id=payload.template_id,
-        name=payload.name,
-        assigned_to_user_id=current_user.id,
-        created_by_user_id=current_user.id,
-    )
+    admin = is_admin(current_user)
+    if not admin and not provisioning_open(current_user, event):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Redirector provisioning is not available yet for {event.name}.",
+        )
+
+    # Provider caps (and, with #35, per-template caps). Best-effort, as for
+    # participant instances: a global lock would serialize all provisioning.
+    can_provision, reason = await InstanceTemplateService(db).check_can_provision(template.id)
+    if not can_provision:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=reason)
+
+    limit = 0 if admin else await get_redirector_max_per_user(db)
+    try:
+        async with provision_lock(db, USER_REDIRECTOR_LOCK_NS, current_user.id):
+            count_before = await _count_user_redirector_instances(db, current_user.id)
+            if limit and count_before >= limit:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"You already have {count_before} redirector instance(s); "
+                        f"the limit is {limit}. Delete one before creating another."
+                    ),
+                )
+            try:
+                instance = await InstanceService(db).create_from_template(
+                    template_id=payload.template_id,
+                    name=payload.name,
+                    assigned_to_user_id=current_user.id,
+                    created_by_user_id=current_user.id,
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            except Exception:
+                logger.exception(
+                    "Failed to provision redirector instance (template %s, user %s)",
+                    template.id, current_user.id,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to provision redirector instance.",
+                )
+    except ProvisioningBusy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another redirector request of yours is still being processed. Try again in a moment.",
+        )
 
     audit = AuditService(db)
     await audit.log(
@@ -681,6 +755,9 @@ async def provision_redirector_instance(
             "template_id": template.id,
             "template_name": template.name,
             "name": payload.name,
+            "provider": template.provider,
+            "per_user_count_before": count_before,
+            "limit": limit,
         },
         ip_address=request.client.host if request.client else None,
     )
