@@ -441,6 +441,11 @@ function renderActionGroups() {
                                     <span class="badge bg-secondary">${stat.cancelled}</span>
                                     <div class="small text-muted">Cancelled</div>
                                 </div>` : ''}
+                                ${stat.expired > 0 ? `
+                                <div class="col">
+                                    <span class="badge bg-secondary">${stat.expired}</span>
+                                    <div class="small text-muted">Expired</div>
+                                </div>` : ''}
                             </div>
                         </div>
                         <div class="col-md-2 text-end">
@@ -477,6 +482,8 @@ window.showResponseDetails = function(actionTitle, batchId) {
             ? '<span class="badge badge-declined">Declined</span>'
             : action.status === 'cancelled'
             ? '<span class="badge bg-secondary">Cancelled</span>'
+            : action.status === 'expired'
+            ? '<span class="badge bg-secondary">Expired</span>'
             : '<span class="badge badge-pending">Pending</span>';
 
         const responseNote = action.response_note

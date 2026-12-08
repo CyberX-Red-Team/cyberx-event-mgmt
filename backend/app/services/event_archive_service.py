@@ -10,9 +10,13 @@ Archiving an event is a destructive multi-step operation that:
   - purges pending email queue rows whose user is an event participant
   - splits Discord invites: verified→null immediately; unverified→leave for the
     external Discord bot to revoke via GET/POST /api/bot/invites endpoints
+  - expires the event's still-pending participant actions (status 'expired'),
+    so the portal stops offering them and they can't be answered late (#48)
   - resets per-event workflow fields on participant User rows via the existing
     bulk_reset_workflow_state method (reset_event_participation=False,
-    reset_credentials=False — we preserve history + pandas passwords)
+    reset_credentials=False — we preserve history + pandas passwords), and
+    clears User.confirmed_in_person (set by answering an in_person_attendance
+    action; it's global, so it must not carry into the next event)
   - clears pending PasswordSyncQueue rows for participants and flips
     User.keycloak_synced=False on those users
   - detaches instance templates by nulling their event_id (templates become
@@ -24,6 +28,8 @@ Archiving an event is a destructive multi-step operation that:
     row. NO remote SSH/nginx teardown is performed: a platform redirector's
     box is the instance already destroyed above, and a BYOD redirector's box
     belongs to the participant and must never be touched.
+
+Unarchiving does not restore expired actions or confirmed_in_person.
 
 Preserved on archive:
   - CPECertificate, ParticipantAction, AuditLog, InstanceTemplate (row kept),
@@ -71,7 +77,7 @@ class EventArchiveService:
 
     # Step labels, in cascade order (also the progress "step" values).
     STEPS = ("jobs", "instances", "vpn", "tls", "ca", "emails", "discord",
-             "reset", "sync", "templates", "redirectors", "finalize")
+             "actions", "reset", "sync", "templates", "redirectors", "finalize")
 
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -112,8 +118,9 @@ class EventArchiveService:
         Returns a counts dict with keys:
             jobs_cancelled, instances_terminated, vpn_creds_deleted,
             tls_certs_deleted, ca_chains_destroyed, emails_purged,
-            invites_nulled_used, invites_queued_for_bot, users_reset,
-            sync_queue_cleared, templates_detached, participant_count
+            invites_nulled_used, invites_queued_for_bot, actions_expired,
+            users_reset, in_person_cleared, sync_queue_cleared,
+            templates_detached, participant_count
         """
         event = await self.session.get(Event, event_id)
         if not event:
@@ -141,7 +148,9 @@ class EventArchiveService:
             "emails_purged": 0,
             "invites_nulled_used": 0,
             "invites_queued_for_bot": 0,
+            "actions_expired": 0,
             "users_reset": 0,
+            "in_person_cleared": 0,
             "sync_queue_cleared": 0,
             "templates_detached": 0,
             "redirectors_removed_platform": 0,
@@ -190,9 +199,15 @@ class EventArchiveService:
         counts["invites_nulled_used"] = nulled_used
         counts["invites_queued_for_bot"] = queued_for_bot
 
+        await self._report("actions")
+        counts["actions_expired"] = await self._safe(
+            "actions", self._expire_pending_actions(event_id, dry_run))
+
         await self._report("reset")
         counts["users_reset"] = await self._safe(
             "reset", self._reset_participants(participant_user_ids, dry_run))
+        counts["in_person_cleared"] = await self._safe(
+            "in_person", self._clear_in_person(participant_user_ids, dry_run))
         await self._report("sync")
         counts["sync_queue_cleared"] = await self._safe(
             "sync", self._clear_keycloak_sync(participant_user_ids, dry_run))
@@ -468,6 +483,45 @@ class EventArchiveService:
                 logger.error("Discord invite null commit failed: %s", e)
                 await self.session.rollback()
         return nulled_used, queued_for_bot
+
+    async def _expire_pending_actions(self, event_id: int, dry_run: bool) -> int:
+        """Mark the event's still-pending actions 'expired'. Answered and
+        cancelled actions are kept as they are. Idempotent (a resumed archive
+        finds nothing left to expire)."""
+        from sqlalchemy import func
+        from app.models.participant_action import ActionStatus, ParticipantAction
+
+        where = (
+            ParticipantAction.event_id == event_id,
+            ParticipantAction.status == ActionStatus.PENDING.value,
+        )
+        count = (await self.session.execute(
+            select(func.count(ParticipantAction.id)).where(*where)
+        )).scalar_one()
+        if dry_run or not count:
+            return count
+        await self.session.execute(
+            update(ParticipantAction).where(*where).values(status=ActionStatus.EXPIRED.value)
+        )
+        await self.session.commit()
+        return count
+
+    async def _clear_in_person(self, participant_user_ids: list[int], dry_run: bool) -> int:
+        """Clear the global confirmed_in_person flag for this event's participants
+        (admins included), so it doesn't carry into the next event."""
+        if not participant_user_ids:
+            return 0
+        from sqlalchemy import func
+
+        where = (User.id.in_(participant_user_ids), User.confirmed_in_person.is_(True))
+        count = (await self.session.execute(
+            select(func.count(User.id)).where(*where)
+        )).scalar_one()
+        if dry_run or not count:
+            return count
+        await self.session.execute(update(User).where(*where).values(confirmed_in_person=False))
+        await self.session.commit()
+        return count
 
     async def _reset_participants(
         self, participant_user_ids: list[int], dry_run: bool

@@ -399,10 +399,11 @@ Archive an event once it's over (deactivate it first). Archiving **destroys** th
 - VPN credentials and TLS certificates deleted (database and R2);
 - Certificate Authorities torn down (step-ca containers and R2 signing keys);
 - queued emails purged and Discord invites handled;
-- participants' workflow state reset;
+- unanswered participant actions closed as **expired** (they disappear from the portal and can no longer be answered; answered ones are kept as they are);
+- participants' workflow state reset, including the in-person attendance flag;
 - instance templates detached and redirectors removed.
 
-CPE certificates, participation history, audit logs and user identities are kept.
+CPE certificates, participation history, audit logs and user identities are kept. Unarchiving doesn't reopen expired actions or restore in-person flags.
 
 **How it runs:**
 1. **Archive** opens a preview with the counts of what will be removed. Type the event year to confirm.
