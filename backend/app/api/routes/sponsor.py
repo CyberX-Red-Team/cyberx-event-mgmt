@@ -4,7 +4,7 @@ from typing import Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.api.exceptions import not_found, forbidden, bad_request, conflict, server_error
 from app.dependencies import get_db, require_permission, PermissionChecker
@@ -226,9 +226,8 @@ async def create_my_invitee(
     )
 
     if data.referrer_is_guardian:
-        # `invitee` belongs to the participant service's session, not `db`:
-        # write the link through `db` so the commit below saves it.
-        from sqlalchemy import update
+        # Write the link through `db`, the session committed below, rather than
+        # setting it on the service-loaded `invitee` (see #31).
         from app.models.guardian_consent import GuardianLinkStatus
         await db.execute(
             update(User).where(User.id == invitee.id).values(
@@ -470,8 +469,13 @@ async def reset_invitee_password(
     reset_token = secrets.token_urlsafe(32)
     reset_expires = datetime.now(timezone.utc) + timedelta(minutes=15)
 
-    invitee.password_reset_token = reset_token
-    invitee.password_reset_expires = reset_expires
+    # Write through the session we commit: invitee was loaded by the service, and
+    # setting attributes on it doesn't reach `db` if the two ever differ (#31).
+    await db.execute(
+        update(User)
+        .where(User.id == invitee.id)
+        .values(password_reset_token=reset_token, password_reset_expires=reset_expires)
+    )
     await db.commit()
 
     # Trigger PASSWORD_RESET workflow (sends reset link email)
