@@ -11,6 +11,8 @@ Rules (periods in app.config, defaults match the policy):
   inactive_accounts          2 years without taking part; notice 30 days before deletion
   logs                       security logs + email records older than 1 year
   event_closeout             remind admins to close out events 30 days after they end
+  keycloak_state_rows        pending Keycloak enable/disable rows older than 14 days
+                             (left behind when an event's Keycloak was torn down)
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ from app.config import Settings, get_settings
 from app.models.audit_log import AuditLog, EmailEvent, VPNRequest
 from app.models.email_queue import EmailQueue, EmailQueueStatus
 from app.models.event import Event, EventParticipation, ParticipationStatus
-from app.models.password_sync_queue import PasswordSyncQueue
+from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,10 @@ CLOSEOUT_REMINDER_EVERY_DAYS = 7
 EXEMPT_ROLES = ("admin", "sponsor")  # organizers/referrers (decided 2026-11-26)
 DELETION_WARNING_TEMPLATE = "account_deletion_warning"
 CLOSEOUT_TEMPLATE = "event_closeout_reminder"
+# Pending enable_user/disable_user rows expire after this many days (owner
+# decision 2026-12-07, issue #10). Safe: a new event's Keycloak gets the
+# correct enabled state when its users are created.
+KEYCLOAK_STATE_ROW_TTL_DAYS = 14
 
 
 def _utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -448,6 +454,31 @@ class RetentionService:
                 await asyncio.to_thread(client.delete_object, key)
         return {"deleted": len(old)}
 
+    # ------------------------------------------- rule: stale Keycloak state rows
+
+    async def purge_stale_keycloak_state_rows(self, dry_run: bool) -> dict:
+        """Delete pending enable_user/disable_user sync rows older than
+        KEYCLOAK_STATE_ROW_TTL_DAYS. They pile up only when an event's Keycloak
+        is gone while KEYCLOAK_URL is still set."""
+        cutoff = self.now - timedelta(days=KEYCLOAK_STATE_ROW_TTL_DAYS)
+        conds = (
+            PasswordSyncQueue.synced.is_(False),
+            PasswordSyncQueue.operation.in_(
+                (SyncOperation.ENABLE_USER.value, SyncOperation.DISABLE_USER.value)
+            ),
+            PasswordSyncQueue.created_at < cutoff,
+        )
+        if dry_run:
+            count = (await self.session.execute(
+                select(func.count()).select_from(PasswordSyncQueue).where(*conds)
+            )).scalar() or 0
+            return {"deleted": count}
+        res = await self.session.execute(
+            delete(PasswordSyncQueue).where(*conds).execution_options(synchronize_session=False)
+        )
+        await self.session.commit()
+        return {"deleted": res.rowcount or 0}
+
     # --------------------------------------------------------------- all rules
 
     async def run_all(self, dry_run: bool) -> dict:
@@ -460,6 +491,7 @@ class RetentionService:
             ("event_closeout", self.event_closeout_reminders),
             ("minors", self.minor_housekeeping),
             ("exports", self.purge_old_exports),
+            ("keycloak_state_rows", self.purge_stale_keycloak_state_rows),
         )
         for key, step in steps:
             try:

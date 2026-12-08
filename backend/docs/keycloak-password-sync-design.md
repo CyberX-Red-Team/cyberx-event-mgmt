@@ -475,6 +475,39 @@ def downgrade() -> None:
   - [ ] Test retry logic with Keycloak offline
   - [ ] Test background job execution
 
+## Account State Rows (enable/disable, issue #10)
+
+A deactivated user is **disabled** in Keycloak (`enabled=false`), not deleted; reactivation
+re-enables them. The same mechanism disables a minor whose access is suspended.
+
+**Desired-state rule** (`keycloak_sync_service.desired_keycloak_enabled`): enabled only if
+`User.is_active` and `participant_is_cleared(user, event)` (adults always; minors need an
+activated, unsuspended participation with valid guardian consent). The event is the active
+one, else the latest non-archived one (its Keycloak may still be up after the event).
+
+**Queueing** (`queue_keycloak_state_sync`, called in the same transaction as the change):
+admin edit or bulk activate/deactivate when `is_active` actually changes, and minor
+suspend/resume. A row is queued only when `PASSWORD_SYNC_ENABLED` and `KEYCLOAK_URL` are
+both set (the cron job's gate) and the user has a `pandas_username`. Deactivation also
+revokes the user's portal sessions.
+
+**Processing:** an `enable_user` / `disable_user` row doesn't carry the state; the job
+re-reads the rule at processing time, sends `PUT /users/{id}` with `{"enabled": ...}`, and
+rewrites the row's `operation` to what it applied. Row order therefore doesn't matter. A
+user not found in Keycloak counts as done. Creating a user (and both "already exists"
+paths, which update the profile) also sends the desired `enabled`, so a new event's
+Keycloak gets the right state when users are created.
+
+**Merge families** (`queue_user_sync`): pending rows only supersede pending rows of the same
+family: credentials (`create_user`, `update_password`), state (`enable_user`,
+`disable_user`), and `delete_user`. A password change never overwrites a pending disable,
+and vice versa. Older duplicate rows of a family are deleted.
+
+**Archive** keeps pending state rows (they hold no password, and the event's Keycloak may
+still be up) and still purges pending credential rows. The daily `data_retention` job
+deletes pending state rows older than 14 days (`KEYCLOAK_STATE_ROW_TTL_DAYS`), left behind
+when an event's Keycloak was torn down while `KEYCLOAK_URL` was still set.
+
 ## Security Considerations
 
 1. **Encryption Key Management**

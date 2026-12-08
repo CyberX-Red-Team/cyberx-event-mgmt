@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.email_queue import EmailQueue, EmailQueueStatus
 from app.models.event import Event, EventParticipation, ParticipationStatus, generate_slug
-from app.models.password_sync_queue import PasswordSyncQueue
+from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
 from app.models.tls_certificate import CAChain, TLSCertificate
 from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
@@ -236,6 +236,30 @@ class TestEventArchiveCascade:
             )
         ).scalars().all()
         assert len(other_pending) == 1
+
+    async def test_pending_state_rows_survive_archive(self, db_session: AsyncSession):
+        """A pending disable must survive: the event's Keycloak may still be up (#10)."""
+        event, user = await _seed_archivable_event(db_session)
+        disable = PasswordSyncQueue(user_id=user.id, username="kc.archive01",
+                                    operation=SyncOperation.DISABLE_USER.value, synced=False)
+        create = PasswordSyncQueue(user_id=user.id, username="kc.archive01",
+                                   operation=SyncOperation.CREATE_USER.value, synced=False)
+        db_session.add_all([disable, create])
+        await db_session.commit()
+        disable_id = disable.id
+
+        counts = await EventArchiveService(db_session).archive(event.id)
+
+        assert counts["sync_queue_cleared"] == 1
+        left = (
+            await db_session.execute(
+                select(PasswordSyncQueue.id, PasswordSyncQueue.operation).where(
+                    PasswordSyncQueue.user_id == user.id,
+                    PasswordSyncQueue.synced == False,  # noqa: E712
+                )
+            )
+        ).all()
+        assert [(r.id, r.operation) for r in left] == [(disable_id, "disable_user")]
 
     async def test_email_queue_purged_for_participants(self, db_session: AsyncSession):
         event, user = await _seed_archivable_event(db_session)
