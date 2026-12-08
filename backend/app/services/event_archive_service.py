@@ -3,7 +3,11 @@
 Archiving an event is a destructive multi-step operation that:
   - cancels scheduled APScheduler jobs tied to the event
   - terminates provider VMs (OpenStack/DigitalOcean) and soft-marks instance rows
-  - hard-deletes VPN credentials (DB row + R2 config file)
+  - hard-deletes the event's whole VPN pool (#46: every row with its event_id,
+    plus legacy unscoped rows on its instances or participants), DB row + R2
+    config file, in chunks with progress; a row whose file isn't deleted is
+    kept and listed as a failure (rerun to retry). Unscoped rows not tied to
+    the event are left and counted (vpn_unscoped_remaining)
   - hard-deletes TLS certificates (DB row + R2 cert bundle + R2 encrypted key)
   - tears down the per-event step-ca (sidecar container removal + R2 signing
     material); a chain whose sidecar isn't confirmed removed is kept for a retry
@@ -52,10 +56,11 @@ import logging
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.models.email_queue import EmailQueue, EmailQueueStatus
 from app.models.event import Event, EventParticipation
 from app.models.instance import Instance
@@ -70,11 +75,15 @@ from app.services.email_queue_service import EmailQueueService
 from app.services.instance_service import InstanceService
 from app.services.participant_service import ParticipantService
 from app.services.stepca_service import StepCAService, certificate_r2_keys
-from app.services.vpn_service import VPNService
+from app.services.vpn_delete_service import delete_credentials_chunked
 from app.tasks.scheduler import get_scheduler
 from app.utils.external_stubs import externals_stubbed
+from app.utils.r2_client import R2Client
 
 logger = logging.getLogger(__name__)
+
+# Cap on per-file VPN failure lines in the archive job's failures list.
+MAX_VPN_FAILURE_LINES = 20
 
 # Pending sync rows that archive purges (they carry an encrypted password).
 _CREDENTIAL_OPERATIONS = (SyncOperation.CREATE_USER.value, SyncOperation.UPDATE_PASSWORD.value)
@@ -125,6 +134,7 @@ class EventArchiveService:
 
         Returns a counts dict with keys:
             jobs_cancelled, instances_terminated, vpn_creds_deleted,
+            vpn_unscoped_remaining (unscoped VPN rows left behind; a warning),
             tls_certs_deleted, ca_chains_destroyed, emails_purged,
             invites_nulled_used, invites_queued_for_bot, actions_expired,
             users_reset, in_person_cleared, sync_queue_cleared,
@@ -151,6 +161,7 @@ class EventArchiveService:
             "instances_terminated": 0,
             "instances_failed": 0,
             "vpn_creds_deleted": 0,
+            "vpn_unscoped_remaining": 0,
             "tls_certs_deleted": 0,
             "ca_chains_destroyed": 0,
             "emails_purged": 0,
@@ -185,9 +196,11 @@ class EventArchiveService:
         self.failures.extend(instance_failures)
 
         vpn_ids = await self._safe(
-            "collect_vpn", self._collect_vpn_ids(instance_ids, participant_user_ids),
+            "collect_vpn", self._collect_vpn_ids(event_id, participant_user_ids),
             default=[])
-        await self._report("vpn")
+        counts["vpn_unscoped_remaining"] = await self._safe(
+            "count_unscoped_vpn", self._count_unscoped_remaining(vpn_ids))
+        await self._report("vpn", done=0, total=len(vpn_ids))
         counts["vpn_creds_deleted"] = await self._safe(
             "vpn", self._delete_vpn_credentials(vpn_ids, dry_run))
 
@@ -333,39 +346,76 @@ class EventArchiveService:
             return 0, [f"instance termination step failed: {e}"]
 
     async def _collect_vpn_ids(
-        self, instance_ids: list[int], participant_user_ids: list[int]
+        self, event_id: int, participant_user_ids: list[int]
     ) -> list[int]:
-        """VPNs attached to this event's instances OR assigned to participants."""
-        filters = []
-        if instance_ids:
-            filters.append(VPNCredential.assigned_to_instance_id.in_(instance_ids))
+        """The event's whole VPN pool (#46), plus legacy unscoped rows
+        (``event_id IS NULL``) on any of its instances, deleted ones included,
+        or held by its participants. Rows scoped to another event are never
+        touched, even when a participant of this event holds them."""
+        all_instance_ids = select(Instance.id).where(Instance.event_id == event_id)
+        legacy = [VPNCredential.assigned_to_instance_id.in_(all_instance_ids)]
         if participant_user_ids:
-            filters.append(VPNCredential.assigned_to_user_id.in_(participant_user_ids))
-        if not filters:
-            return []
-        from sqlalchemy import or_
-
+            legacy.append(VPNCredential.assigned_to_user_id.in_(participant_user_ids))
         rows = (
             await self.session.execute(
-                select(VPNCredential.id).where(or_(*filters))
+                select(VPNCredential.id).where(or_(
+                    VPNCredential.event_id == event_id,
+                    and_(VPNCredential.event_id.is_(None), or_(*legacy)),
+                )).order_by(VPNCredential.id)
             )
         ).scalars().all()
         return list(rows)
 
+    async def _count_unscoped_remaining(self, collected_ids: list[int]) -> int:
+        """Unscoped rows this archive won't delete (shown as a warning)."""
+        unscoped = (
+            await self.session.execute(
+                select(func.count()).select_from(VPNCredential)
+                .where(VPNCredential.event_id.is_(None))
+            )
+        ).scalar() or 0
+        if not collected_ids:
+            return unscoped
+        collected_unscoped = 0
+        for start in range(0, len(collected_ids), 1000):  # bounded IN lists
+            collected_unscoped += (
+                await self.session.execute(
+                    select(func.count()).select_from(VPNCredential).where(
+                        VPNCredential.event_id.is_(None),
+                        VPNCredential.id.in_(collected_ids[start:start + 1000]),
+                    )
+                )
+            ).scalar() or 0
+        return unscoped - collected_unscoped
+
     async def _delete_vpn_credentials(self, vpn_ids: list[int], dry_run: bool) -> int:
+        """Delete rows and their R2 files in chunks, reporting progress per
+        chunk (the heartbeat keeps a long delete from looking stale). A row
+        whose file wasn't deleted is kept and listed in ``self.failures``, so
+        the job ends partial and a rerun retries it."""
         if not vpn_ids:
             return 0
         if dry_run:
             return len(vpn_ids)
-        try:
-            service = VPNService(self.session)
-            deleted, failed, errors = await service.delete_credentials(vpn_ids)
-            for err in errors:
-                logger.warning("VPN deletion error during archive: %s", err)
-            return deleted
-        except Exception as e:
-            logger.error("VPN credential deletion failed: %s", e)
-            return 0
+
+        async def on_chunk(done: int, total: int, _chunk) -> None:
+            await self._report("vpn", done=done, total=total)
+
+        r2 = R2Client.from_settings()
+        result = await delete_credentials_chunked(
+            self.session, vpn_ids, r2.delete_object,
+            parallelism=get_settings().VPN_IMPORT_R2_PARALLELISM,
+            on_chunk=on_chunk,
+            keep_rows_on_r2_failure=True,
+        )
+        keys = result.failed_keys
+        for key in keys[:MAX_VPN_FAILURE_LINES]:
+            self.failures.append(f"VPN config file not deleted (row kept): {key}")
+        if len(keys) > MAX_VPN_FAILURE_LINES:
+            self.failures.append(
+                f"...and {len(keys) - MAX_VPN_FAILURE_LINES} more VPN config files not deleted"
+            )
+        return len(result.deleted_ids)
 
     async def _delete_tls_certificates(self, event_id: int, dry_run: bool) -> int:
         certs = (

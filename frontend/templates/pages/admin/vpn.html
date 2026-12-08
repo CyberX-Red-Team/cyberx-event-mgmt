@@ -76,7 +76,8 @@
         <div class="text-nowrap ms-3">
             <button class="btn btn-sm btn-outline-dark me-2" onclick="showUnscopedCredentials()">Show unscoped</button>
             {% if 'vpn.manage_pool' in perms %}
-            <button class="btn btn-sm btn-dark" onclick="showAttributeModal()">Attribute to event&hellip;</button>
+            <button class="btn btn-sm btn-dark me-2" onclick="showAttributeModal()">Attribute to event&hellip;</button>
+            <button class="btn btn-sm btn-outline-danger" onclick="deleteUnscopedVPNs()">Delete unscoped&hellip;</button>
             {% endif %}
         </div>
     </div>
@@ -275,6 +276,12 @@
                 <button class="btn btn-sm btn-danger me-2" id="deleteSelectedBtn" onclick="deleteSelectedVPNs()" style="display: none;">
                     <i data-feather="trash-2" class="me-1"></i> Delete Selected (<span id="selectedCount">0</span>)
                 </button>
+                {% if 'vpn.manage_pool' in perms %}
+                <button class="btn btn-sm btn-outline-danger me-2" id="deleteEventPoolBtn" onclick="deleteEventPool()" style="display: none;"
+                        title="Delete every VPN credential of the selected event">
+                    <i data-feather="trash-2" class="me-1"></i> Delete this event's pool&hellip;
+                </button>
+                {% endif %}
                 <button class="btn btn-sm btn-outline-danger" id="deleteAllBtn" onclick="deleteAllVPNs()">
                     <i data-feather="trash-2" class="me-1"></i> Delete All
                 </button>
@@ -846,7 +853,15 @@ function renderPagination(currentPage, totalPages, total) {
     feather.replace();
 }
 
+function updateEventPoolButton() {
+    const btn = document.getElementById('deleteEventPoolBtn');
+    if (!btn) return;
+    const v = document.getElementById('eventFilter').value;
+    btn.style.display = v && v !== 'unscoped' ? '' : 'none';
+}
+
 function applyFilters() {
+    updateEventPoolButton();
     loadStats();
     loadVPNCredentials(1);
 }
@@ -854,6 +869,7 @@ function applyFilters() {
 function clearFilters() {
     document.getElementById('searchInput').value = '';
     document.getElementById('eventFilter').value = '';
+    updateEventPoolButton();
     document.getElementById('availableFilter').value = '';
     document.getElementById('assignmentTypeFilter').value = '';
     document.getElementById('vpnGroupByFilter').value = '';
@@ -1388,34 +1404,91 @@ async function deleteSelectedVPNs() {
     }
 }
 
-async function deleteAllVPNs() {
-    const totalCount = document.getElementById('statTotal').textContent;
+const DELETE_ALL_PHRASE = 'DELETE ALL VPN CREDENTIALS';
 
-    if (!confirm(`Are you sure you want to delete ALL ${totalCount} VPN credentials? This action cannot be undone and will permanently remove all VPN configs from the system.`)) {
-        return;
-    }
-
-    // Double confirmation for delete all
-    if (!confirm('This is your final warning. Click OK to permanently delete all VPN credentials.')) {
-        return;
-    }
-
+// Queue a delete job and start polling it (shared by the delete actions below)
+async function queueVPNDelete(url, body, label) {
     try {
-        const response = await csrfFetch('/api/vpn/delete-all', {
-            method: 'POST'
+        const response = await csrfFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
         });
-
         const data = await response.json();
-
         if (response.ok && data.success && data.job_id) {
-            _vpnDeleteStartPolling(data.job_id, `Delete all ${totalCount} credential(s)`);
+            _vpnDeleteStartPolling(data.job_id, label);
         } else {
-            showToast(data.detail || data.message || 'Failed to queue delete-all', 'danger');
+            showToast(data.detail || data.message || 'Failed to queue the delete', 'danger');
+            loadStats();
         }
     } catch (error) {
-        console.error('Error queueing delete-all:', error);
-        showToast('An error occurred while queueing delete-all', 'danger');
+        console.error('Error queueing VPN delete:', error);
+        showToast('An error occurred while queueing the delete', 'danger');
     }
+}
+
+async function deleteAllVPNs() {
+    // The stat cards follow the event filter; delete-all is global, so ask for the global total.
+    let totalCount = '?';
+    try {
+        const r = await csrfFetch('/api/vpn/stats');
+        if (r.ok) totalCount = (await r.json()).total_credentials;
+    } catch (e) { /* show "?" */ }
+
+    const typed = prompt(
+        `This deletes ALL ${totalCount} VPN credentials in EVERY event, including the next event's pool, ` +
+        `and their config files. It cannot be undone. To end an event, archive it instead.\n\n` +
+        `Type ${DELETE_ALL_PHRASE} to confirm:`
+    );
+    if (typed === null) return;
+    if (typed.trim() !== DELETE_ALL_PHRASE) {
+        showToast('Confirmation phrase did not match; nothing was deleted', 'warning');
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-all', { confirm: DELETE_ALL_PHRASE },
+        `Delete all ${totalCount} credential(s)`);
+}
+
+async function deleteUnscopedVPNs() {
+    const count = lastUnscopedCount;
+    if (!count) return;
+    if (!confirm(`Delete all ${count} unscoped VPN credential(s) and their config files? ` +
+                 `Only do this once you're sure they belong to a past event. This cannot be undone.`)) {
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-unscoped', { expected_count: count },
+        `Delete ${count} unscoped credential(s)`);
+}
+
+async function deleteEventPool() {
+    const eventId = parseInt(document.getElementById('eventFilter').value, 10);
+    if (!eventId) return;
+    const name = eventLabel(eventId);
+    let count = null;
+    try {
+        const r = await csrfFetch(`/api/vpn/stats?event_id=${eventId}`);
+        if (r.ok) count = (await r.json()).total_credentials;
+    } catch (e) { /* handled below */ }
+    if (count == null) {
+        showToast('Could not load the event\'s pool size', 'danger');
+        return;
+    }
+    if (count === 0) {
+        showToast(`${escapeHtmlText(name)} has no VPN credentials`, 'info');
+        return;
+    }
+    const typed = prompt(
+        `Delete all ${count} VPN credential(s) of "${name}" and their config files? ` +
+        `This includes credentials assigned to participants and instances. It cannot be undone.\n\n` +
+        `Type ${count} to confirm:`
+    );
+    if (typed === null) return;
+    if (typed.trim() !== String(count)) {
+        showToast('Count did not match; nothing was deleted', 'warning');
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-by-event', { event_id: eventId, expected_count: count },
+        `Delete ${count} credential(s) of ${escapeHtmlText(name)}`);
 }
 
 // Utility functions

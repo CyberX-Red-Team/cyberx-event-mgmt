@@ -1043,8 +1043,12 @@ VPN imports run **asynchronously** in a background job so the admin UI does
 not block on large ZIPs. The flow is:
 
 1. **Prepare ZIP file**: Contains WireGuard `.conf` files.
-2. **Upload**: Admin uploads via `POST /api/vpn/import`. The upload is
-   staged to R2 and a `vpn_import_jobs` row is created in `pending` state.
+2. **Upload**: Admin picks the **event** the configs are for (the active
+   event is preselected; an inactive event being prepared is fine, an
+   archived one isn't) and uploads via `POST /api/vpn/import?event_id=N`.
+   The upload is staged to R2 and a `vpn_import_jobs` row is created in
+   `pending` state. Every imported credential belongs to that event: VPN
+   pools are per event, and assignment only draws from the event's own pool.
 3. **Queue response**: The endpoint returns immediately with the job id.
 4. **Background processing**: A scheduled task picks up pending jobs every
    30 seconds, parses the ZIP cooperatively, deduplicates against existing
@@ -1085,6 +1089,35 @@ Related endpoints:
 - `GET /api/vpn/import-jobs` — recent jobs (history)
 - `POST /api/vpn/import-jobs/{id}/retry` — retry a failed job
 - `DELETE /api/vpn/import-jobs/{id}` — delete a completed/failed job
+
+### Deleting VPN Credentials
+
+Deletes run as background jobs (progress via `GET /api/vpn/delete-jobs/{id}`)
+and remove each credential's R2 config file too. Normally you don't delete
+by hand: **archiving an event deletes its whole pool**.
+
+- **Delete Selected** (`POST /api/vpn/bulk-delete`): the ticked rows.
+- **Delete this event's pool** (`POST /api/vpn/delete-by-event`, body
+  `{event_id, expected_count}`): shown when the Event filter is set to one
+  event; you type the pool size to confirm. For a pool imported into the
+  wrong event, or a cancelled event.
+- **Delete unscoped** (`POST /api/vpn/delete-unscoped`, body
+  `{expected_count}`): every credential with no event, from the warning
+  banner. Only once you know they belong to a past event.
+- **Delete All** (`POST /api/vpn/delete-all`, body
+  `{"confirm": "DELETE ALL VPN CREDENTIALS"}`): every credential in every
+  event, including the next event's pool. You type the phrase to confirm.
+  Avoid it between events; archive instead.
+
+`expected_count` must match the current count (409 otherwise), so nobody
+deletes rows they didn't see. Each queued delete is audited as
+`VPN_DELETE_QUEUED`. Deleting credentials never revokes the WireGuard peers on
+the VPN server.
+
+**Unscoped credentials** were imported before VPN pools were per event
+(v1.14). They're never assigned. The VPN page shows a banner with their count:
+**Attribute to event…** moves them into an event's pool (not an archived
+one), **Delete unscoped…** removes them.
 
 ---
 
@@ -1428,6 +1461,18 @@ The `bulk_invite` workflow email typically includes:
    a. Manually resend individual invitations via admin panel
    b. Toggle is_active off/on to trigger workflow (only new 50 receive emails)
 ```
+
+### End of Event
+
+1. **Deactivate** the event.
+2. **Archive** it (Admin → Events). This deletes the event's whole VPN pool
+   (database and R2), with its instances, certificates and the rest of the
+   cascade; see [EVENT_MANAGEMENT.md](EVENT_MANAGEMENT.md#archiving-an-event).
+3. **Retire the WireGuard peers on the VPN server by hand.** The portal never
+   revokes server-side peers.
+4. Import the next event's configs **into that event** (it can still be
+   inactive). Don't use Delete All between events: it would also wipe a pool
+   already imported for the next event.
 
 ### Event Settings Guide
 
@@ -2100,15 +2145,13 @@ WHERE u.email = 'admin@example.com'
 
 #### Orphaned VPN Credentials
 
-**Issue**: VPN assigned but user deleted
+**Issue**: VPN credentials left over from a past event, or with no event.
 
-**Fix:**
-```sql
-UPDATE vpn_credentials
-SET assigned_to_user_id = NULL,
-    assigned_at = NULL
-WHERE assigned_to_user_id NOT IN (SELECT id FROM users);
-```
+A deleted user's credentials keep their event (the user link is cleared
+automatically), so the event's archive deletes them. Credentials with no
+event ("unscoped", imported before v1.14) show in a banner on the VPN page:
+set the Event filter to **Unscoped (legacy)** to see them, then
+**Attribute to event…** or **Delete unscoped…**. No SQL needed.
 
 #### Missing Event Participations
 

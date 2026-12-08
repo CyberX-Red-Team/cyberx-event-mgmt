@@ -17,9 +17,11 @@ class VPNDeleteJobStatus(str, enum.Enum):
 
 
 class VPNDeleteJobMode(str, enum.Enum):
-    """Whether the job deletes a specific id list or every credential."""
-    BY_IDS = "by_ids"  # uses target_ids
-    ALL = "all"  # ignores target_ids; resolves at processing time
+    """Which credentials a job deletes. All but by_ids resolve at processing time."""
+    BY_IDS = "by_ids"  # target_ids = {"items": [ids]}
+    ALL = "all"  # every credential; target_ids unused
+    BY_EVENT = "by_event"  # one event's pool; target_ids = {"event_id": n}
+    UNSCOPED = "unscoped"  # rows with no event (imported before #46); target_ids unused
 
 
 class VPNDeleteJob(Base):
@@ -44,8 +46,8 @@ class VPNDeleteJob(Base):
     )
 
     mode = Column(String(20), nullable=False, default=VPNDeleteJobMode.BY_IDS.value)
-    # JSON list of integers; only meaningful when mode=by_ids. For mode=all,
-    # the worker resolves the list at processing time.
+    # by_ids: {"items": [ids]}; by_event: {"event_id": n}; all/unscoped: NULL.
+    # Read in Python only; never filter on it in SQL.
     target_ids = Column(JsonType, nullable=True)
 
     # Status / progress
