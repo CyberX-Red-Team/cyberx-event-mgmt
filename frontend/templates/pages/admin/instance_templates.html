@@ -200,6 +200,12 @@
                         </select>
                     </div>
 
+                    <div class="mb-3">
+                        <label class="form-label" for="templateMaxInstances">Max instances</label>
+                        <input type="number" class="form-control" id="templateMaxInstances" min="0" step="1" placeholder="No limit">
+                        <div class="form-text">Live instances allowed from this template, for everyone including admins. Blank or 0 = no template limit. The provider limit in Settings still applies.</div>
+                    </div>
+
                     <hr class="my-3">
                     <h6 class="fw-semibold mb-3">Redirector Configuration</h6>
                     <div class="mb-3">
@@ -503,7 +509,11 @@ function renderTemplates(items) {
     }
 
     tbody.innerHTML = items.map(t => {
-        const usage = t.current_instance_count || 0;
+        const used = Number(t.current_instance_count) || 0;
+        const usage = t.max_instances > 0
+            ? `${used} / ${Number(t.max_instances)}` +
+              (used >= t.max_instances ? ' <span class="badge bg-warning text-dark ms-1">Full</span>' : '')
+            : `${used}`;
         const statusBadge = t.is_active ?
             '<span class="badge bg-success">Active</span>' :
             '<span class="badge bg-secondary">Inactive</span>';
@@ -599,6 +609,7 @@ function showCreateModal() {
     document.getElementById('templateId').value = '';
     document.getElementById('templateIsRedirector').checked = false;
     document.getElementById('templateSshUsername').value = 'root';
+    document.getElementById('templateMaxInstances').value = '';
     toggleRedirectorFields();
     toggleProviderFields();
     templateModal.show();
@@ -621,6 +632,7 @@ async function editTemplate(templateId) {
 
         document.getElementById('templateIsRedirector').checked = template.is_redirector || false;
         document.getElementById('templateSshUsername').value = template.ssh_username || 'root';
+        document.getElementById('templateMaxInstances').value = template.max_instances || '';
         toggleRedirectorFields();
 
         toggleProviderFields();
@@ -642,6 +654,14 @@ async function editTemplate(templateId) {
     }
 }
 
+// Max instances input: blank → null (no template limit), else a whole number
+function parseMaxInstances() {
+    const raw = document.getElementById('templateMaxInstances').value.trim();
+    if (raw === '') return null;
+    const n = parseInt(raw, 10);
+    return Number.isNaN(n) ? null : n;
+}
+
 // Save template
 async function saveTemplate() {
     const templateId = document.getElementById('templateId').value;
@@ -659,6 +679,7 @@ async function saveTemplate() {
             parseInt(document.getElementById('templateLicense').value) : null,
         is_redirector: document.getElementById('templateIsRedirector').checked,
         ssh_username: document.getElementById('templateSshUsername').value || 'root',
+        max_instances: parseMaxInstances(),
     };
 
     if (provider === 'openstack') {
@@ -684,6 +705,7 @@ async function saveTemplate() {
                     event_id: data.event_id,
                     is_redirector: data.is_redirector,
                     ssh_username: data.ssh_username,
+                    max_instances: data.max_instances,
                 })
             });
         } else {

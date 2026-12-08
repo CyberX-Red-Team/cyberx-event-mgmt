@@ -25,6 +25,8 @@ class InstanceTemplateCreate(BaseModel):
     event_id: Optional[int] = None
     is_redirector: bool = False
     ssh_username: str = Field(default="root", max_length=50)
+    # Max live instances from this template; None or 0 = no template limit
+    max_instances: Optional[int] = Field(None, ge=0)
 
 
 class InstanceTemplateUpdate(BaseModel):
@@ -36,6 +38,8 @@ class InstanceTemplateUpdate(BaseModel):
     ssh_username: Optional[str] = Field(None, max_length=50)
     # event_id: None detaches; int assigns (must be a non-archived event)
     event_id: Optional[int] = None
+    # None (sent explicitly) or 0 clears the template limit
+    max_instances: Optional[int] = Field(None, ge=0)
 
 
 class InstanceTemplateResponse(BaseModel):
@@ -60,6 +64,8 @@ class InstanceTemplateResponse(BaseModel):
     is_active: bool
     is_redirector: bool = False
     ssh_username: str = "root"
+    max_instances: Optional[int] = None
+    current_instance_count: Optional[int] = None  # Computed: live instances from this template
     created_at: datetime
     updated_at: datetime
 

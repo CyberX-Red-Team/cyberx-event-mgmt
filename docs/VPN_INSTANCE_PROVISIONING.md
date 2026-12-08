@@ -615,6 +615,7 @@ POST /api/vpn/bulk-update-assignment-type
 [Upload] → INSTANCE_AUTO_ASSIGN, is_available=true
     ↓
 [Event with vpn_available=true] → Instance created
+    (or test_mode=true and a sponsor provisions: a "test_mode_rehearsal", which also gets a VPN)
     ↓
 [VPN Assigned] → assigned_to_instance_id set, is_available=false
     ↓

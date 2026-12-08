@@ -32,6 +32,9 @@ class InstanceTemplateService:
         license_product_id: Optional[int] = None,
         description: Optional[str] = None,
         created_by_user_id: Optional[int] = None,
+        max_instances: Optional[int] = None,
+        is_redirector: bool = False,
+        ssh_username: str = "root",
     ) -> InstanceTemplate:
         """Create a new instance template.
 
@@ -48,6 +51,9 @@ class InstanceTemplateService:
             license_product_id: License product to assign (optional)
             description: Template description (optional)
             created_by_user_id: User creating the template (optional)
+            max_instances: Template instance cap; None or 0 = no limit (optional)
+            is_redirector: Redirector template (optional)
+            ssh_username: SSH user for redirector management (optional)
 
         Returns:
             Created InstanceTemplate
@@ -80,6 +86,9 @@ class InstanceTemplateService:
             license_product_id=license_product_id,
             event_id=event_id,
             created_by_user_id=created_by_user_id,
+            max_instances=max_instances,
+            is_redirector=is_redirector,
+            ssh_username=ssh_username or "root",
         )
 
         self.session.add(template)
@@ -244,6 +253,23 @@ class InstanceTemplateService:
         )
         return result.scalar() or 0
 
+    async def get_instance_counts(self, template_ids: List[int]) -> dict[int, int]:
+        """Live (non-deleted) instance counts for several templates in one query.
+        Templates with no instances are reported as 0."""
+        if not template_ids:
+            return {}
+        result = await self.session.execute(
+            select(Instance.instance_template_id, func.count(Instance.id))
+            .where(
+                Instance.instance_template_id.in_(template_ids),
+                Instance.deleted_at.is_(None),
+            )
+            .group_by(Instance.instance_template_id)
+        )
+        counts = {tid: 0 for tid in template_ids}
+        counts.update({tid: n for tid, n in result.all()})
+        return counts
+
     async def get_provider_instance_count(self, provider: str) -> int:
         """Get count of instances for a specific provider.
 
@@ -309,6 +335,9 @@ class InstanceTemplateService:
         if not template.is_active:
             return False, "Template is not active"
 
+        if template.event is None:
+            return False, "Template is not assigned to an event"
+
         # Check event is active
         if not template.event.is_active:
             return False, "Event is not active"
@@ -316,6 +345,15 @@ class InstanceTemplateService:
         # Check if archived
         if template.event.is_archived:
             return False, "Event is archived"
+
+        # Per-template limit (#35); None or 0 = no template limit
+        if template.max_instances:
+            count = await self.get_instance_count(template.id)
+            if count >= template.max_instances:
+                return False, (
+                    f"Template '{template.name}' is at its limit of "
+                    f"{template.max_instances} instances"
+                )
 
         # Check provider-level instance limit
         provider_max = await self.get_provider_max_instances(template.provider)

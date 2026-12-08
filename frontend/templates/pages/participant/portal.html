@@ -1138,7 +1138,7 @@ let currentEvent = null;  // Store current event data globally
 const currentUser = {
     id: {{ current_user.id }},
     role: '{{ current_user.role }}',
-    isSponsor: {{ 'true' if current_user.role == 'sponsor' or current_user.is_sponsor_role else 'false' }},
+    isSponsor: {{ 'true' if is_sponsor(current_user) else 'false' }},
     permissions: {{ current_user.get_effective_permissions() | list | tojson }}
 };
 
@@ -1617,22 +1617,29 @@ async function loadAvailableTemplates() {
             }
 
             templatesList.innerHTML = templates.map(t => {
+                const capped = t.max_instances > 0;
+                const atCapacity = capped && t.current_instance_count >= t.max_instances;
+                const usage = capped
+                    ? `<br><strong>Instances:</strong> ${Number(t.current_instance_count) || 0} / ${Number(t.max_instances)}` +
+                      (atCapacity ? ' <span class="badge bg-warning text-dark ms-1">At capacity</span>' : '')
+                    : '';
                 return `
                     <div class="col-md-6 mb-3">
                         <div class="card h-100">
                             <div class="card-body">
-                                <h6 class="card-title">${t.name}</h6>
-                                <p class="card-text small text-muted">${t.description || ''}</p>
+                                <h6 class="card-title">${escapeAttr(t.name)}</h6>
+                                <p class="card-text small text-muted">${escapeAttr(t.description || '')}</p>
                                 <div class="small">
-                                    <strong>Provider:</strong> ${t.provider}<br>
-                                    <strong>Cloud-Init:</strong> ${t.cloud_init_template_name || 'None'}<br>
-                                    <strong>License:</strong> ${t.license_product_name || 'None'}
+                                    <strong>Provider:</strong> ${escapeAttr(t.provider)}<br>
+                                    <strong>Cloud-Init:</strong> ${escapeAttr(t.cloud_init_template_name || 'None')}<br>
+                                    <strong>License:</strong> ${escapeAttr(t.license_product_name || 'None')}${usage}
                                 </div>
                             </div>
                             ${hasPermission('instances.provision') ? `<div class="card-footer">
-                                <button class="btn btn-sm btn-primary w-100"
-                                        onclick="showProvisionModal(${t.id}, '${t.name}')">
-                                    <i data-feather="plus"></i> Provision
+                                <button class="btn btn-sm btn-primary w-100" ${atCapacity ? 'disabled' : ''}
+                                        data-template-name="${escapeAttr(t.name)}"
+                                        onclick="showProvisionModal(${Number(t.id)}, this.dataset.templateName)">
+                                    <i data-feather="plus"></i> ${atCapacity ? 'At capacity' : 'Provision'}
                                 </button>
                             </div>` : ''}
                         </div>
@@ -2088,6 +2095,13 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+// Escapes for element text and attribute values (quotes included).
+function escapeAttr(text) {
+    return String(text ?? '').replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[c]);
 }
 
 function parseApiError(detail, fallback) {
@@ -2757,8 +2771,9 @@ document.addEventListener('DOMContentLoaded', async function() {
         }
     }
 
-    // Check if VPN is available and user has instance permissions
-    if (currentEvent && currentEvent.vpn_available && hasPermission('instances.view')) {
+    // Instances open with the VPN: vpn_available, or test mode for sponsors (same rule as the API)
+    const provisioningOpen = currentEvent && (currentEvent.vpn_available || (currentEvent.test_mode && currentUser.isSponsor));
+    if (provisioningOpen && hasPermission('instances.view')) {
         document.getElementById('instanceProvisioningSection').style.display = 'block';
         provisionModal = new bootstrap.Modal(document.getElementById('provisionModal'));
         await loadAvailableTemplates();

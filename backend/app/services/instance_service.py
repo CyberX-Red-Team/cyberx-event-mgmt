@@ -27,6 +27,10 @@ class InstanceDeletionError(Exception):
     """
 
 
+class ProvisioningRefused(Exception):
+    """A template or provider cap refused the create (routes answer 409 with the reason)."""
+
+
 class InstanceService:
     """Provider-agnostic instance management service."""
 
@@ -50,13 +54,15 @@ class InstanceService:
         created_by_user_id: int | None = None,
         user_data: str | None = None,
         ssh_public_key: str | None = None,
+        test_mode_rehearsal: bool = False,
     ) -> Instance:
         """Create instance on any cloud provider and track in DB.
 
         This method handles:
         - Provider selection via factory
         - Cloud-init template rendering
-        - VPN assignment (if event has vpn_available=True)
+        - VPN assignment (if event has vpn_available=True, or the event is in
+          test mode and this is a sponsor rehearsal: test_mode_rehearsal=True)
         - License token generation
         - SSH key injection
         - Instance creation on provider
@@ -77,6 +83,8 @@ class InstanceService:
             created_by_user_id: User ID who created instance
             user_data: Raw cloud-init user data (overrides template)
             ssh_public_key: Individual SSH public key
+            test_mode_rehearsal: A sponsor is provisioning before vpn_available
+                while the event is in test mode; assign a VPN anyway
 
         Returns:
             Created Instance object
@@ -131,6 +139,7 @@ class InstanceService:
                 name=name,
                 template_id=template_id,
                 user_data=user_data,
+                test_mode_rehearsal=test_mode_rehearsal,
             )
 
             if vpn_data:
@@ -345,8 +354,11 @@ class InstanceService:
         name: str,
         template_id: int | None,
         user_data: str | None,
+        test_mode_rehearsal: bool = False,
     ) -> Optional[dict]:
-        """Assign VPN to instance if event has VPN enabled.
+        """Assign VPN to instance if event has VPN enabled, or for a test-mode
+        sponsor rehearsal. test_mode is re-checked here so a stale flag can't
+        assign VPNs after test mode ends.
 
         Returns dict with VPN data or None if VPN not assigned.
         """
@@ -359,7 +371,7 @@ class InstanceService:
         )
         event = event_result.scalar_one_or_none()
 
-        if not event or not event.vpn_available:
+        if not event or not (event.vpn_available or (test_mode_rehearsal and event.test_mode)):
             return None
 
         logger.info("Event %d has VPN enabled, assigning VPN to instance %s", event_id, name)
@@ -430,6 +442,7 @@ class InstanceService:
         visibility: str = "private",
         notes: Optional[str] = None,
         ssh_public_key: Optional[str] = None,
+        test_mode_rehearsal: bool = False,
     ) -> Instance:
         """Create instance from a template.
 
@@ -477,6 +490,7 @@ class InstanceService:
             assigned_to_user_id=assigned_to_user_id,
             created_by_user_id=created_by_user_id,
             ssh_public_key=ssh_public_key,
+            test_mode_rehearsal=test_mode_rehearsal,
         )
 
         # Update instance with template reference and participant fields
@@ -493,6 +507,46 @@ class InstanceService:
         )
 
         return instance
+
+    async def provision_from_template(
+        self,
+        template_id: int,
+        name: str,
+        assigned_to_user_id: int,
+        created_by_user_id: int,
+        visibility: str = "private",
+        notes: Optional[str] = None,
+        test_mode_rehearsal: bool = False,
+    ) -> Instance:
+        """Check the template and provider caps, then create, under a per-template lock.
+
+        Every self-service template path (participant instances, redirectors) goes
+        through here, so the per-template cap can't be raced: the count and the
+        create run under a Postgres advisory lock keyed by template id. The
+        provider cap is checked too, but best-effort across templates (a
+        provider-wide lock would serialise every provision on that provider).
+
+        Raises:
+            ProvisioningRefused: a cap (or template/event state) refuses the create
+            ProvisioningBusy: the template lock wasn't free in time
+            ValueError: bad template or visibility (from create_from_template)
+        """
+        from app.services.instance_template_service import InstanceTemplateService
+        from app.utils.provisioning import TEMPLATE_LOCK_NS, provision_lock
+
+        async with provision_lock(self.session, TEMPLATE_LOCK_NS, template_id):
+            ok, reason = await InstanceTemplateService(self.session).check_can_provision(template_id)
+            if not ok:
+                raise ProvisioningRefused(reason)
+            return await self.create_from_template(
+                template_id=template_id,
+                name=name,
+                assigned_to_user_id=assigned_to_user_id,
+                created_by_user_id=created_by_user_id,
+                visibility=visibility,
+                notes=notes,
+                test_mode_rehearsal=test_mode_rehearsal,
+            )
 
     _SORTABLE_INSTANCE_COLUMNS = {
         "id", "name", "status", "ip_address", "vpn_ip", "visibility",
