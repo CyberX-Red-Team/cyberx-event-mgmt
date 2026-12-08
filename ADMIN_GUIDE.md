@@ -1482,6 +1482,19 @@ The `bulk_invite` workflow email typically includes:
 
 **Note**: VPN availability is independent of registration status
 
+`vpn_available` also opens self-service redirector provisioning to everyone. While the event is in test mode, sponsors can provision redirectors before that.
+
+#### Instance and Redirector Limits
+
+Set these under **Admin → Settings → Provider Instance Limits**. 0 means unlimited for each one.
+
+| Setting | Applies to |
+|---------|-----------|
+| OpenStack / DigitalOcean Max Instances | All live instances on that provider, from every source (admins included) |
+| Max Redirectors per User | Live instances a sponsor or participant has created from redirector templates. Admins are exempt. Deleting an instance frees the slot. |
+
+The per-user redirector limit defaults to 0 (unlimited), so set it before the event opens. See `docs/REDIRECTOR_MANAGEMENT.md` for the full provisioning rules.
+
 ---
 
 ## Background Tasks

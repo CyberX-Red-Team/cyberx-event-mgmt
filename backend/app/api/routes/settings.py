@@ -11,6 +11,7 @@ from app.dependencies import get_db, require_permission
 from app.api.exceptions import not_found
 from app.models.user import User
 from app.models.app_setting import AppSetting
+from app.utils.provisioning import REDIRECTOR_MAX_PER_USER_KEY, get_redirector_max_per_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin/settings", tags=["System Settings (Admin)"])
@@ -32,12 +33,15 @@ class ProviderLimitUpdate(BaseModel):
     """Schema for updating provider limits."""
     openstack: int = Field(default=0, ge=0)
     digitalocean: int = Field(default=0, ge=0)
+    # Optional so a client that doesn't send it leaves the current value alone.
+    redirector_max_per_user: Optional[int] = Field(default=None, ge=0)
 
 
 class ProviderLimitsResponse(BaseModel):
     """Response schema for provider limits."""
     openstack: int
     digitalocean: int
+    redirector_max_per_user: int = 0
 
 
 @router.get("/provider-limits", response_model=ProviderLimitsResponse)
@@ -67,6 +71,7 @@ async def get_provider_limits(
         else:
             limits[provider] = 0
 
+    limits["redirector_max_per_user"] = await get_redirector_max_per_user(db)
     return ProviderLimitsResponse(**limits)
 
 
@@ -106,16 +111,32 @@ async def update_provider_limits(
             )
             db.add(setting)
 
+    if data.redirector_max_per_user is not None:
+        setting = (await db.execute(
+            select(AppSetting).where(AppSetting.key == REDIRECTOR_MAX_PER_USER_KEY)
+        )).scalar_one_or_none()
+        if setting:
+            setting.value = str(data.redirector_max_per_user)
+        else:
+            db.add(AppSetting(
+                key=REDIRECTOR_MAX_PER_USER_KEY,
+                value=str(data.redirector_max_per_user),
+                description="Maximum live redirector instances per non-admin user (0 = unlimited)",
+            ))
+
+    admin_email = current_user.email
     await db.commit()
 
+    redirector_max = await get_redirector_max_per_user(db)
     logger.info(
-        "Admin %s updated provider limits: OpenStack=%d, DigitalOcean=%d",
-        current_user.email,
+        "Admin %s updated provider limits: OpenStack=%d, DigitalOcean=%d, redirectors/user=%d",
+        admin_email,
         data.openstack,
-        data.digitalocean
+        data.digitalocean,
+        redirector_max,
     )
 
-    return ProviderLimitsResponse(**providers_data)
+    return ProviderLimitsResponse(**providers_data, redirector_max_per_user=redirector_max)
 
 
 @router.get("/all", response_model=List[AppSettingResponse])
