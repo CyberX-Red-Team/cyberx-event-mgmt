@@ -13,6 +13,8 @@ Rules (periods in app.config, defaults match the policy):
   event_closeout             remind admins to close out events 30 days after they end
   keycloak_state_rows        pending Keycloak enable/disable rows older than 14 days
                              (left behind when an event's Keycloak was torn down)
+  orphan_vpn_configs         vpn-configs/ files in R2 that no credential references,
+                             older than 1 day (only when R2_SWEEP_BUCKET == R2_BUCKET)
 """
 from __future__ import annotations
 
@@ -46,6 +48,11 @@ CLOSEOUT_TEMPLATE = "event_closeout_reminder"
 # decision 2026-12-07, issue #10). Safe: a new event's Keycloak gets the
 # correct enabled state when its users are created.
 KEYCLOAK_STATE_ROW_TTL_DAYS = 14
+# Orphan VPN config sweep (#17): files under this prefix that no
+# vpn_credentials.r2_key references. Files younger than the grace period are
+# left alone: an import uploads before its chunk commits.
+VPN_CONFIG_PREFIX = "vpn-configs/"
+ORPHAN_VPN_CONFIG_GRACE_HOURS = 24
 
 
 def _utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -436,8 +443,17 @@ class RetentionService:
         from app.utils.external_stubs import externals_stubbed
         st = self.settings
         configured = all([st.R2_ACCOUNT_ID, st.R2_ACCESS_KEY_ID, st.R2_SECRET_ACCESS_KEY, st.R2_BUCKET])
-        # Staging shares production's bucket: never touch it from there.
+        # Export keys are per user and environment-specific enough that the
+        # purge only needs real storage; with stubbed externals nothing is deleted.
         return configured and not externals_stubbed()
+
+    def _sweep_bucket_confirmed(self) -> bool:
+        """R2 is usable AND R2_SWEEP_BUCKET names this exact bucket, i.e. an
+        operator confirmed it isn't shared with another environment."""
+        st = self.settings
+        return (self._exports_storage_available()
+                and bool(st.R2_SWEEP_BUCKET)
+                and st.R2_SWEEP_BUCKET == st.R2_BUCKET)
 
     async def purge_old_exports(self, dry_run: bool) -> dict:
         """Delete emailed personal-data export ZIPs after DATA_EXPORT_RETENTION_DAYS."""
@@ -453,6 +469,42 @@ class RetentionService:
             for key in old:
                 await asyncio.to_thread(client.delete_object, key)
         return {"deleted": len(old)}
+
+    # ------------------------------------------- rule: orphan VPN config files
+
+    async def purge_orphan_vpn_configs(self, dry_run: bool) -> dict:
+        """Delete vpn-configs/ files that no credential references (#17).
+
+        Compares against the set of ``vpn_credentials.r2_key`` values, not ids
+        parsed from file names. Skips files younger than
+        ORPHAN_VPN_CONFIG_GRACE_HOURS (an import uploads before it commits).
+        Runs only when R2_SWEEP_BUCKET confirms the bucket is this
+        environment's own."""
+        if not self._sweep_bucket_confirmed():
+            return {"skipped": True, "deleted": 0}
+        import asyncio
+        from app.models.vpn import VPNCredential
+        from app.utils.r2_client import R2Client
+
+        client = R2Client.from_settings()
+        # List first, then read the referenced keys: a credential committed
+        # between the two reads is then still seen as referenced.
+        objects = await asyncio.to_thread(client.list_objects, VPN_CONFIG_PREFIX)
+        referenced = set((await self.session.execute(
+            select(VPNCredential.r2_key).where(VPNCredential.r2_key.isnot(None))
+        )).scalars())
+        cutoff = self.now - timedelta(hours=ORPHAN_VPN_CONFIG_GRACE_HOURS)
+        orphans = [key for key, modified in objects
+                   if key not in referenced and _utc(modified) < cutoff]
+        failed = 0
+        if not dry_run:
+            for key in orphans:
+                if not await asyncio.to_thread(client.delete_object, key):
+                    failed += 1
+        result = {"deleted": len(orphans) - failed, "scanned": len(objects)}
+        if failed:
+            result["failed"] = failed
+        return result
 
     # ------------------------------------------- rule: stale Keycloak state rows
 
@@ -492,6 +544,7 @@ class RetentionService:
             ("minors", self.minor_housekeeping),
             ("exports", self.purge_old_exports),
             ("keycloak_state_rows", self.purge_stale_keycloak_state_rows),
+            ("orphan_vpn_configs", self.purge_orphan_vpn_configs),
         )
         for key, step in steps:
             try:
