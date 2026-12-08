@@ -7,6 +7,17 @@ from sqlalchemy.orm import selectinload
 from app.models.event import Event, EventParticipation, ParticipationStatus
 
 
+class EventHasVPNCredentials(Exception):
+    """The event still has VPN credentials, so it can't be deleted (#46)."""
+
+    def __init__(self, count: int):
+        super().__init__(
+            f"This event still has {count} VPN credential(s); "
+            "archive it or delete its VPN pool first"
+        )
+        self.count = count
+
+
 class EventService:
     """Service for managing events and participation."""
 
@@ -153,10 +164,23 @@ class EventService:
 
         Returns:
             True if deleted, False if not found
+
+        Raises:
+            EventHasVPNCredentials: the event still has VPN credentials. The FK
+                would only unscope them (SET NULL), leaving their R2 config
+                files and an orphaned pool (#46).
         """
+        from app.models.vpn import VPNCredential
+
         event = await self.get_event(event_id)
         if not event:
             return False
+
+        vpn_count = (await self.session.execute(
+            select(func.count(VPNCredential.id)).where(VPNCredential.event_id == event_id)
+        )).scalar() or 0
+        if vpn_count:
+            raise EventHasVPNCredentials(vpn_count)
 
         await self.session.delete(event)
         await self.session.commit()

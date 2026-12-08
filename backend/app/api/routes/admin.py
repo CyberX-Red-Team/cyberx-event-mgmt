@@ -160,13 +160,25 @@ async def get_dashboard(
     Get combined dashboard statistics.
 
     Participant counts are scoped to the caller's own invitees unless they have
-    participants.view_all. NOTE: the VPN pool counts are still global.
+    participants.view_all. The VPN counts are the active event's pool (#46;
+    zeros when no event is active); unscoped_count is global.
     """
+    from app.services.event_service import EventService
+
     scope_sponsor_id = (
         None if current_user.has_permission("participants.view_all") else current_user.id
     )
     participant_stats = await participant_service.get_statistics(sponsor_id=scope_sponsor_id)
-    vpn_stats = await vpn_service.get_statistics()
+    active_event = await EventService(vpn_service.session).get_active_event()
+    if active_event is not None:
+        vpn_stats = await vpn_service.get_statistics(event_id=active_event.id)
+    else:
+        vpn_stats = {
+            "total_credentials": 0,
+            "available_count": 0,
+            "assigned_count": 0,
+            "unscoped_count": await vpn_service.get_unscoped_count(),
+        }
 
     return DashboardResponse(
         stats=DashboardStats(

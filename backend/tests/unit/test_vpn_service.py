@@ -6,6 +6,7 @@ and WireGuard configuration generation.
 """
 
 import pytest
+import pytest_asyncio
 import zipfile
 import io
 from datetime import datetime, timezone
@@ -24,6 +25,17 @@ def mock_r2():
          patch.object(VPNService, '_download_from_r2', return_value=None), \
          patch.object(VPNService, '_delete_from_r2', return_value=True):
         yield
+
+
+@pytest_asyncio.fixture
+async def pool_event(db_session: AsyncSession):
+    """The event whose VPN pool these tests assign from and import into (#46)."""
+    from app.models.event import Event
+    event = Event(name="VPN Pool Event", slug="vpn-pool-event", year=2031, is_active=True,
+                  vpn_available=True, terms_version="1.0")
+    db_session.add(event)
+    await db_session.commit()
+    return event
 
 
 # Sample WireGuard configuration for testing
@@ -210,7 +222,7 @@ class TestVPNServiceRetrieval:
         assert total == 3
 
     async def test_get_available_count(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test counting available VPN credentials."""
         service = VPNService(db_session)
@@ -218,6 +230,7 @@ class TestVPNServiceRetrieval:
         # Create VPNs
         for i in range(10):
             vpn = VPNCredential(
+                event_id=pool_event.id,
                 interface_ip=f"10.66.66.{10+i}/32",
                 ipv4_address=f"10.66.66.{10+i}",
                 private_key=f"test_key_{i}",
@@ -228,7 +241,7 @@ class TestVPNServiceRetrieval:
             db_session.add(vpn)
         await db_session.commit()
 
-        count = await service.get_available_count()
+        count = await service.get_available_count(event_id=pool_event.id)
         assert count == 7
 
     async def test_get_statistics(
@@ -262,13 +275,14 @@ class TestVPNServiceAssignment:
     """Test VPN assignment operations."""
 
     async def test_assign_vpn_success(
-        self, db_session: AsyncSession, invitee_user: User
+        self, pool_event, db_session: AsyncSession, invitee_user: User
     ):
         """Test successfully assigning a VPN to a user."""
         service = VPNService(db_session)
 
         # Create available VPN
         vpn = VPNCredential(
+            event_id=pool_event.id,
             interface_ip="10.66.66.10/32",
             ipv4_address="10.66.66.10",
             private_key="test_key",
@@ -282,7 +296,7 @@ class TestVPNServiceAssignment:
         # Assign
         success, message, assigned_vpn = await service.assign_vpn(
             invitee_user.id,
-            username=invitee_user.pandas_username
+            username=invitee_user.pandas_username, event_id=pool_event.id
         )
 
         assert success is True
@@ -292,19 +306,19 @@ class TestVPNServiceAssignment:
         assert assigned_vpn.is_available is False
 
     async def test_assign_vpn_no_available(
-        self, db_session: AsyncSession, invitee_user: User
+        self, pool_event, db_session: AsyncSession, invitee_user: User
     ):
         """Test assigning VPN when none available."""
         service = VPNService(db_session)
 
-        success, message, vpn = await service.assign_vpn(invitee_user.id)
+        success, message, vpn = await service.assign_vpn(invitee_user.id, event_id=pool_event.id)
 
         assert success is False
         assert "no available" in message.lower()
         assert vpn is None
 
     async def test_request_vpns_multiple(
-        self, db_session: AsyncSession, invitee_user: User
+        self, pool_event, db_session: AsyncSession, invitee_user: User
     ):
         """Test requesting multiple VPN credentials."""
         service = VPNService(db_session)
@@ -312,6 +326,7 @@ class TestVPNServiceAssignment:
         # Create 10 available VPNs
         for i in range(10):
             vpn = VPNCredential(
+                event_id=pool_event.id,
                 interface_ip=f"10.66.66.{10+i}/32",
                 ipv4_address=f"10.66.66.{10+i}",
                 private_key=f"test_key_{i}",
@@ -326,7 +341,7 @@ class TestVPNServiceAssignment:
         count, message, vpns = await service.request_vpns(
             invitee_user.id,
             count=5,
-            username=invitee_user.pandas_username
+            username=invitee_user.pandas_username, event_id=pool_event.id
         )
 
         assert count == 5
@@ -338,7 +353,7 @@ class TestVPNServiceAssignment:
         assert len(batch_ids) == 1
 
     async def test_request_vpns_max_25(
-        self, db_session: AsyncSession, invitee_user: User
+        self, pool_event, db_session: AsyncSession, invitee_user: User
     ):
         """Test requesting VPNs enforces max 25 limit."""
         service = VPNService(db_session)
@@ -346,6 +361,7 @@ class TestVPNServiceAssignment:
         # Create 30 available VPNs
         for i in range(30):
             vpn = VPNCredential(
+                event_id=pool_event.id,
                 interface_ip=f"10.66.66.{10+i}/32",
                 ipv4_address=f"10.66.66.{10+i}",
                 private_key=f"test_key_{i}",
@@ -357,13 +373,13 @@ class TestVPNServiceAssignment:
         await db_session.commit()
 
         # Request 100 VPNs (should be capped at 25)
-        count, message, vpns = await service.request_vpns(invitee_user.id, count=100)
+        count, message, vpns = await service.request_vpns(invitee_user.id, count=100, event_id=pool_event.id)
 
         assert count == 25
         assert len(vpns) == 25
 
     async def test_request_vpns_partial_availability(
-        self, db_session: AsyncSession, invitee_user: User
+        self, pool_event, db_session: AsyncSession, invitee_user: User
     ):
         """Test requesting more VPNs than available."""
         service = VPNService(db_session)
@@ -371,6 +387,7 @@ class TestVPNServiceAssignment:
         # Create only 3 available VPNs
         for i in range(3):
             vpn = VPNCredential(
+                event_id=pool_event.id,
                 interface_ip=f"10.66.66.{10+i}/32",
                 ipv4_address=f"10.66.66.{10+i}",
                 private_key=f"test_key_{i}",
@@ -382,14 +399,14 @@ class TestVPNServiceAssignment:
         await db_session.commit()
 
         # Request 10 VPNs (only 3 available)
-        count, message, vpns = await service.request_vpns(invitee_user.id, count=10)
+        count, message, vpns = await service.request_vpns(invitee_user.id, count=10, event_id=pool_event.id)
 
         assert count == 3
         assert len(vpns) == 3
         assert "only 3 available" in message.lower()
 
     async def test_bulk_assign_success(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test bulk assigning VPNs to multiple users."""
         service = VPNService(db_session)
@@ -410,6 +427,7 @@ class TestVPNServiceAssignment:
         # Create available VPNs
         for i in range(5):
             vpn = VPNCredential(
+                event_id=pool_event.id,
                 interface_ip=f"10.66.66.{10+i}/32",
                 ipv4_address=f"10.66.66.{10+i}",
                 private_key=f"test_key_{i}",
@@ -421,7 +439,7 @@ class TestVPNServiceAssignment:
         await db_session.commit()
 
         user_ids = [u.id for u in users]
-        success_count, failed_ids, errors = await service.bulk_assign(user_ids)
+        success_count, failed_ids, errors = await service.bulk_assign(user_ids, event_id=pool_event.id)
 
         assert success_count == 3
         assert len(failed_ids) == 0
@@ -434,7 +452,7 @@ class TestVPNServiceImport:
     """Test VPN import and parsing operations."""
 
     async def test_parse_wireguard_config_complete(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing complete WireGuard config with all fields."""
         service = VPNService(db_session)
@@ -442,7 +460,7 @@ class TestVPNServiceImport:
         vpn = await service._parse_and_create_vpn(
             SAMPLE_WIREGUARD_CONFIG,
             "test.conf",
-            endpoint=None
+            endpoint=None, event_id=pool_event.id
         )
 
         assert vpn is not None
@@ -453,7 +471,7 @@ class TestVPNServiceImport:
         assert vpn.is_available is True
 
     async def test_parse_wireguard_config_no_preshared_key(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing WireGuard config without PresharedKey (optional)."""
         service = VPNService(db_session)
@@ -461,14 +479,14 @@ class TestVPNServiceImport:
         vpn = await service._parse_and_create_vpn(
             SAMPLE_WIREGUARD_NO_PRESHARED,
             "test.conf",
-            endpoint=None
+            endpoint=None, event_id=pool_event.id
         )
 
         assert vpn is not None
         assert vpn.preshared_key is None  # Optional field
 
     async def test_parse_wireguard_config_override_endpoint(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing WireGuard config with endpoint override."""
         service = VPNService(db_session)
@@ -476,13 +494,13 @@ class TestVPNServiceImport:
         vpn = await service._parse_and_create_vpn(
             SAMPLE_WIREGUARD_CONFIG,
             "test.conf",
-            endpoint="override.example.com:9999"
+            endpoint="override.example.com:9999", event_id=pool_event.id
         )
 
         assert vpn.endpoint == "override.example.com:9999"
 
     async def test_parse_wireguard_config_missing_private_key(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing config missing required PrivateKey."""
         service = VPNService(db_session)
@@ -495,10 +513,10 @@ Endpoint = vpn.example.com:51820
 """
 
         with pytest.raises(ValueError, match="PrivateKey"):
-            await service._parse_and_create_vpn(invalid_config, "test.conf")
+            await service._parse_and_create_vpn(invalid_config, "test.conf", event_id=pool_event.id)
 
     async def test_parse_wireguard_config_missing_address(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing config missing required Address."""
         service = VPNService(db_session)
@@ -511,10 +529,10 @@ Endpoint = vpn.example.com:51820
 """
 
         with pytest.raises(ValueError, match="Address"):
-            await service._parse_and_create_vpn(invalid_config, "test.conf")
+            await service._parse_and_create_vpn(invalid_config, "test.conf", event_id=pool_event.id)
 
     async def test_parse_wireguard_config_duplicate(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test parsing duplicate config returns None."""
         service = VPNService(db_session)
@@ -522,7 +540,7 @@ Endpoint = vpn.example.com:51820
         # Parse once
         vpn1 = await service._parse_and_create_vpn(
             SAMPLE_WIREGUARD_CONFIG,
-            "test.conf"
+            "test.conf", event_id=pool_event.id
         )
         await db_session.commit()
         assert vpn1 is not None
@@ -530,12 +548,12 @@ Endpoint = vpn.example.com:51820
         # Parse same config again (should detect duplicate)
         vpn2 = await service._parse_and_create_vpn(
             SAMPLE_WIREGUARD_CONFIG,
-            "test2.conf"
+            "test2.conf", event_id=pool_event.id
         )
         assert vpn2 is None  # Duplicate
 
     async def test_import_from_zip_success(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test importing VPN credentials from ZIP file."""
         service = VPNService(db_session)
@@ -547,7 +565,7 @@ Endpoint = vpn.example.com:51820
             zf.writestr("config2.conf", SAMPLE_WIREGUARD_NO_PRESHARED)
 
         imported, skipped, errors = await service.import_from_zip(
-            zip_buffer.getvalue()
+            zip_buffer.getvalue(), event_id=pool_event.id
         )
 
         assert imported == 2
@@ -555,7 +573,7 @@ Endpoint = vpn.example.com:51820
         assert len(errors) == 0
 
     async def test_import_from_zip_skip_duplicates(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test importing ZIP skips duplicate configs."""
         service = VPNService(db_session)
@@ -567,20 +585,20 @@ Endpoint = vpn.example.com:51820
             zf.writestr("config2.conf", SAMPLE_WIREGUARD_CONFIG)  # Duplicate
 
         imported, skipped, errors = await service.import_from_zip(
-            zip_buffer.getvalue()
+            zip_buffer.getvalue(), event_id=pool_event.id
         )
 
         assert imported == 1
         assert skipped == 1  # Duplicate skipped
 
     async def test_import_from_zip_invalid_file(
-        self, db_session: AsyncSession
+        self, pool_event, db_session: AsyncSession
     ):
         """Test importing invalid ZIP file."""
         service = VPNService(db_session)
 
         imported, skipped, errors = await service.import_from_zip(
-            b"not a valid zip file"
+            b"not a valid zip file", event_id=pool_event.id
         )
 
         assert imported == 0
@@ -939,7 +957,7 @@ class TestVPNServiceAdvancedFiltering:
 class TestVPNServiceRequestEdgeCases:
     """Test edge cases in VPN request operations."""
 
-    async def test_request_vpns_with_zero_count(self, db_session: AsyncSession):
+    async def test_request_vpns_with_zero_count(self, pool_event, db_session: AsyncSession):
         """Test requesting zero VPNs returns error."""
         from app.models.user import User, UserRole
 
@@ -959,14 +977,14 @@ class TestVPNServiceRequestEdgeCases:
         # Request 0 VPNs
         assigned_count, message, vpns = await service.request_vpns(
             user_id=user.id,
-            count=0
+            count=0, event_id=pool_event.id
         )
 
         assert assigned_count == 0
         assert "at least 1" in message
         assert vpns == []
 
-    async def test_request_vpns_with_negative_count(self, db_session: AsyncSession):
+    async def test_request_vpns_with_negative_count(self, pool_event, db_session: AsyncSession):
         """Test requesting negative VPNs returns error."""
         from app.models.user import User, UserRole
 
@@ -986,7 +1004,7 @@ class TestVPNServiceRequestEdgeCases:
         # Request -5 VPNs
         assigned_count, message, vpns = await service.request_vpns(
             user_id=user.id,
-            count=-5
+            count=-5, event_id=pool_event.id
         )
 
         assert assigned_count == 0
@@ -999,7 +1017,7 @@ class TestVPNServiceRequestEdgeCases:
 class TestVPNServiceBulkAssignFailures:
     """Test bulk assignment with failures."""
 
-    async def test_bulk_assign_with_insufficient_pool(self, db_session: AsyncSession):
+    async def test_bulk_assign_with_insufficient_pool(self, pool_event, db_session: AsyncSession):
         """Test bulk assignment when not enough VPNs available."""
         from app.models.user import User, UserRole
 
@@ -1025,6 +1043,7 @@ class TestVPNServiceBulkAssignFailures:
 
         # Create only 1 VPN credential
         vpn = VPNCredential(
+            event_id=pool_event.id,
             interface_ip="10.20.200.1",
             ipv4_address="10.20.200.1",
             private_key="key==",
@@ -1037,7 +1056,7 @@ class TestVPNServiceBulkAssignFailures:
 
         # Try to assign to 2 users
         success_count, failed_ids, errors = await service.bulk_assign(
-            user_ids=[user1.id, user2.id]
+            user_ids=[user1.id, user2.id], event_id=pool_event.id
         )
 
         # Should succeed for one, fail for the other
@@ -1052,7 +1071,7 @@ class TestVPNServiceBulkAssignFailures:
 class TestVPNServiceImportEdgeCases:
     """Test VPN import with edge cases."""
 
-    async def test_import_from_zip_with_hidden_files(self, db_session: AsyncSession):
+    async def test_import_from_zip_with_hidden_files(self, pool_event, db_session: AsyncSession):
         """Test importing ZIP with hidden files (should be skipped)."""
         service = VPNService(db_session)
 
@@ -1079,14 +1098,14 @@ PublicKey=server123==
 ''')
 
         zip_content = zip_buffer.getvalue()
-        imported, skipped, errors = await service.import_from_zip(zip_content)
+        imported, skipped, errors = await service.import_from_zip(zip_content, event_id=pool_event.id)
 
         # Hidden file should be skipped, visible file imported
         assert imported == 1
         # Skipped count may be 0 or 1 depending on implementation
         assert imported + skipped >= 1
 
-    async def test_import_from_zip_with_directory_entries(self, db_session: AsyncSession):
+    async def test_import_from_zip_with_directory_entries(self, pool_event, db_session: AsyncSession):
         """Test importing ZIP with directory entries (should be skipped)."""
         service = VPNService(db_session)
 
@@ -1106,12 +1125,12 @@ PublicKey=server123==
 ''')
 
         zip_content = zip_buffer.getvalue()
-        imported, skipped, errors = await service.import_from_zip(zip_content)
+        imported, skipped, errors = await service.import_from_zip(zip_content, event_id=pool_event.id)
 
         # Should import file, skip directory
         assert imported == 1
 
-    async def test_import_from_zip_with_binary_file(self, db_session: AsyncSession):
+    async def test_import_from_zip_with_binary_file(self, pool_event, db_session: AsyncSession):
         """Test importing ZIP with binary file (should be skipped)."""
         service = VPNService(db_session)
 
@@ -1131,13 +1150,13 @@ PublicKey=server123==
 ''')
 
         zip_content = zip_buffer.getvalue()
-        imported, skipped, errors = await service.import_from_zip(zip_content)
+        imported, skipped, errors = await service.import_from_zip(zip_content, event_id=pool_event.id)
 
         # Binary file should be skipped silently
         assert imported == 1
         assert skipped >= 1
 
-    async def test_import_from_zip_with_parse_error(self, db_session: AsyncSession):
+    async def test_import_from_zip_with_parse_error(self, pool_event, db_session: AsyncSession):
         """Test importing ZIP with file that causes parse error."""
         service = VPNService(db_session)
 
@@ -1150,7 +1169,7 @@ PublicKey=server123==
 ''')
 
         zip_content = zip_buffer.getvalue()
-        imported, skipped, errors = await service.import_from_zip(zip_content)
+        imported, skipped, errors = await service.import_from_zip(zip_content, event_id=pool_event.id)
 
         # Should have error
         assert imported == 0
@@ -1267,12 +1286,13 @@ class TestVPNServiceDeletionEdgeCases:
         assert len(errors) == 1
         assert "Database error" in errors[0]
 
-    async def test_delete_all_credentials(self, db_session: AsyncSession):
+    async def test_delete_all_credentials(self, pool_event, db_session: AsyncSession):
         """Test deleting all VPN credentials."""
         service = VPNService(db_session)
 
         # Create test credentials
         vpn1 = VPNCredential(
+            event_id=pool_event.id,
             interface_ip="10.20.200.1",
             ipv4_address="10.20.200.1",
             private_key="key1==",
@@ -1281,6 +1301,7 @@ class TestVPNServiceDeletionEdgeCases:
             is_available=True
         )
         vpn2 = VPNCredential(
+            event_id=pool_event.id,
             interface_ip="10.20.200.2",
             ipv4_address="10.20.200.2",
             private_key="key2==",
@@ -1289,6 +1310,7 @@ class TestVPNServiceDeletionEdgeCases:
             is_available=True
         )
         vpn3 = VPNCredential(
+            event_id=pool_event.id,
             interface_ip="10.20.200.3",
             ipv4_address="10.20.200.3",
             private_key="key3==",
@@ -1305,5 +1327,5 @@ class TestVPNServiceDeletionEdgeCases:
         assert deleted_count == 3
 
         # Verify all deleted
-        remaining_count = await service.get_available_count()
+        remaining_count = await service.get_available_count(event_id=pool_event.id)
         assert remaining_count == 0

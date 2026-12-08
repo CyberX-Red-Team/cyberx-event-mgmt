@@ -708,6 +708,7 @@ async def provision_redirector_instance(
     rehearsal = bool(not event.vpn_available and event.test_mode and is_sponsor(current_user))
 
     limit = 0 if admin else await get_redirector_max_per_user(db)
+    user_id = current_user.id
     try:
         async with provision_lock(db, USER_REDIRECTOR_LOCK_NS, current_user.id):
             count_before = await _count_user_redirector_instances(db, current_user.id)
@@ -736,9 +737,11 @@ async def provision_redirector_instance(
             except ValueError as e:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
             except Exception:
+                # payload/user_id, not ORM attributes: a failed create rolls the
+                # session back (to release its VPN, #46), expiring loaded rows.
                 logger.exception(
                     "Failed to provision redirector instance (template %s, user %s)",
-                    template.id, current_user.id,
+                    payload.template_id, user_id,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

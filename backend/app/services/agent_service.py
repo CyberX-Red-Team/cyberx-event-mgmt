@@ -125,8 +125,13 @@ class AgentService:
     ) -> dict:
         """Cycle VPN for an instance: release old, assign new.
 
-        Returns dict with new config and IP info.
+        Returns dict with new config and IP info. The new VPN comes from the
+        instance's event pool (#46); an instance with no event can't cycle.
         """
+        event_id = instance.event_id
+        if event_id is None:
+            raise ValueError("Instance has no event; cannot assign a VPN")
+
         vpn_svc = VPNService(self.session)
 
         # Find current VPN
@@ -143,7 +148,7 @@ class AgentService:
 
         # Assign new VPN
         success, message, new_vpn = await vpn_svc.assign_vpn_to_instance(
-            instance_id=instance.id
+            instance_id=instance.id, event_id=event_id
         )
         if not success or not new_vpn:
             raise ValueError(f"Failed to assign new VPN: {message}")

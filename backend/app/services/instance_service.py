@@ -4,7 +4,7 @@ import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -149,6 +149,75 @@ class InstanceService:
                 assigned_vpn_id = vpn_data["vpn_id"]
                 user_data = vpn_data["user_data"]  # Re-rendered with VPN vars
 
+        # From here to the instance commit, a failure releases the reserved
+        # VPN back to the event's pool (#46): with no saved instance (or an
+        # ERROR instance without a config token) nobody can fetch the config.
+        try:
+            instance = await self._create_and_save(
+                provider_service=provider_service,
+                name=name,
+                provider=provider,
+                size=size,
+                image=image,
+                region=region,
+                network=network,
+                key_name=key_name,
+                user_data=user_data,
+                template_id=template_id,
+                license_product_id=license_product_id,
+                event_id=event_id,
+                assigned_to_user_id=assigned_to_user_id,
+                created_by_user_id=created_by_user_id,
+                assigned_vpn_id=assigned_vpn_id,
+                vpn_ip=vpn_ip,
+                vpn_token_hash=vpn_token_hash,
+                vpn_token_expires_at=vpn_token_expires_at,
+            )
+        except Exception:
+            if assigned_vpn_id is not None:
+                from app.services.vpn_service import VPNService
+                await VPNService(self.session).release_instance_reservation(assigned_vpn_id)
+            raise
+
+        logger.info(
+            "Created instance %s on %s (provider_id=%s, db_id=%d)",
+            name,
+            provider,
+            instance.provider_instance_id,
+            instance.id
+        )
+
+        return instance
+
+    async def _create_and_save(
+        self,
+        *,
+        provider_service,
+        name: str,
+        provider: str,
+        size: str | None,
+        image: str | None,
+        region: str | None,
+        network: str | None,
+        key_name: str | None,
+        user_data: str | None,
+        template_id: int | None,
+        license_product_id: int | None,
+        event_id: int | None,
+        assigned_to_user_id: int | None,
+        created_by_user_id: int | None,
+        assigned_vpn_id: int | None,
+        vpn_ip: str | None,
+        vpn_token_hash: str | None,
+        vpn_token_expires_at: datetime | None,
+    ) -> Instance:
+        """Create the VM on the provider and save the Instance row.
+
+        A reserved VPN (``assigned_vpn_id``) is linked to the instance in the
+        same commit as the insert. If the provider returns no VM, the ERROR
+        row is saved without VPN fields and the VPN goes back to the pool in
+        that same commit.
+        """
         # Generate agent token and inject into cloud-init
         raw_agent_token = secrets.token_urlsafe(48)
         agent_token_hash = hashlib.sha256(
@@ -176,6 +245,26 @@ class InstanceService:
             key_name=key_name,
             user_data=user_data,
         )
+
+        if not instance_data and assigned_vpn_id is not None:
+            # No VM: don't link (and waste) the VPN; release it with the
+            # ERROR row's commit below.
+            await self.session.execute(
+                update(VPNCredential)
+                .where(
+                    VPNCredential.id == assigned_vpn_id,
+                    VPNCredential.assigned_to_instance_id.is_(None),
+                    VPNCredential.assigned_to_user_id.is_(None),
+                )
+                .values(is_available=True, assigned_instance_at=None)
+                .execution_options(synchronize_session=False)
+            )
+            logger.warning(
+                "Provider returned no VM for %s; releasing reserved VPN %d",
+                name, assigned_vpn_id,
+            )
+            assigned_vpn_id = None
+            vpn_ip = vpn_token_hash = vpn_token_expires_at = None
 
         # Extract IP address and status
         ip_address = None
@@ -232,20 +321,25 @@ class InstanceService:
             agent_token_hash=agent_token_hash,
         )
         self.session.add(instance)
+
+        # Link the reserved VPN in the same commit as the insert, so a crash
+        # can't leave a reserved, unlinked row.
+        if assigned_vpn_id is not None:
+            await self.session.flush()
+            await self.session.execute(
+                update(VPNCredential)
+                .where(VPNCredential.id == assigned_vpn_id)
+                .values(
+                    assigned_to_instance_id=instance.id,
+                    assigned_instance_at=datetime.now(timezone.utc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+
         await self.session.commit()
         await self.session.refresh(instance)
-
-        # Update VPN assignment with actual instance_id
-        if assigned_vpn_id:
-            await self._update_vpn_instance_assignment(assigned_vpn_id, instance.id)
-
-        logger.info(
-            "Created instance %s on %s (provider_id=%s, db_id=%d)",
-            name,
-            provider,
-            provider_instance_id,
-            instance.id
-        )
+        if assigned_vpn_id is not None:
+            logger.info("Linked VPN %d to instance %d", assigned_vpn_id, instance.id)
 
         return instance
 
@@ -378,8 +472,11 @@ class InstanceService:
 
         vpn_svc = VPNService(self.session)
 
-        # Temporarily assign VPN with placeholder instance_id
-        success, message, vpn = await vpn_svc.assign_vpn_to_instance(instance_id=0)
+        # Reserve a VPN from this event's pool (#46), placeholder instance_id;
+        # create_and_track_instance links it in the instance's commit.
+        success, message, vpn = await vpn_svc.assign_vpn_to_instance(
+            instance_id=0, event_id=event_id
+        )
 
         if not success or not vpn:
             logger.warning("Failed to assign VPN to instance %s: %s", name, message)
@@ -416,22 +513,6 @@ class InstanceService:
             "vpn_id": vpn.id,
             "user_data": user_data,
         }
-
-    async def _update_vpn_instance_assignment(
-        self,
-        vpn_id: int,
-        instance_id: int
-    ) -> None:
-        """Update VPN record with actual instance_id after instance creation."""
-        vpn_result = await self.session.execute(
-            select(VPNCredential).where(VPNCredential.id == vpn_id)
-        )
-        vpn = vpn_result.scalar_one_or_none()
-        if vpn:
-            vpn.assigned_to_instance_id = instance_id
-            vpn.assigned_instance_at = datetime.now(timezone.utc)
-            await self.session.commit()
-            logger.info("Updated VPN %d with instance ID %d", vpn_id, instance_id)
 
     async def create_from_template(
         self,

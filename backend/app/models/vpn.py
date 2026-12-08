@@ -57,6 +57,13 @@ class VPNCredential(Base):
     run_id = Column(String(100), nullable=True)
     request_batch_id = Column(String(50), nullable=True)  # Tracks which request batch this VPN was assigned in
 
+    # Event pool (#46). Every imported row belongs to one event; assignment
+    # only draws from the event's own pool. NULL = unscoped (imported before
+    # pools were per event, or its event was hard-deleted): never assigned,
+    # visible on the VPN page until an admin attributes or deletes it.
+    # SET NULL, not CASCADE: a DB cascade would leave the R2 config files.
+    event_id = Column(Integer, ForeignKey('events.id', ondelete='SET NULL'), nullable=True)
+
     # Status
     is_available = Column(Boolean, default=True)
     is_active = Column(Boolean, default=True)
@@ -68,6 +75,9 @@ class VPNCredential(Base):
     # Relationships
     assigned_to_user = relationship("User", backref="vpn_credentials", foreign_keys=[assigned_to_user_id])
     assigned_to_instance = relationship("Instance", backref="vpn_credentials", foreign_keys=[assigned_to_instance_id])
+    # No backref: a backref on Event would make session.delete(event) load
+    # the event's whole pool.
+    event = relationship("Event", foreign_keys=[event_id])
 
     # Indexes
     __table_args__ = (
@@ -78,6 +88,7 @@ class VPNCredential(Base):
         Index('idx_vpn_request_batch_id', 'request_batch_id'),
         Index('idx_vpn_assignment_type', 'assignment_type'),
         Index('idx_vpn_assigned_to_instance_id', 'assigned_to_instance_id'),
+        Index('idx_vpn_event_pool', 'event_id', 'assignment_type', 'is_available'),
     )
 
     def __repr__(self):
