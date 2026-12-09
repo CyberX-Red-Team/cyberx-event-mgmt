@@ -18,6 +18,15 @@ class EventHasVPNCredentials(Exception):
         self.count = count
 
 
+def _encrypt_private_key_kwarg(kwargs: dict) -> None:
+    """Event.ssh_private_key is stored field-encrypted (#149). Encrypt a
+    plaintext PEM passed to create/update; ciphertext passes through."""
+    if "ssh_private_key" in kwargs:
+        from app.utils.encryption import encrypt_field, is_fernet_token
+        value = kwargs["ssh_private_key"] or None
+        kwargs["ssh_private_key"] = value if (value is None or is_fernet_token(value)) else encrypt_field(value)
+
+
 class EventService:
     """Service for managing events and participation."""
 
@@ -89,6 +98,8 @@ class EventService:
         if not event:
             return None
 
+        _encrypt_private_key_kwarg(kwargs)
+
         # Update allowed fields
         for key, value in kwargs.items():
             if hasattr(event, key):
@@ -149,6 +160,7 @@ class EventService:
         Returns:
             Created event
         """
+        _encrypt_private_key_kwarg(kwargs)
         event = Event(**kwargs)
         self.session.add(event)
         await self.session.commit()
