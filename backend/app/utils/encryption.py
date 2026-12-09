@@ -216,3 +216,10 @@ def decrypt_field(encrypted: Optional[str]) -> Optional[str]:
 def is_field_encrypted(value: Optional[str]) -> bool:
     """Check if a field appears to be encrypted."""
     return get_encryptor().is_encrypted(value)
+
+
+def is_fernet_token(value: Optional[str]) -> bool:
+    """Cheap check that a stored value is a Fernet token (they all start with
+    "gAAAAA": version byte 0x80 plus a 64-bit timestamp). Used to tell
+    encrypted values from legacy plaintext without trying to decrypt."""
+    return bool(value) and value.startswith("gAAAAA")

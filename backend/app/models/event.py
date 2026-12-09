@@ -88,6 +88,10 @@ class Event(Base):
 
     # SSH Keys (for participant instance access)
     ssh_public_key = Column(Text, nullable=True)
+    # Field-encrypted (#149). Read and write through get_ssh_private_key /
+    # set_ssh_private_key; never assign a PEM to the column directly.
+    # Rows written before #149 hold a plaintext PEM until the startup pass
+    # (encrypt_plaintext_event_keys) encrypts them; reads accept both.
     ssh_private_key = Column(Text, nullable=True)
 
     # Discord integration
@@ -110,6 +114,19 @@ class Event(Base):
         back_populates="event",
         cascade="all, delete-orphan"
     )
+
+    def get_ssh_private_key(self) -> "str | None":
+        """The private key PEM, decrypted. Raises EncryptionError if the
+        stored value can't be decrypted (wrong ENCRYPTION_KEY)."""
+        from app.utils.encryption import decrypt_field, is_fernet_token
+        value = self.ssh_private_key
+        if not value:
+            return None
+        return decrypt_field(value) if is_fernet_token(value) else value
+
+    def set_ssh_private_key(self, pem: "str | None") -> None:
+        from app.utils.encryption import encrypt_field
+        self.ssh_private_key = encrypt_field(pem) if pem else None
 
     def __repr__(self):
         return (

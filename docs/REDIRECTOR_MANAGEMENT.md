@@ -511,7 +511,7 @@ deploy path.
 
 - **BYOD keys** are Fernet-encrypted (AES-128 CBC + HMAC-SHA256) at rest in the database
 - BYOD keys are **deleted after bootstrap** -- the infrastructure key is used for all subsequent operations
-- **Infrastructure keys** are the event key (stored on the Event, downloadable by confirmed participants) or a template's own key (field-encrypted, admin-only download; see below)
+- **Infrastructure keys** are the event key (stored field-encrypted on the Event, downloadable by confirmed participants) or a template's own key (field-encrypted, admin-only download; see below)
 - SSH private keys are **never returned in API responses** -- always `"**REDACTED**"`
 - Decrypted keys exist only as short-lived local variables in route handlers
 

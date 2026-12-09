@@ -31,7 +31,7 @@ from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
 from app.models.redirector import Redirector
 from app.services.event_service import EventService
-from app.utils.encryption import decrypt_field
+from app.utils.encryption import EncryptionError, decrypt_field
 from app.utils.ssh_keys import public_key_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -62,7 +62,12 @@ def template_key(template: Optional[InstanceTemplate]) -> Optional[InfraKey]:
 def event_key(event: Optional[Event]) -> Optional[InfraKey]:
     if event is None or not event.ssh_private_key:
         return None
-    return InfraKey(event.ssh_private_key, event.ssh_public_key, "event", event.name)
+    try:
+        pem = event.get_ssh_private_key()  # field-encrypted (#149)
+    except EncryptionError:
+        logger.error("Event %s SSH private key could not be decrypted (check ENCRYPTION_KEY)", event.id)
+        return None
+    return InfraKey(pem, event.ssh_public_key, "event", event.name)
 
 
 async def resolve_for_instance(db: AsyncSession, instance: Instance) -> InfraKey:

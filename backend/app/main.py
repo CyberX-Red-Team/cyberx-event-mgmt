@@ -117,6 +117,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error("  Role seeding: Failed - %s", e)
 
+    # Encrypt event SSH private keys still stored as plaintext (#149; idempotent)
+    try:
+        from app.database import AsyncSessionLocal
+        from app.services.event_key_encryption import encrypt_plaintext_event_keys
+        async with AsyncSessionLocal() as session:
+            await encrypt_plaintext_event_keys(session)
+        logger.info("  Event SSH key encryption: Complete")
+    except Exception as e:
+        logger.error("  Event SSH key encryption: Failed - %s", e)
+
     # Bootstrap default admin user if configured
     # Runs AFTER role seeding so the admin role_id can be assigned
     # Only runs if NO admin users exist in the system (prevents accidental password resets)

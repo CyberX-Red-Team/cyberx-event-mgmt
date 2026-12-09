@@ -59,7 +59,8 @@ class TestSecretRedactionThroughRoutes:
         event = (await db_session.execute(
             select(Event).where(Event.id == active_event.id)
         )).scalar_one()
-        assert event.ssh_private_key == key                  # still applied
+        assert event.get_ssh_private_key() == key            # still applied
+        assert "PRIVATE KEY" not in event.ssh_private_key    # stored encrypted (#149)
         assert event.event_location == "Annapolis"
 
         entry = await _audit(db_session, "EVENT_UPDATE")
