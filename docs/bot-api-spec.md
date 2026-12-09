@@ -342,40 +342,52 @@ Returns the snowflake IDs that **should** currently hold the verified Discord ro
 
 ---
 
-## Auto-Role Mapping Example
+### GET /api/bot/role-roster
 
-The bot can use the lookup response to assign Discord roles:
+**Scope required:** `bot.manage_roles`
 
-```python
-user = await api.lookup_user(discord_id)
+Returns the Discord role IDs each linked, active user **should** hold, for the Discord roles the platform manages (#52). This replaces the bot's `ROLE_MAP` and the add-only role mapping at `/verify`.
 
-roles_to_assign = []
+Platform-managed Discord roles are **labels**, defined by admins in the portal. They are separate from platform permission roles (admin, sponsor, invitee, custom roles), and a user can hold several. A user holds a label when either:
 
-# Base type roles
-if user["role"]["base_type"] == "admin":
-    roles_to_assign.append("Staff")
-elif user["role"]["base_type"] == "sponsor":
-    roles_to_assign.append("Sponsor")
+- **its rule matches them.** The fields that are set must all match:
+  - participation status for the active event (`confirmed`, `invited`, `declined`, `no_response`);
+  - verified (`/verify`) for the active event;
+  - holds one of the given platform roles;
+- **or an admin assigned it by hand.** For an *event* label, the assignment is for the active event only. For a *persistent* label, it lasts until removed.
 
-# Dynamic role (more specific)
-if user["role"]["role_slug"]:
-    role_map = {
-        "red-team-lead": "Red Team",
-        "blue-team-lead": "Blue Team",
-        "event-staff": "Staff",
-        # ... add mappings as needed
-    }
-    mapped = role_map.get(user["role"]["role_slug"])
-    if mapped:
-        roles_to_assign.append(mapped)
+Deactivated users hold no labels. Inactive labels aren't managed.
 
-# Participation status
-if user["participation"]:
-    if user["participation"]["status"] == "confirmed":
-        roles_to_assign.append("Confirmed Participant")
-    elif user["participation"]["status"] == "declined":
-        roles_to_assign.append("Declined")
+#### Response `200 OK`
+
+```json
+{
+  "generated_at": "2027-07-01T12:00:00Z",
+  "active_event": { "id": 3, "year": 2027, "name": "CyberX 2027" },
+  "managed_role_ids": ["900000000000000001", "900000000000000002"],
+  "members": [
+    { "discord_id": "111111111111111111", "role_ids": ["900000000000000001", "900000000000000002"] },
+    { "discord_id": "222222222222222222", "role_ids": ["900000000000000001"] }
+  ],
+  "count": 2
+}
 ```
+
+#### Reconciliation
+
+For each role in `managed_role_ids`:
+- add it to listed members whose `role_ids` include it;
+- remove it from every other guild member.
+
+Never add or remove a Discord role that isn't in `managed_role_ids`. A member missing from `members` should hold none of the managed roles.
+
+#### Notes
+
+- **Between seasons** (no active event), event labels and event-based rules match nobody. The bot removes those roles, and persistent labels stay. This is expected, not an error.
+- A **non-200** response must **not** be treated as an empty roster. Skip reconciliation on any error, as with `verified-roster`.
+- Deleting a label in the portal removes it from `managed_role_ids`, and the bot then leaves that Discord role as it is. To take a role off everyone, remove the label's rule and assignments first and let one reconcile cycle run.
+- **Cloudflare safety:** throttle role edits and cap changes per cycle, as for the verified role.
+- Each environment has its own labels. Staging (Decipher) and production (Cipherbot) point at different guilds.
 
 ---
 
