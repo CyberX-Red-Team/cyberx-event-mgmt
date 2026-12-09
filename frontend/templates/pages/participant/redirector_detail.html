@@ -115,6 +115,18 @@ tr.stream-conflict:hover > td { background-color: rgba(220,53,69,0.22) !importan
                     <button class="btn btn-outline-secondary" onclick="openEditRedirectorModal()">
                         <i data-feather="edit-2" class="me-1"></i>Edit
                     </button>
+                    {% if can_reboot %}
+                    <button class="btn btn-outline-danger" id="rebootBtn" onclick="rebootRedirector(false)"
+                            title="Restart the host through its cloud provider (works when SSH doesn't)">
+                        <i data-feather="refresh-cw" class="me-1"></i>Reboot
+                    </button>
+                    {% endif %}
+                    {% if can_power_cycle %}
+                    <button class="btn btn-outline-danger" id="powerCycleBtn" onclick="rebootRedirector(true)"
+                            title="Hard power-cycle (admins): for a host that won't respond to a normal reboot">
+                        <i data-feather="power" class="me-1"></i>Power-cycle
+                    </button>
+                    {% endif %}
                 </div>
             </div>
         </div>
@@ -714,6 +726,38 @@ async function testConnection() {
         setTimeout(() => location.reload(), 3000);
     } catch (err) {
         showToast(`Request failed: ${escHtml(err.message)}`, 'danger');
+    }
+}
+
+// ============================================================
+// Reboot (#36): through the cloud provider, not SSH
+// ============================================================
+async function rebootRedirector(hard) {
+    const what = hard
+        ? 'Power-cycle this redirector? This cuts power immediately, like pulling the plug; unsaved work on the host is lost.'
+        : 'Reboot this redirector? Active connections through it will drop for a minute or two.';
+    if (!confirm(what)) return;
+    const buttons = ['rebootBtn', 'powerCycleBtn'].map(id => document.getElementById(id)).filter(Boolean);
+    buttons.forEach(b => b.disabled = true);
+    try {
+        const resp = await csrfFetch(`/api/redirectors/${REDIRECTOR_ID}/reboot`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hard: !!hard }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+            showToast(`Reboot failed: ${escHtml(data.detail || 'Unknown error')}`, 'danger');
+            buttons.forEach(b => b.disabled = false);
+            return;
+        }
+        updateStatusBadge('unknown');
+        showToast(escHtml(data.message || 'Reboot requested.'), 'success');
+        // Re-enable after the cooldown; the server enforces it either way.
+        setTimeout(() => buttons.forEach(b => b.disabled = false), (data.cooldown_seconds || 300) * 1000);
+    } catch (err) {
+        showToast(`Request failed: ${escHtml(err.message)}`, 'danger');
+        buttons.forEach(b => b.disabled = false);
     }
 }
 

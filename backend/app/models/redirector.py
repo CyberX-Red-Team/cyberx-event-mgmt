@@ -85,6 +85,8 @@ class Redirector(Base):
     os_info = Column(JSON, nullable=True)  # Populated by test-connection: {os, arch, kernel, uptime, ...}
     last_deployed_at = Column(TIMESTAMP(timezone=True), nullable=True)
     last_tested_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    # Last reboot requested through the portal (#36): enforces the cooldown
+    last_reboot_at = Column(TIMESTAMP(timezone=True), nullable=True)
 
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
     updated_at = Column(

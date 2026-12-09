@@ -47,6 +47,25 @@ async def _can_view_redirector(
     return False
 
 
+async def _reboot_rights(
+    user: User, redirector: Redirector, linked: Instance | None, db: AsyncSession
+) -> tuple[bool, bool]:
+    """(can_reboot, can_power_cycle) for the Reboot button (#36). Mirrors
+    POST /api/redirectors/{id}/reboot: a live linked instance, redirectors.manage,
+    and owner / owner's sponsor / admin (public visibility doesn't count).
+    Power-cycle is admin-only."""
+    from app.utils.provisioning import is_admin
+    if linked is None or linked.status == "DELETED" or not linked.provider_instance_id:
+        return False, False
+    if not user.has_permission("redirectors.manage"):
+        return False, False
+    allowed = user.has_permission("redirectors.view_all") or redirector.owner_id == user.id
+    if not allowed and getattr(user, "is_sponsor_role", False) and redirector.owner_id:
+        owner = await db.get(User, redirector.owner_id)
+        allowed = owner is not None and owner.sponsor_id == user.id
+    return allowed, allowed and is_admin(user)
+
+
 @router.get("/admin/redirectors", response_class=HTMLResponse)
 async def redirectors_list_page(
     request: Request,
@@ -81,9 +100,11 @@ async def redirector_detail_page(
         raise HTTPException(status_code=403, detail="Not authorized to access this redirector.")
 
     instance_visibility = None
+    linked = None
     if redirector.instance_id:
         linked = await db.get(Instance, redirector.instance_id)
         instance_visibility = linked.visibility if linked else None
+    can_reboot, can_power_cycle = await _reboot_rights(current_user, redirector, linked, db)
 
     return templates.TemplateResponse(
         request,
@@ -94,6 +115,8 @@ async def redirector_detail_page(
             "active_page": "redirectors",
             "redirector": redirector,
             "instance_visibility": instance_visibility,
+            "can_reboot": can_reboot,
+            "can_power_cycle": can_power_cycle,
             "now": datetime.now(),
         },
     )
@@ -115,9 +138,11 @@ async def participant_redirector_detail_page(
         raise HTTPException(status_code=403, detail="Not authorized to access this redirector.")
 
     instance_visibility = None
+    linked = None
     if redirector.instance_id:
         linked = await db.get(Instance, redirector.instance_id)
         instance_visibility = linked.visibility if linked else None
+    can_reboot, can_power_cycle = await _reboot_rights(current_user, redirector, linked, db)
 
     return templates.TemplateResponse(
         request,
@@ -127,6 +152,8 @@ async def participant_redirector_detail_page(
             "current_user": current_user,
             "redirector": redirector,
             "instance_visibility": instance_visibility,
+            "can_reboot": can_reboot,
+            "can_power_cycle": can_power_cycle,
             "now": datetime.now(),
         },
     )

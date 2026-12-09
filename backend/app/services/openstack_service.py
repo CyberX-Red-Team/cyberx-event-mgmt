@@ -244,6 +244,33 @@ class OpenStackService:
         logger.error("Failed to delete Nova instance %s: %d", openstack_id, resp.status_code)
         return False
 
+    async def reboot_instance(self, instance_id: str, hard: bool = False) -> bool:
+        """Reboot a Nova server (SOFT, or HARD with hard=True). Returns True
+        when Nova accepts the action (202)."""
+        from app.utils.external_stubs import externals_stubbed
+        reboot_type = "HARD" if hard else "SOFT"
+        if externals_stubbed():
+            logger.info("[STUB] would %s-reboot OpenStack instance %s", reboot_type, instance_id)
+            return True
+
+        await self._ensure_authenticated()
+        try:
+            async with httpx.AsyncClient(verify=True, timeout=30) as client:
+                resp = await client.post(
+                    f"{self._nova_url}/servers/{instance_id}/action",
+                    headers=self._headers(),
+                    json={"reboot": {"type": reboot_type}},
+                )
+        except Exception as e:
+            logger.error("Failed to reboot Nova instance %s: %s", instance_id, e)
+            return False
+
+        if resp.status_code == 202:
+            logger.info("Nova instance %s: %s reboot requested", instance_id, reboot_type)
+            return True
+        logger.error("Failed to reboot Nova instance %s: %d", instance_id, resp.status_code)
+        return False
+
     async def get_instance_status_from_openstack(self, openstack_id: str) -> Optional[dict]:
         """Get server details from Nova API."""
         await self._ensure_authenticated()

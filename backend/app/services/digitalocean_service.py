@@ -203,26 +203,58 @@ class DigitalOceanService:
             logger.error("Failed to delete droplet %s: %s", droplet_id, e)
             return False
 
+    async def reboot_instance(self, droplet_id: str, hard: bool = False) -> bool:
+        """Reboot (or with hard=True, power-cycle) a Droplet. Refuses droplets
+        tagged for another environment. Returns True when DigitalOcean accepts
+        the action; a missing droplet is a failure here, unlike delete."""
+        from app.utils.external_stubs import externals_stubbed
+        action = "power_cycle" if hard else "reboot"
+        if externals_stubbed():
+            logger.info("[STUB] would %s DigitalOcean droplet %s", action, droplet_id)
+            return True
+
+        self._check_configured()
+
+        if not await self._owned_by_this_environment(droplet_id):
+            return False
+
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.post(
+                    f"{self.api_url}/droplets/{droplet_id}/actions",
+                    headers=self._headers(),
+                    json={"type": action},
+                )
+        except Exception as e:
+            logger.error("Failed to %s droplet %s: %s", action, droplet_id, e)
+            return False
+
+        if resp.status_code in (200, 201):
+            logger.info("DigitalOcean droplet %s: %s requested", droplet_id, action)
+            return True
+        logger.error("Failed to %s droplet %s: %d", action, droplet_id, resp.status_code)
+        return False
+
     async def _owned_by_this_environment(self, droplet_id: str) -> bool:
-        """True if this environment may delete the droplet (see module comment).
+        """True if this environment may delete or reboot the droplet (see module comment).
         A droplet that's already gone counts as deletable (delete treats 404 as done)."""
         here = (self.settings.ENVIRONMENT or "development").lower()
         try:
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.get(f"{self.api_url}/droplets/{droplet_id}", headers=self._headers())
         except Exception as e:
-            logger.error("Refusing to delete droplet %s: lookup failed (%s)", droplet_id, e)
+            logger.error("Refusing droplet %s: lookup failed (%s)", droplet_id, e)
             return False
         if resp.status_code == 404:
             return True
         if resp.status_code != 200:
-            logger.error("Refusing to delete droplet %s: lookup returned %d", droplet_id, resp.status_code)
+            logger.error("Refusing droplet %s: lookup returned %d", droplet_id, resp.status_code)
             return False
         owner = droplet_env(resp.json().get("droplet") or {})
         if owner == here or (owner is None and here == "production"):
             return True
         logger.error(
-            "Refusing to delete droplet %s: tagged for %s, this is %s",
+            "Refusing droplet %s: tagged for %s, this is %s",
             droplet_id, owner or "no environment (untagged, production's)", here,
         )
         return False
