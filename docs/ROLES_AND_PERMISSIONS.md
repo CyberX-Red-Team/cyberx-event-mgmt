@@ -125,7 +125,7 @@ The system uses a hybrid approach combining:
 | Permission | Description |
 |-----------|-------------|
 | `discord.view` | View Discord integration and invite card |
-| `discord.manage` | Configure Discord integration |
+| `discord.manage` | Configure Discord integration and manage Discord role labels (Admin → Discord Roles) |
 
 ### Redirectors (3)
 | Permission | Description |
@@ -249,6 +249,27 @@ All require `admin.manage_roles` permission:
 - Deleting a custom role reassigns its users to the default invitee role
 
 ---
+
+## Discord Role Labels Are Not Platform Roles
+
+Platform roles (above) decide what someone can do in the portal. **Discord role labels** (Admin → Discord Roles, #52) decide which roles someone holds in the Discord server. They're separate, and a person can carry any number of labels.
+
+A person gets a label in either of two ways:
+
+- **Automatically.** The label's rule matches them. A rule can check:
+  - their status for the active event;
+  - whether they've verified with `/verify`;
+  - their platform role.
+
+  Every part of the rule you fill in must match. These show as ⚡ chips and can't be removed by hand.
+- **By hand.** An admin tags them:
+  - on the Discord Roles page (paste emails);
+  - with the **+** under a name on the Users page;
+  - or in bulk, with **Bulk Actions → Add/Remove Discord Label**.
+
+  For an **event** label, a hand tag applies to the active event only. For a **persistent** label, it lasts until removed.
+
+The Discord bot mirrors labels onto server roles from `GET /api/bot/role-roster` (see [bot-api-spec.md](bot-api-spec.md)). It only touches the Discord roles that have a label.
 
 ## Role Seeding
 

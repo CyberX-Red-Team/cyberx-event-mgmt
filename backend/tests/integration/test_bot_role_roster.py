@@ -242,7 +242,8 @@ async def test_admin_create_tag_untag_and_audit(authenticated_admin_client, db_s
     assert again["added"] == [] and again["already_assigned"] == [u1.id]
 
     labels = (await c.get(f"/api/admin/discord-roles/by-user?user_ids={u1.id},{u2.id}")).json()["labels"]
-    assert labels[str(u1.id)] == [{"id": rid, "name": "Developer", "by_rule": False, "manual": True}]
+    assert labels[str(u1.id)] == [{"id": rid, "name": "Developer", "color": None, "scope": "event",
+                                   "by_rule": False, "manual": True}]
 
     resp = await c.post(f"/api/admin/discord-roles/{rid}/unassign", json={"user_ids": [u2.id]})
     assert resp.json()["removed"] == [u2.id]

@@ -466,6 +466,24 @@ async def admin_instance_templates_page(
     )
 
 
+@router.get("/admin/discord-roles", response_class=HTMLResponse)
+async def admin_discord_roles_page(
+    request: Request,
+    current_user: User = Depends(require_permission("discord.manage"))
+):
+    """Render the Discord role labels page (#52)."""
+    return templates.TemplateResponse(
+        request,
+        "pages/admin/discord_roles.html",
+        {
+            "request": request,
+            "current_user": current_user,
+            "active_page": "discord_roles",
+            "now": datetime.now()
+        }
+    )
+
+
 @router.get("/admin/roles", response_class=HTMLResponse)
 async def admin_roles_page(
     request: Request,

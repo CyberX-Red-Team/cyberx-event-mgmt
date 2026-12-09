@@ -35,6 +35,7 @@ class DiscordRole(Base):
     name = Column(String(100), nullable=False)
     discord_role_id = Column(String(32), nullable=False)
     description = Column(String(500), nullable=True)
+    color = Column(String(7), nullable=True)  # "#rrggbb", for the label chip
     scope = Column(String(20), nullable=False, default=DiscordRoleScope.EVENT)
     rule = Column(JSON, nullable=True)
     is_active = Column(Boolean, nullable=False, default=True)
