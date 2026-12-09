@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Optional
 
-from sqlalchemy import select, func, and_
+from sqlalchemy import select, func, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -59,12 +59,11 @@ class CPECertificateService:
 
         Returns dict with eligible flag, criteria details, and CPE hours.
         """
-        event_start = datetime.combine(event.start_date, datetime.min.time()).replace(tzinfo=timezone.utc)
-        event_end = datetime.combine(event.end_date, datetime.min.time()).replace(tzinfo=timezone.utc) + timedelta(days=1)
+        event_start, event_end = self._event_window(event)
 
         has_nextcloud = await self._check_login(user_id, "nextcloud", event_start, event_end)
         has_powerdns = await self._check_login(user_id, "powerdns-admin", event_start, event_end)
-        has_vpn = await self._check_vpn_assigned(user_id)
+        has_vpn = bool(await self._users_with_vpn([user_id], event.id))
 
         eligible = has_nextcloud and has_powerdns and has_vpn
         criteria = {
@@ -95,39 +94,129 @@ class CPECertificateService:
         Check CPE eligibility for all confirmed participants of an event.
 
         Returns list of eligibility results, one per confirmed participant.
+        Runs a fixed number of queries whatever the participant count (#142);
+        minors add a consent lookup each.
+
+        Archived events aren't recomputed: archive deletes the VPN credentials
+        and retention purges old login records, so live criteria would be
+        wrong. Each row carries the criteria snapshotted on the participant's
+        certificate instead (source="snapshot"), or None without a certificate.
         """
-        # Get all confirmed participants
-        result = await self.session.execute(
+        from app.services import minor_service
+
+        q = (
             select(User)
             .join(EventParticipation, and_(
                 EventParticipation.user_id == User.id,
-                EventParticipation.event_id == event.id
+                EventParticipation.event_id == event.id,
             ))
-            .where(
-                EventParticipation.status == ParticipationStatus.CONFIRMED.value,
-                User.is_active == True,
-            )
+            .where(EventParticipation.status == ParticipationStatus.CONFIRMED.value)
             .order_by(User.last_name, User.first_name)
         )
-        users = result.scalars().all()
+        if not event.is_archived:
+            q = q.where(User.is_active == True)  # noqa: E712
+        users = (await self.session.execute(q)).scalars().all()
+        if not users:
+            return []
+        user_ids = [u.id for u in users]
+
+        certs = {
+            c.user_id: c for c in (await self.session.execute(
+                select(CPECertificate).where(
+                    CPECertificate.event_id == event.id,
+                    CPECertificate.user_id.in_(user_ids),
+                )
+            )).scalars().all()
+        }
 
         results = []
+        if event.is_archived:
+            for user in users:
+                cert = certs.get(user.id)
+                criteria = None
+                if cert is not None:
+                    criteria = {
+                        "has_nextcloud_login": cert.has_nextcloud_login,
+                        "has_powerdns_login": cert.has_powerdns_login,
+                        "has_vpn_assigned": cert.has_vpn_assigned,
+                    }
+                results.append(self._bulk_row(
+                    user, cert, eligible=bool(criteria and all(criteria.values())),
+                    criteria=criteria, source="snapshot",
+                ))
+            return results
+
+        event_start, event_end = self._event_window(event)
+        logins = await self._logins_by_user(user_ids, event_start, event_end)
+        vpn_users = await self._users_with_vpn(user_ids, event.id)
         for user in users:
-            eligibility = await self.check_eligibility(user.id, event)
-            eligibility["email"] = user.email
-            eligibility["first_name"] = user.first_name
-            eligibility["last_name"] = user.last_name
-
-            # Check if certificate already exists
-            existing = await self._get_existing_certificate(user.id, event.id)
-            eligibility["certificate_exists"] = existing is not None
-            if existing:
-                eligibility["certificate_number"] = existing.certificate_number
-                eligibility["certificate_status"] = existing.status
-
-            results.append(eligibility)
-
+            seen = logins.get(user.id, set())
+            criteria = {
+                "has_nextcloud_login": "nextcloud" in seen,
+                "has_powerdns_login": "powerdns-admin" in seen,
+                "has_vpn_assigned": user.id in vpn_users,
+            }
+            eligible = all(criteria.values())
+            if minor_service.is_minor_for_event(user, event):
+                cleared = await minor_service.participant_is_cleared(self.session, user, event)
+                criteria["guardian_consent"] = cleared
+                eligible = eligible and cleared
+            results.append(self._bulk_row(
+                user, certs.get(user.id), eligible=eligible, criteria=criteria, source="live",
+            ))
         return results
+
+    def _bulk_row(self, user: User, cert: Optional[CPECertificate], *, eligible: bool,
+                  criteria: Optional[dict], source: str) -> dict:
+        row = {
+            "user_id": user.id,
+            "eligible": eligible,
+            "cpe_hours": self.settings.CPE_HOURS_DEFAULT if eligible else 0,
+            "criteria": criteria,
+            "source": source,
+            "email": user.email,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "certificate_exists": cert is not None,
+        }
+        if cert is not None:
+            row["certificate_number"] = cert.certificate_number
+            row["certificate_status"] = cert.status
+        return row
+
+    @staticmethod
+    def _event_window(event: Event) -> tuple[datetime, datetime]:
+        start = datetime.combine(event.start_date, datetime.min.time()).replace(tzinfo=timezone.utc)
+        end = datetime.combine(event.end_date, datetime.min.time()).replace(tzinfo=timezone.utc) + timedelta(days=1)
+        return start, end
+
+    async def _logins_by_user(self, user_ids: list[int], start: datetime, end: datetime) -> dict[int, set[str]]:
+        """Keycloak client ids each user logged into during the event window."""
+        client = AuditLog.details["client_id"].as_string()
+        rows = (await self.session.execute(
+            select(AuditLog.user_id, client).where(
+                AuditLog.user_id.in_(user_ids),
+                AuditLog.action == "KEYCLOAK_LOGIN",
+                client.in_(("nextcloud", "powerdns-admin")),
+                AuditLog.created_at >= start,
+                AuditLog.created_at <= end,
+            ).distinct()
+        )).all()
+        out: dict[int, set[str]] = {}
+        for user_id, client_id in rows:
+            out.setdefault(user_id, set()).add(client_id)
+        return out
+
+    async def _users_with_vpn(self, user_ids: list[int], event_id: int) -> set[int]:
+        """Users holding a VPN credential from this event's pool (or an
+        unscoped legacy credential, which predates per-event pools)."""
+        rows = (await self.session.execute(
+            select(VPNCredential.assigned_to_user_id).where(
+                VPNCredential.assigned_to_user_id.in_(user_ids),
+                or_(VPNCredential.event_id == event_id, VPNCredential.event_id.is_(None)),
+            ).distinct()
+        )).scalars().all()
+        return set(rows)
 
     async def validate_can_issue(
         self, user_id: int, event_id: int, skip_eligibility: bool = False,
@@ -510,16 +599,6 @@ class CPECertificateService:
                 AuditLog.details["client_id"].as_string() == client_id,
                 AuditLog.created_at >= event_start,
                 AuditLog.created_at <= event_end,
-            )
-        )
-        count = result.scalar()
-        return count > 0
-
-    async def _check_vpn_assigned(self, user_id: int) -> bool:
-        """Check if user has at least one VPN credential assigned."""
-        result = await self.session.execute(
-            select(func.count(VPNCredential.id)).where(
-                VPNCredential.assigned_to_user_id == user_id
             )
         )
         count = result.scalar()
