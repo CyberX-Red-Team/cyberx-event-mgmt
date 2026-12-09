@@ -218,7 +218,7 @@ Non-admin users are **blocked** from deleting instances under redirector managem
 
 | Status | Badge | Description |
 |--------|-------|-------------|
-| `unknown` | Grey | Initial state, not yet tested |
+| `unknown` | Grey | Initial state, not yet tested, or rebooted since the last test |
 | `online` | Green | SSH connection test succeeded |
 | `offline` | Red | SSH connection test failed |
 | `isolated` | Yellow | Source instance deleted, redirector orphaned |
@@ -468,6 +468,7 @@ while still preventing duplicate hostnames.
 | `POST /api/redirectors/{id}/check-nginx-setup` | Check nginx configuration issues |
 | `POST /api/redirectors/{id}/fix-nginx-setup` | Auto-fix nginx configuration |
 | `POST /api/redirectors/{id}/check-port` | Check if a port is in use |
+| `POST /api/redirectors/{id}/reboot` | Reboot through the cloud provider (no SSH); body `{"hard": false}`. See [Rebooting a Redirector](#rebooting-a-redirector) |
 
 ### Stream Config Operations
 
@@ -529,6 +530,7 @@ deploy path.
 - Stream names reject nginx-unsafe characters (semicolons, newlines, braces)
 - CIDR lists validated via `ipaddress.ip_network()`
 - SSL paths validated against safe path regex
+- A stream can't listen on the redirector's SSH port (422), and the SSH port can't be changed to a port a stream uses: nginx would take the port and lock everyone out of SSH
 
 ### Audit Logging
 
@@ -538,10 +540,23 @@ All security-relevant actions are logged via `AuditService`:
 - `REDIRECTOR_DEPLOY_ALL` / `REDIRECTOR_DISABLE_ALL`
 - `INFRA_KEY_DEPLOYED`
 - `REDIRECTOR_INSTANCE_PROVISIONED`
+- `REDIRECTOR_REBOOT` (provider, instance, and whether it was a hard power-cycle)
 
 ---
 
 ## Troubleshooting
+
+### Rebooting a Redirector
+
+When SSH stops answering (connection resets or timeouts), a CyberX redirector can be rebooted from its detail page. The reboot goes through the cloud provider's API (DigitalOcean droplet action, OpenStack server action), so it works even when SSH doesn't.
+
+- **Reboot** asks the OS to restart. Available to the redirector's owner, the owner's sponsor and admins (`redirectors.manage`). A public redirector doesn't let other participants reboot it.
+- **Power-cycle** cuts power and restarts, for a host that won't respond to a normal reboot. Admins only.
+- One reboot per redirector every 5 minutes (429 otherwise). The status becomes `unknown`; after a minute or two, **Test Connection**.
+- Only CyberX redirectors (linked to a cloud instance). A BYOD redirector returns 409: reboot it through your own provider.
+- A DigitalOcean droplet tagged for another environment is refused, as for deletes.
+
+Stream configs are kept in the portal, so if a reboot doesn't help, re-home the streams to a replacement host and **Enable All**.
 
 ### Connection Test Fails
 
@@ -553,6 +568,7 @@ All security-relevant actions are logged via `AuditService`:
 3. Verify the SSH user and key are correct
 4. Check if the infrastructure key is in `~/.ssh/authorized_keys` on the redirector
 5. Check platform logs for SSH error details
+6. If SSH resets or times out on a CyberX redirector, **Reboot** it (see above)
 
 ### Prerequisites Check Fails
 

@@ -186,6 +186,18 @@ class RedirectorUpdate(BaseModel):
         return v
 
 
+class RebootRequest(BaseModel):
+    """hard=True power-cycles the host (admins only); default is a normal reboot."""
+    hard: bool = False
+
+
+class RebootResult(BaseModel):
+    success: bool
+    message: str
+    hard: bool
+    cooldown_seconds: int
+
+
 class RedirectorOut(BaseModel):
     id: str
     name: str
@@ -202,6 +214,7 @@ class RedirectorOut(BaseModel):
     os_info: Optional[dict] = None
     last_deployed_at: Optional[datetime]
     last_tested_at: Optional[datetime]
+    last_reboot_at: Optional[datetime] = None
     stream_count: int = 0
     created_at: datetime
     updated_at: Optional[datetime]

@@ -22,10 +22,11 @@ Error mapping from SSHService exceptions:
     NginxReloadError    → 500 Internal Server Error
 """
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import func, select, or_
+from sqlalchemy import func, select, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -41,6 +42,7 @@ from app.schemas.redirector import (
     StreamConfigCreate, StreamConfigUpdate, StreamConfigContentUpdate,
     StreamConfigOut,
     DeployResult, TestConnectionResult, ConfigPreview, CheckPortRequest,
+    RebootRequest, RebootResult,
 )
 from app.services.redirector_service import (
     RedirectorService,
@@ -65,6 +67,9 @@ from app.models.cloud_init_template import CloudInitTemplate
 # Templates are considered redirector-eligible when is_redirector=True OR their
 # linked cloud-init template name matches this constant.
 REDIRECTOR_CLOUD_INIT_NAME = "Redirector Init"
+
+# One portal-requested reboot per redirector per this many seconds (#36).
+REBOOT_COOLDOWN_SECONDS = 300
 from app.services.ssh_service import (
     SSHService,
     SSHConnectionError, SSHAuthError, NginxReloadError, SSHCommandError,
@@ -128,6 +133,7 @@ def _build_redirector_out(
         os_info=redirector.os_info,
         last_deployed_at=redirector.last_deployed_at,
         last_tested_at=redirector.last_tested_at,
+        last_reboot_at=redirector.last_reboot_at,
         stream_count=stream_count,
         created_at=redirector.created_at,
         updated_at=redirector.updated_at,
@@ -864,7 +870,10 @@ async def update_redirector(
                 ),
             )
 
-    redirector = await svc.update_redirector(redirector, update_data)
+    try:
+        redirector = await svc.update_redirector(redirector, update_data)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
     audit = AuditService(db)
     await audit.log(
@@ -958,6 +967,97 @@ async def test_connection(
     )
 
     return TestConnectionResult(**result)
+
+
+@router.post("/{redirector_id}/reboot", response_model=RebootResult)
+async def reboot_redirector(
+    redirector_id: str,
+    request: Request,
+    payload: RebootRequest | None = None,
+    current_user: User = Depends(require_permission("redirectors.manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reboot a CyberX-provisioned redirector through its cloud provider (#36).
+
+    For when SSH is unreachable, so it never uses SSH. Allowed for the owner,
+    the owner's sponsor and admins; public visibility doesn't grant it. A hard
+    power-cycle is admin-only. 409 for BYOD redirectors (no linked instance) or
+    an instance that's gone; 429 within the cooldown. The status becomes
+    "unknown" until the next connection test.
+    """
+    hard = bool(payload and payload.hard)
+    svc = RedirectorService(db)
+    redirector = await _get_authorized_redirector(redirector_id, current_user, svc, db=db)
+    if hard and not is_admin(current_user):
+        raise HTTPException(status_code=403, detail="Only admins can power-cycle a redirector.")
+    if redirector.instance_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This redirector isn't a CyberX-provisioned instance; reboot it through your own provider.",
+        )
+    instance = await db.get(Instance, redirector.instance_id)
+    if instance is None or instance.status == "DELETED" or not instance.provider_instance_id:
+        raise HTTPException(status_code=409, detail="The redirector's cloud instance no longer exists.")
+    provider, provider_id, instance_id = instance.provider, instance.provider_instance_id, instance.id
+
+    # Claim the cooldown atomically, so two clicks can't both reboot.
+    now = datetime.now(timezone.utc)
+    previous = redirector.last_reboot_at
+    claimed = await db.execute(
+        update(Redirector)
+        .where(
+            Redirector.id == redirector_id,
+            or_(Redirector.last_reboot_at.is_(None),
+                Redirector.last_reboot_at < now - timedelta(seconds=REBOOT_COOLDOWN_SECONDS)),
+        )
+        .values(last_reboot_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if (claimed.rowcount or 0) == 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=429,
+            detail=f"This redirector was rebooted less than {REBOOT_COOLDOWN_SECONDS // 60} minutes ago. "
+                   "Give it a few minutes to come back, then test the connection.",
+        )
+    await db.commit()
+
+    from app.services.cloud_provider_factory import CloudProviderFactory
+    try:
+        ok = await CloudProviderFactory.get_provider(provider, db).reboot_instance(provider_id, hard=hard)
+    except Exception as e:  # provider misconfigured or unreachable
+        logger.error("Reboot of redirector %s failed: %s", redirector_id, e)
+        ok = False
+
+    if not ok:
+        # Give the cooldown back: nothing was rebooted.
+        await db.execute(
+            update(Redirector).where(Redirector.id == redirector_id)
+            .values(last_reboot_at=previous).execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        raise HTTPException(status_code=502, detail="The cloud provider didn't accept the reboot. Try again shortly.")
+
+    await db.execute(
+        update(Redirector).where(Redirector.id == redirector_id)
+        .values(status="unknown").execution_options(synchronize_session=False)
+    )
+    await AuditService(db).log(
+        action="REDIRECTOR_REBOOT",
+        user_id=current_user.id,
+        resource_type="REDIRECTOR",
+        details={"redirector_id": redirector_id, "instance_id": instance_id,
+                 "provider": provider, "hard": hard},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    kind = "Power-cycle" if hard else "Reboot"
+    return RebootResult(
+        success=True,
+        message=f"{kind} requested. The redirector should be back in a minute or two; then test the connection.",
+        hard=hard,
+        cooldown_seconds=REBOOT_COOLDOWN_SECONDS,
+    )
 
 
 @router.post("/{redirector_id}/check-nginx-setup")
