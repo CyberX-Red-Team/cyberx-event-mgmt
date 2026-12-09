@@ -17,7 +17,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from app.database import AsyncSessionLocal
 from app.models.redirector import Redirector, RedirectorStatus
 from app.services.redirector_service import RedirectorService
-from app.services.event_service import EventService
+from app.services.infra_key_service import InfraKeyUnavailable, resolve_for_redirector
 from app.services.ssh_service import (
     SSHService,
     SSHConnectionError,
@@ -35,16 +35,16 @@ async def _build_ssh(
 ) -> SSHService | None:
     """Decrypt credentials and build an SSHService for the redirector.
 
-    Returns None when the redirector uses the infrastructure key but the
-    active event has no key pair — the redirector can't be reached and
-    its status cannot be determined, so we skip it.
+    Returns None when no usable key exists (infrastructure key unresolvable,
+    or a BYOD redirector without a stored key): the redirector can't be
+    reached and its status cannot be determined, so we skip it.
     """
     if redirector.use_infrastructure_key:
-        event_svc = EventService(session)
-        event = await event_svc.get_active_event()
-        if not event or not event.ssh_private_key:
+        try:
+            key = await resolve_for_redirector(session, redirector)
+        except InfraKeyUnavailable:
             return None
-        private_key_pem = event.ssh_private_key
+        private_key_pem = key.private_key_pem
         passphrase = None
     else:
         if not redirector.ssh_private_key:

@@ -205,6 +205,14 @@ class InstanceTemplateService:
                 if not event or event.is_archived:
                     raise ValueError("Cannot assign template to archived event")
 
+        # A redirector template is managed over SSH by the portal, so a key it
+        # carries must include the private half (#147).
+        if kwargs.get('is_redirector') and template.ssh_public_key and not template.ssh_private_key:
+            raise ValueError(
+                "This template has a pasted public key only. Redirector templates need a "
+                "generated key pair so the portal can manage them; generate one or remove the key first."
+            )
+
         # Update fields
         for key, value in kwargs.items():
             if hasattr(template, key):

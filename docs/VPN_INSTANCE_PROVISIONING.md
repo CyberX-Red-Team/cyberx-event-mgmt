@@ -308,6 +308,8 @@ runcmd:
 
 ### Template with SSH Keys
 
+Instance templates can carry their own SSH key pair (admin Instance Templates page, key button). When set, it **replaces** the event key on new instances from that template, so participants, who can download the event key, can't log in (for example, staff-only teamservers). Changing a template's key affects new instances only.
+
 ```yaml
 #cloud-config
 hostname: {{hostname}}
@@ -361,7 +363,7 @@ When an instance is created with VPN auto-assignment enabled, the following vari
 | `{{hostname}}` | Instance name | `participant-vm-001` |
 | `{{vpn_config_token}}` | Single-use token for API authentication | `a8f3k2... (48 chars)` |
 | `{{vpn_config_endpoint}}` | Backend API endpoint URL | `https://events.example.com/api/cloud-init/vpn-config` |
-| `{{ssh_public_key}}` | SSH public key (if configured) | `ssh-rsa AAAA...` |
+| `{{ssh_public_key}}` | Authorized SSH key(s): the requester's own key (admin create form only) plus the infrastructure key, which is the instance template's own key if it has one, otherwise the active event's key | `ecdsa-sha2-nistp256 AAAA...` |
 
 **Important**: `vpn_config_token` is the **raw token** (not hashed) - use it directly in the Authorization header.
 
