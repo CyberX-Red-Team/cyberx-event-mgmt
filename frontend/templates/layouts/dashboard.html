@@ -81,7 +81,7 @@
                     {% endif %}
 
                     <!-- Dashboard (visible if user has any admin-level permission) -->
-                    {% if current_user.is_admin_role or 'events.view' in perms or 'participants.view_all' in perms or 'vpn.manage_pool' in perms or 'email.view' in perms or 'instances.view_all' in perms or 'cloud.manage_templates' in perms or 'cpe.manage' in perms or 'tls.manage' in perms or 'admin.manage_roles' in perms or 'admin.manage_settings' in perms or 'admin.view_audit_log' in perms %}
+                    {% if current_user.is_admin_role or 'events.view' in perms or 'participants.view_all' in perms or 'vpn.manage_pool' in perms or 'email.view' in perms or 'instances.view_all' in perms or 'cloud.manage_templates' in perms or 'cpe.manage' in perms or 'tls.manage' in perms or 'admin.manage_roles' in perms or 'admin.manage_settings' in perms or 'admin.view_audit_log' in perms or 'discord.manage' in perms %}
                     <div class="sidenav-menu-heading text-muted small px-3 py-2">Dashboard</div>
                     <a class="nav-link {% if active_page == 'dashboard' %}active{% endif %}" href="/admin/dashboard">
                         <i data-feather="activity"></i>
@@ -219,12 +219,18 @@
                     {% endif %}
 
                     <!-- System -->
-                    {% if 'admin.manage_roles' in perms or 'admin.manage_settings' in perms %}
+                    {% if 'admin.manage_roles' in perms or 'admin.manage_settings' in perms or 'discord.manage' in perms %}
                     <div class="sidenav-menu-heading text-muted small px-3 py-2 mt-3" style="flex-basis: 100%;">System</div>
                     {% if 'admin.manage_roles' in perms %}
                     <a class="nav-link {% if active_page == 'roles' %}active{% endif %}" href="/admin/roles" style="flex-basis: 100%;">
                         <i data-feather="shield"></i>
                         <span>Roles</span>
+                    </a>
+                    {% endif %}
+                    {% if 'discord.manage' in perms %}
+                    <a class="nav-link {% if active_page == 'discord_roles' %}active{% endif %}" href="/admin/discord-roles" style="flex-basis: 100%;">
+                        <i data-feather="tag"></i>
+                        <span>Discord Roles</span>
                     </a>
                     {% endif %}
                     {% if 'admin.manage_settings' in perms %}

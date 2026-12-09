@@ -56,6 +56,16 @@
     height: 18px;
     cursor: pointer;
 }
+    /* Discord role labels (#52) */
+    .label-chip {
+        display: inline-flex; align-items: center; gap: .2rem;
+        padding: .05rem .45rem; border-radius: 999px; font-size: .7rem; font-weight: 600;
+        color: #fff; background: var(--chip, #5865f2); white-space: nowrap; line-height: 1.4;
+    }
+    .label-chip .chip-x { border: 0; background: none; color: inherit; padding: 0 0 0 .1rem; line-height: 1; opacity: .8; cursor: pointer; }
+    .label-chip .chip-x:hover { opacity: 1; }
+    .discord-labels { display: flex; flex-wrap: wrap; gap: .2rem; align-items: center; min-width: 220px; }
+    .label-add { font-size: .7rem; padding: 0 .35rem; line-height: 1.3; }
 </style>
 {% endblock %}
 
@@ -309,6 +319,10 @@
                                 <li><a class="dropdown-item" href="#" onclick="bulkResendInvitation()"><i data-feather="send" class="me-2"></i>Resend Invitation</a></li>
                                 <li><a class="dropdown-item" href="#" onclick="bulkResetWorkflow()"><i data-feather="refresh-cw" class="me-2"></i>Reset Workflow State</a></li>
                                 <li><a class="dropdown-item" href="#" onclick="showAssignActionModal()"><i data-feather="check-square" class="me-2"></i>Assign Action</a></li>
+                                {% if 'discord.manage' in current_user.get_effective_permissions() %}
+                                <li><a class="dropdown-item" href="#" onclick="openBulkLabelModal(true)"><i data-feather="tag" class="me-2"></i>Add Discord Label</a></li>
+                                <li><a class="dropdown-item" href="#" onclick="openBulkLabelModal(false)"><i data-feather="x-square" class="me-2"></i>Remove Discord Label</a></li>
+                                {% endif %}
                                 <li><hr class="dropdown-divider"></li>
                                 <li><a class="dropdown-item" href="#" onclick="bulkSyncKeycloak()"><i data-feather="key" class="me-2"></i>Sync to Keycloak</a></li>
                                 <li><hr class="dropdown-divider"></li>
@@ -329,7 +343,7 @@
                                     <th width="260" data-sort-key="email">Email</th>
                                     <th width="80" data-sort-key="country">Country</th>
                                     <th width="130" data-sort-key="email_status">Email Status</th>
-                                    <th width="140" data-sort-key="discord_username">Discord</th>
+                                    <th width="{{ 240 if 'discord.manage' in current_user.get_effective_permissions() else 140 }}" data-sort-key="discord_username">Discord</th>
                                     <th width="90" data-sort-key="role">Role</th>
                                     <th width="180">Sponsor</th>
                                     <th width="90" data-sort-key="is_active">Active</th>
@@ -565,6 +579,27 @@
                 <button type="button" class="btn btn-primary" onclick="saveUser()" id="saveUserBtn">
                     <i data-feather="save" class="me-1"></i> Save Invitee
                 </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Bulk Discord Label Modal (#52) -->
+<div class="modal fade" id="bulkLabelModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="bulkLabelTitle">Add Discord Label</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small mb-2"><span id="bulkLabelCount">0</span> selected user(s).</p>
+                <select class="form-select" id="bulkLabelSelect"></select>
+                <div class="form-text" id="bulkLabelHint"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" id="bulkLabelGo" onclick="applyBulkLabel()">Apply</button>
             </div>
         </div>
     </div>
@@ -933,6 +968,124 @@ window.loadUsers = async function(page = 1) {
 let allRoles = [];
 const isCurrentUserAdmin = {{ 'true' if current_user.is_admin or current_user.role == 'admin' else 'false' }};
 
+// =============================================================================
+// Discord role labels (#52): chips under each name. "Auto" chips come from the
+// label's rule and can't be removed here; hand tags have an x.
+// =============================================================================
+const canManageDiscordLabels = {{ 'true' if 'discord.manage' in current_user.get_effective_permissions() else 'false' }};
+let discordLabels = [];          // active labels, for the add menus
+let userLabelsReq = 0;           // drops stale responses after paging/filtering
+let bulkLabelAdd = true;
+
+async function loadDiscordLabelList() {
+    if (!canManageDiscordLabels) return;
+    try {
+        const r = await csrfFetch('/api/admin/discord-roles');
+        if (!r.ok) return;
+        discordLabels = (await r.json()).roles.filter(l => l.is_active);
+    } catch (e) { /* labels are optional on this page */ }
+}
+
+function labelChipHtml(userId, l) {
+    const color = escapeHtml(l.color || '#5865f2');
+    const auto = l.by_rule;
+    const title = auto ? (l.manual ? 'Automatic (also tagged by hand)' : 'Automatic: matches the label rule')
+                       : 'Tagged by hand';
+    return `<span class="label-chip" style="--chip:${color}" title="${title}">${auto ? '<i data-feather="zap" style="width:10px;height:10px;"></i>' : ''}${escapeHtml(l.name)}${
+        !auto ? `<button class="chip-x" title="Remove" onclick="untagUser(${userId}, ${l.id})">&times;</button>` : ''}</span>`;
+}
+
+function labelAddMenuHtml(userId, held) {
+    const heldIds = new Set(held.map(l => l.id));
+    const options = discordLabels.filter(l => !heldIds.has(l.id));
+    if (!options.length) return '';
+    return `<div class="dropdown d-inline-block">
+        <button class="btn btn-outline-secondary label-add" data-bs-toggle="dropdown" data-bs-popper-config='{"strategy":"fixed"}' title="Add Discord label">+</button>
+        <ul class="dropdown-menu">${options.map(l => `<li><a class="dropdown-item small" href="#" onclick="tagUser(event, ${userId}, ${l.id})">
+            <span class="label-chip" style="--chip:${escapeHtml(l.color || '#5865f2')}">${escapeHtml(l.name)}</span></a></li>`).join('')}</ul>
+    </div>`;
+}
+
+async function loadUserLabels() {
+    const cells = [...document.querySelectorAll('.discord-labels[data-user-id]')];
+    if (!cells.length) return;
+    if (!discordLabels.length) await loadDiscordLabelList();
+    const req = ++userLabelsReq;
+    const ids = cells.map(c => c.dataset.userId);
+    let labelsByUser = {};
+    try {
+        const r = await csrfFetch('/api/admin/discord-roles/by-user?user_ids=' + ids.join(','));
+        if (!r.ok || req !== userLabelsReq) return;
+        labelsByUser = (await r.json()).labels;
+    } catch (e) { return; }
+    cells.forEach(c => {
+        const uid = parseInt(c.dataset.userId);
+        const held = labelsByUser[String(uid)] || [];
+        c.innerHTML = held.map(l => labelChipHtml(uid, l)).join('') + labelAddMenuHtml(uid, held);
+    });
+    feather.replace();
+}
+
+async function changeLabel(labelId, userIds, add) {
+    const r = await csrfFetch(`/api/admin/discord-roles/${labelId}/${add ? 'assign' : 'unassign'}`, {
+        method: 'POST', body: { user_ids: userIds },
+    });
+    let body = null;
+    try { body = await r.json(); } catch (e) { /* ignore */ }
+    if (!r.ok) throw new Error((body && typeof body.detail === 'string') ? body.detail : `Request failed (${r.status})`);
+    return body;
+}
+
+window.tagUser = async function(ev, userId, labelId) {
+    ev.preventDefault();
+    try {
+        await changeLabel(labelId, [userId], true);
+        loadUserLabels();
+    } catch (e) { showToast(e.message, 'danger'); }
+};
+
+window.untagUser = async function(userId, labelId) {
+    try {
+        await changeLabel(labelId, [userId], false);
+        loadUserLabels();
+    } catch (e) { showToast(e.message, 'danger'); }
+};
+
+window.openBulkLabelModal = async function(add) {
+    if (selectedUsers.size === 0) return;
+    if (!discordLabels.length) await loadDiscordLabelList();
+    if (!discordLabels.length) {
+        showToast('No active Discord labels yet. Create them on the Discord Roles page.', 'warning');
+        return;
+    }
+    bulkLabelAdd = add;
+    document.getElementById('bulkLabelTitle').textContent = add ? 'Add Discord Label' : 'Remove Discord Label';
+    document.getElementById('bulkLabelCount').textContent = selectedUsers.size;
+    document.getElementById('bulkLabelSelect').innerHTML = discordLabels.map(l =>
+        `<option value="${l.id}">${escapeHtml(l.name)}${l.scope === 'event' ? ' (this event)' : ''}</option>`).join('');
+    document.getElementById('bulkLabelHint').textContent = add ? ''
+        : 'Removes hand tags only. People matched by the label rule keep it.';
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('bulkLabelModal')).show();
+};
+
+window.applyBulkLabel = async function() {
+    const labelId = parseInt(document.getElementById('bulkLabelSelect').value);
+    const btn = document.getElementById('bulkLabelGo');
+    btn.disabled = true;
+    try {
+        const r = await changeLabel(labelId, Array.from(selectedUsers), bulkLabelAdd);
+        const n = bulkLabelAdd ? r.added.length : r.removed.length;
+        showToast(bulkLabelAdd ? `Tagged ${n} user(s)` + (r.already_assigned.length ? `, ${r.already_assigned.length} already tagged` : '')
+                               : `Removed the tag from ${n} user(s)`, 'success');
+        bootstrap.Modal.getInstance(document.getElementById('bulkLabelModal')).hide();
+        loadUserLabels();
+    } catch (e) {
+        showToast(e.message, 'danger');
+    } finally {
+        btn.disabled = false;
+    }
+};
+
 async function loadRolesForDropdowns() {
     try {
         // Admins get all roles; sponsors get only their allowed invitee types
@@ -1183,7 +1336,9 @@ function renderUsersTable() {
             <td>${escapeHtml(user.email)}</td>
             <td class="text-center">${user.country ? `<span title="${escapeHtml(user.country)}" style="font-size: 1.5rem; cursor: help;">${getCountryFlag(user.country)}</span>` : '<span class="text-muted">-</span>'}</td>
             <td>${getEmailStatusBadge(user.email_status)}</td>
-            <td class="small">${user.discord_username ? escapeHtml(user.discord_username) : '<span class="text-muted">—</span>'}</td>
+            <td class="small">${user.discord_username ? escapeHtml(user.discord_username) : '<span class="text-muted">—</span>'}
+                ${canManageDiscordLabels ? `<div class="discord-labels mt-1" data-user-id="${user.id}"></div>` : ''}
+            </td>
             <td>${getRoleBadge(user)}</td>
             <td>${user.sponsor ? escapeHtml(user.sponsor.first_name + ' ' + user.sponsor.last_name) : '<span class="text-muted">-</span>'}</td>
             <td>${user.is_active ? '<span class="badge bg-success">Active</span>' : '<span class="badge bg-secondary">Inactive</span>'}</td>
@@ -1250,6 +1405,7 @@ function renderUsersTable() {
     tbody.innerHTML = rows.join('');
     feather.replace();
     makeGroupsCollapsible('usersBody');
+    if (canManageDiscordLabels) loadUserLabels();
 }
 
 function renderPagination(total) {

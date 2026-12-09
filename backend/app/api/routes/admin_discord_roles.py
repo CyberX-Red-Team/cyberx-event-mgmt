@@ -31,10 +31,14 @@ class DiscordRoleRule(BaseModel):
     platform_role_ids: list[int] = Field(default_factory=list)
 
 
+COLOR_PATTERN = "^#[0-9a-fA-F]{6}$"
+
+
 class DiscordRoleIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     discord_role_id: str = Field(..., max_length=32)
     description: Optional[str] = Field(None, max_length=500)
+    color: Optional[str] = Field(None, pattern=COLOR_PATTERN)
     scope: str = Field(DiscordRoleScope.EVENT, pattern="^(event|persistent)$")
     rule: Optional[DiscordRoleRule] = None
     is_active: bool = True
@@ -44,9 +48,11 @@ class DiscordRoleUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     discord_role_id: Optional[str] = Field(None, max_length=32)
     description: Optional[str] = Field(None, max_length=500)
+    color: Optional[str] = Field(None, pattern=COLOR_PATTERN)
     scope: Optional[str] = Field(None, pattern="^(event|persistent)$")
     rule: Optional[DiscordRoleRule] = None
     clear_rule: bool = False
+    clear_color: bool = False
     is_active: Optional[bool] = None
 
 
@@ -62,7 +68,7 @@ class UnassignRequest(BaseModel):
 def _out(role: DiscordRole, members: int = 0, linked: int = 0) -> dict:
     return {
         "id": role.id, "name": role.name, "discord_role_id": role.discord_role_id,
-        "description": role.description, "scope": role.scope, "rule": role.rule,
+        "description": role.description, "color": role.color, "scope": role.scope, "rule": role.rule,
         "is_active": role.is_active, "member_count": members, "linked_member_count": linked,
     }
 
@@ -109,6 +115,17 @@ async def _normalized_rule(db, rule):
 
 # ─── Labels ──────────────────────────────────────────────────────────
 
+@router.get("/platform-roles")
+async def platform_roles(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("discord.manage")),
+):
+    """Platform roles a label rule can refer to (id, name, base type)."""
+    from app.models.role import Role
+    roles = (await db.execute(select(Role).order_by(Role.is_system.desc(), Role.name))).scalars().all()
+    return [{"id": r.id, "name": r.name, "base_type": r.base_type} for r in roles]
+
+
 @router.get("")
 async def list_discord_roles(
     db: AsyncSession = Depends(get_db),
@@ -141,6 +158,7 @@ async def create_discord_role(
     await _unique_snowflake(db, snowflake)
     role = DiscordRole(
         name=data.name.strip(), discord_role_id=snowflake, description=data.description,
+        color=data.color.lower() if data.color else None,
         scope=data.scope, rule=await _normalized_rule(db, data.rule), is_active=data.is_active,
     )
     db.add(role)
@@ -168,6 +186,10 @@ async def update_discord_role(
         changes["discord_role_id"] = snowflake
     if data.description is not None:
         changes["description"] = data.description
+    if data.clear_color:
+        changes["color"] = None
+    elif data.color is not None:
+        changes["color"] = data.color.lower()
     if data.scope is not None and data.scope != role.scope:
         # Assignments are stored per event or not at all; switching would
         # silently reinterpret them.
@@ -333,6 +355,7 @@ async def labels_for_users(
     for uid in wanted:
         for pk, mem in m.held.get(uid, {}).items():
             r = by_pk[pk]
-            out[str(uid)].append({"id": r.id, "name": r.name, "by_rule": mem.by_rule, "manual": mem.manual})
+            out[str(uid)].append({"id": r.id, "name": r.name, "color": r.color, "scope": r.scope,
+                                  "by_rule": mem.by_rule, "manual": mem.manual})
         out[str(uid)].sort(key=lambda x: x["name"].lower())
     return {"labels": out}
