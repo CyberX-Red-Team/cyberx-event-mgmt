@@ -125,6 +125,7 @@ python scripts/create_admin.py admin@example.org 'choose-a-password'
 uvicorn app.main:app --reload
 ```
 
+- `docker compose` keeps the database in the `cyberx-event-mgmt_postgres_data` volume, so an existing local database is reused, and `alembic upgrade head` migrates it. For a fresh start, run `docker compose down -v` first. This deletes that local data.
 - App: <http://localhost:8000>. Health check: <http://localhost:8000/health>.
 - API docs at `/api/docs` appear only when `DEBUG=true`.
 - Outside services (email, cloud providers, Keycloak, Discord, R2) are configured in `.env`. The portal starts without them; the features that use them don't work until they're set.
