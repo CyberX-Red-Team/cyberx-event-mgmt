@@ -93,20 +93,20 @@ For instances provisioned through the platform's cloud infrastructure (OpenStack
 
 **Flow:**
 1. Operator selects an existing ACTIVE instance from a redirector template, or provisions a new one
-2. The instance already has the infrastructure key injected via cloud-init
+2. The instance already has the infrastructure key injected via cloud-init: the template's own key if it has one, otherwise the event key (see [Which SSH key the portal uses](#which-ssh-key-the-portal-uses))
 3. Platform auto-populates name, IP, SSH username from the instance and template
 4. Redirector is registered and ready immediately
 
 **Requirements:**
 - An instance template marked as a redirector template (`is_redirector=True` or using "Redirector Init" cloud-init)
-- An active event with an SSH key pair generated
+- An SSH key pair on the template, or on the active event
 - The cloud-init template must install nginx with stream module
 
 **Who can provision a new instance, and when** (`POST /api/redirectors/provision-and-register`).
 Every provisioned instance is a paid VM, so the request is checked in this order before any provider call:
 
 1. **Minor clearance.** A participant under 18 needs an active guardian consent for the current event (the same rule as VPN, instances, TLS and CPE). Otherwise the request gets 403.
-2. **Template and event.** The template must be an active redirector template, and its event must be the active, unarchived event with an SSH key pair. Otherwise 422.
+2. **Template and event.** The template must be an active redirector template, and its event must be the active, unarchived event, and the template or that event must have an SSH key pair. Otherwise 422.
 3. **Availability.** The event's `vpn_available` must be on. While the event is in `test_mode`, sponsors may provision before that, to rehearse. This is the same rule as VPN requests. Otherwise 403. Admins skip this check.
 4. **Per-user cap.** `redirector_max_per_user` in admin Settings (default 0 = unlimited) limits the user's **live** instances from redirector templates. Deleted instances don't count. If the user is at the cap, they get 409. Admins skip this check.
 5. **Template and provider caps.** The template's `max_instances` (admin Instance Templates page) and the provider's max instances (admin Settings) apply to everyone, admins included. Otherwise 409 with the reason.
@@ -511,9 +511,20 @@ deploy path.
 
 - **BYOD keys** are Fernet-encrypted (AES-128 CBC + HMAC-SHA256) at rest in the database
 - BYOD keys are **deleted after bootstrap** -- the infrastructure key is used for all subsequent operations
-- **Infrastructure keys** are stored on the Event model and shared across all redirectors for the event
+- **Infrastructure keys** are the event key (stored on the Event, downloadable by confirmed participants) or a template's own key (field-encrypted, admin-only download; see below)
 - SSH private keys are **never returned in API responses** -- always `"**REDACTED**"`
 - Decrypted keys exist only as short-lived local variables in route handlers
+
+### Which SSH key the portal uses
+
+Every SSH path (test connection, nginx checks and fixes, stream create/update/delete/deploy, access rules, hand-edited configs, deploy-all, disable-all, the status sync, and the registration checks) gets its key from `backend/app/services/infra_key_service.py`:
+
+1. **Redirectors built from an instance.** When cloud-init builds an instance it saves the fingerprint of the infrastructure key it put on it (`instances.ssh_key_fingerprint`). The portal uses whichever of these matches that fingerprint: the template's own key, the key of the event the instance was created for, or the active event's key. Instances built before fingerprints existed use their own event's key, then the active event's.
+2. **BYOD redirectors** use the active event's key after bootstrap, as before.
+
+Using the instance's own event (not "whatever event is active now") means redirectors from an earlier event stay manageable after a new event with a new key becomes active.
+
+**Template keys.** On the admin Instance Templates page, the key button on each row generates a key pair for the template, shows its fingerprint, lets admins download the private key, or removes it. Redirector templates need a generated pair (the portal must hold the private key); other templates may instead use a pasted public key. Replacing or removing a key affects new instances only: redirectors already built keep matching the old key by fingerprint, and if that key is gone the portal falls back to the event key.
 
 ### Access Control
 

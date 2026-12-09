@@ -35,6 +35,9 @@ from app.dependencies import get_db, require_permission
 from app.models.user import User
 from app.models.redirector import Redirector, StreamConfig
 from app.services.event_service import EventService
+from app.services.infra_key_service import (
+    InfraKeyUnavailable, resolve_for_instance, resolve_for_redirector, template_key,
+)
 from app.schemas.redirector import (
     RedirectorCreate, RedirectorUpdate, RedirectorOut, RedirectorListOut,
     RedirectorFromInstance, ProvisionRedirectorRequest,
@@ -164,20 +167,16 @@ async def _make_ssh_service(
 ) -> SSHService:
     """Decrypt SSH credentials and return an SSHService instance.
 
-    Uses the active event's infrastructure key when use_infrastructure_key=True,
-    otherwise decrypts the redirector's Fernet-encrypted BYOD key.
+    With use_infrastructure_key=True the key comes from infra_key_service
+    (template key, else the instance's event key, else the active event's;
+    #147). Otherwise decrypts the redirector's Fernet-encrypted BYOD key.
     """
     if redirector.use_infrastructure_key:
-        event_svc = EventService(db)
-        event = await event_svc.get_active_event()
-        if not event or not event.ssh_private_key:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="This redirector uses the infrastructure key, but the active event "
-                       "has no SSH key pair. Generate one in Event settings or switch "
-                       "to a BYOD key.",
-            )
-        private_key_pem = event.ssh_private_key
+        try:
+            key = await resolve_for_redirector(db, redirector)
+        except InfraKeyUnavailable as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        private_key_pem = key.private_key_pem
         passphrase = None
     else:
         private_key_pem = svc.get_decrypted_key(redirector)
@@ -573,14 +572,12 @@ async def create_from_instance(
             detail=f"A redirector is already linked to this instance ('{existing.name}').",
         )
 
-    # Validate infra key exists
-    event_svc = EventService(db)
-    event = await event_svc.get_active_event()
-    if not event or not event.ssh_private_key:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Active event has no SSH key pair. Generate one in Event settings.",
-        )
+    # Validate a private key exists for this instance (template key, the
+    # instance's event key, or the active event's; #147)
+    try:
+        await resolve_for_instance(db, instance)
+    except InfraKeyUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
     # Name uniqueness
     name = payload.name or instance.name
@@ -697,10 +694,12 @@ async def provision_redirector_instance(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="This template's event is not the active event.",
         )
-    if not event.ssh_private_key:
+    # The new instance gets the template's key if it has one, else the
+    # event key (#147); the portal needs the matching private key to manage it.
+    if not template_key(template) and not event.ssh_private_key:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Active event has no SSH key pair.",
+            detail="Neither this template nor the active event has an SSH key pair.",
         )
 
     admin = is_admin(current_user)

@@ -13,6 +13,7 @@ from app.models.instance import Instance
 from app.models.user import User
 from app.models.vpn import VPNCredential
 from app.services.cloud_provider_factory import CloudProviderFactory
+from app.utils.ssh_keys import public_key_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,7 @@ class InstanceService:
         user_data: str | None = None,
         ssh_public_key: str | None = None,
         test_mode_rehearsal: bool = False,
+        template_ssh_public_key: str | None = None,
     ) -> Instance:
         """Create instance on any cloud provider and track in DB.
 
@@ -85,6 +87,8 @@ class InstanceService:
             ssh_public_key: Individual SSH public key
             test_mode_rehearsal: A sponsor is provisioning before vpn_available
                 while the event is in test mode; assign a VPN anyway
+            template_ssh_public_key: The instance template's own key (#147).
+                Replaces the event key on the instance when set.
 
         Returns:
             Created Instance object
@@ -117,14 +121,19 @@ class InstanceService:
                     "DigitalOcean requires size, image, and region"
                 )
 
-        # Render cloud-init template if provided
+        # Render cloud-init template if provided. The infrastructure key is the
+        # template's own key if it has one, else the event key (#147); its
+        # fingerprint is saved so the portal later knows which private key
+        # opens this instance.
+        infra_public_key = None
         if template_id and not user_data:
+            infra_public_key = template_ssh_public_key or await self._event_public_key(event_id)
             user_data = await self._render_cloud_init_template(
                 template_id=template_id,
                 name=name,
                 license_product_id=license_product_id,
-                event_id=event_id,
                 ssh_public_key=ssh_public_key,
+                infra_public_key=infra_public_key,
             )
 
         # VPN assignment (event-based)
@@ -172,6 +181,7 @@ class InstanceService:
                 vpn_ip=vpn_ip,
                 vpn_token_hash=vpn_token_hash,
                 vpn_token_expires_at=vpn_token_expires_at,
+                ssh_key_fingerprint=public_key_fingerprint(infra_public_key),
             )
         except Exception:
             if assigned_vpn_id is not None:
@@ -210,6 +220,7 @@ class InstanceService:
         vpn_ip: str | None,
         vpn_token_hash: str | None,
         vpn_token_expires_at: datetime | None,
+        ssh_key_fingerprint: str | None = None,
     ) -> Instance:
         """Create the VM on the provider and save the Instance row.
 
@@ -294,6 +305,7 @@ class InstanceService:
         instance = Instance(
             name=name,
             provider=provider,
+            ssh_key_fingerprint=ssh_key_fingerprint,
             provider_instance_id=provider_instance_id,
             status=status,
             ip_address=ip_address,
@@ -348,8 +360,8 @@ class InstanceService:
         template_id: int,
         name: str,
         license_product_id: int | None,
-        event_id: int | None,
         ssh_public_key: str | None,
+        infra_public_key: str | None = None,
     ) -> str:
         """Render cloud-init template with variables.
 
@@ -357,7 +369,6 @@ class InstanceService:
         """
         from app.services.cloud_init_service import CloudInitService
         from app.services.license_service import LicenseService
-        from app.models.event import Event
 
         cloud_init_svc = CloudInitService(self.session)
         template = await cloud_init_svc.get_template(template_id)
@@ -401,23 +412,17 @@ class InstanceService:
         if self.settings.VPN_ALLOWED_IPS:
             variables["vpn_allowed_ips"] = self.settings.VPN_ALLOWED_IPS
 
-        # Collect all available SSH keys (both individual and event keys)
+        # SSH keys: the requester's own key (admin raw create only) plus the
+        # infrastructure key (template key, else event key; see caller).
         ssh_keys = []
 
         if ssh_public_key:
             ssh_keys.append(ssh_public_key)
             logger.info("Using individual SSH key for instance %s", name)
 
-        if event_id:
-            result = await self.session.execute(
-                select(Event).where(Event.id == event_id)
-            )
-            event = result.scalar_one_or_none()
-            if event:
-                if event.is_active and event.ssh_public_key:
-                    if event.ssh_public_key not in ssh_keys:
-                        ssh_keys.append(event.ssh_public_key)
-                        logger.info("Added event %d SSH key to instance %s", event_id, name)
+        if infra_public_key and infra_public_key not in ssh_keys:
+            ssh_keys.append(infra_public_key)
+            logger.info("Added infrastructure SSH key to instance %s", name)
 
         # Format SSH keys for cloud-init template
         if ssh_keys:
@@ -441,6 +446,16 @@ class InstanceService:
         logger.info("Rendered cloud-init template %d for instance %s", template_id, name)
 
         return user_data
+
+    async def _event_public_key(self, event_id: int | None) -> str | None:
+        """The event's public key, if the event is active and has one."""
+        from app.models.event import Event
+        if not event_id:
+            return None
+        event = await self.session.get(Event, event_id)
+        if event and event.is_active and event.ssh_public_key:
+            return event.ssh_public_key
+        return None
 
     async def _assign_vpn_if_enabled(
         self,
@@ -572,6 +587,7 @@ class InstanceService:
             created_by_user_id=created_by_user_id,
             ssh_public_key=ssh_public_key,
             test_mode_rehearsal=test_mode_rehearsal,
+            template_ssh_public_key=template.ssh_public_key,
         )
 
         # Update instance with template reference and participant fields

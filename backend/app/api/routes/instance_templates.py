@@ -2,11 +2,11 @@
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db, require_permission
-from app.api.exceptions import not_found, bad_request, server_error
+from app.api.exceptions import not_found, bad_request, forbidden, server_error
 from app.models.user import User
 from app.services.instance_template_service import InstanceTemplateService
 from app.schemas.instance_template import (
@@ -14,7 +14,14 @@ from app.schemas.instance_template import (
     InstanceTemplateUpdate,
     InstanceTemplateResponse,
     InstanceTemplateListResponse,
+    TemplateSSHKeyResponse,
+    TemplateSSHPrivateKeyResponse,
+    TemplateSSHPublicKeyRequest,
 )
+from app.services.audit_service import AuditService
+from app.utils.encryption import decrypt_field, encrypt_field
+from app.utils.provisioning import is_admin
+from app.utils.ssh_keys import generate_ssh_keypair, parse_public_key
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin/instance-templates", tags=["Instance Templates (Admin)"])
@@ -155,3 +162,147 @@ async def delete_template(
         raise not_found("Template", template_id)
 
     return {"success": True, "message": "Template deleted"}
+
+
+# ─── Per-template SSH key (#147) ─────────────────────────────────────
+# With a key, new instances from the template get it instead of the event
+# key, so participants (who can download the event key) can't log in.
+# Changing the key affects new instances only.
+
+async def _template_or_404(service: InstanceTemplateService, template_id: int):
+    template = await service.get_template(template_id)
+    if not template:
+        raise not_found("Template", template_id)
+    return template
+
+
+def _key_response(template) -> TemplateSSHKeyResponse:
+    return TemplateSSHKeyResponse(
+        template_id=template.id,
+        has_ssh_key=template.has_ssh_key,
+        has_ssh_private_key=template.has_ssh_private_key,
+        ssh_key_fingerprint=template.ssh_key_fingerprint,
+        ssh_public_key=template.ssh_public_key,
+    )
+
+
+async def _audit_key(db, request: Request, user: User, action: str, template, **extra):
+    await AuditService(db).log(
+        action=action,
+        user_id=user.id,
+        resource_type="INSTANCE_TEMPLATE",
+        resource_id=template.id,
+        details={"template_name": template.name,
+                 "fingerprint": template.ssh_key_fingerprint, **extra},
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+
+
+@router.get("/{template_id}/ssh-key", response_model=TemplateSSHKeyResponse)
+async def get_template_ssh_key(
+    template_id: int,
+    current_user: User = Depends(require_permission("cloud.manage_templates")),
+    service: InstanceTemplateService = Depends(get_template_service),
+):
+    """Whether the template has its own key, its fingerprint and public key."""
+    return _key_response(await _template_or_404(service, template_id))
+
+
+@router.post("/{template_id}/ssh-key/generate", response_model=TemplateSSHKeyResponse)
+async def generate_template_ssh_key(
+    template_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cloud.manage_templates")),
+    service: InstanceTemplateService = Depends(get_template_service),
+):
+    """Generate (or replace) the template's key pair."""
+    template = await _template_or_404(service, template_id)
+    replaced = template.ssh_key_fingerprint
+    public_key, private_key = generate_ssh_keypair(comment=f"cyberx-template-{template.id}")
+    template.ssh_public_key = public_key
+    template.ssh_private_key = encrypt_field(private_key)
+    await db.commit()
+    await db.refresh(template)
+    await _audit_key(db, request, current_user, "TEMPLATE_SSH_KEY_GENERATE", template,
+                     **({"replaced_fingerprint": replaced} if replaced else {}))
+    return _key_response(template)
+
+
+@router.put("/{template_id}/ssh-key", response_model=TemplateSSHKeyResponse)
+async def set_template_ssh_public_key(
+    template_id: int,
+    data: TemplateSSHPublicKeyRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cloud.manage_templates")),
+    service: InstanceTemplateService = Depends(get_template_service),
+):
+    """Use a pasted public key; the private half stays with whoever made it.
+
+    Not for redirector templates: the portal needs the private key to manage them.
+    """
+    template = await _template_or_404(service, template_id)
+    if template.is_redirector:
+        raise bad_request(
+            "Redirector templates need a generated key pair so the portal can manage "
+            "the redirectors. Use Generate instead."
+        )
+    try:
+        public_key = parse_public_key(data.public_key)
+    except ValueError as e:
+        raise bad_request(str(e))
+    replaced = template.ssh_key_fingerprint
+    template.ssh_public_key = public_key
+    template.ssh_private_key = None
+    await db.commit()
+    await db.refresh(template)
+    await _audit_key(db, request, current_user, "TEMPLATE_SSH_KEY_SET", template,
+                     **({"replaced_fingerprint": replaced} if replaced else {}))
+    return _key_response(template)
+
+
+@router.delete("/{template_id}/ssh-key", response_model=TemplateSSHKeyResponse)
+async def remove_template_ssh_key(
+    template_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cloud.manage_templates")),
+    service: InstanceTemplateService = Depends(get_template_service),
+):
+    """Remove the key: new instances fall back to the event key."""
+    template = await _template_or_404(service, template_id)
+    if not template.has_ssh_key:
+        return _key_response(template)
+    removed = template.ssh_key_fingerprint
+    template.ssh_public_key = None
+    template.ssh_private_key = None
+    await db.commit()
+    await db.refresh(template)
+    await _audit_key(db, request, current_user, "TEMPLATE_SSH_KEY_REMOVE", template,
+                     removed_fingerprint=removed)
+    return _key_response(template)
+
+
+@router.get("/{template_id}/ssh-key/private", response_model=TemplateSSHPrivateKeyResponse)
+async def download_template_ssh_private_key(
+    template_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("cloud.manage_templates")),
+    service: InstanceTemplateService = Depends(get_template_service),
+):
+    """Admin-only download of the template's private key (audited)."""
+    if not is_admin(current_user):
+        raise forbidden("Only admins can download a template's private key")
+    template = await _template_or_404(service, template_id)
+    if not template.ssh_private_key:
+        raise not_found("Template private key", template_id)
+    await _audit_key(db, request, current_user, "TEMPLATE_SSH_KEY_DOWNLOAD", template)
+    return TemplateSSHPrivateKeyResponse(
+        template_id=template.id,
+        template_name=template.name,
+        ssh_public_key=template.ssh_public_key,
+        ssh_private_key=decrypt_field(template.ssh_private_key),
+    )

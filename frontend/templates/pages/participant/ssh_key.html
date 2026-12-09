@@ -104,7 +104,7 @@
                     <pre class="p-2 rounded small"><code>ssh -i ~/Downloads/*-ssh-key root@YOUR_INSTANCE_IP</code></pre>
 
                     <div class="alert alert-info mt-3 small">
-                        <strong>Note:</strong> You can also provide your own SSH public key when creating instances if you prefer to use your personal key instead of the shared event key.
+                        <strong>Note:</strong> This key works on instances built from templates that use the event key. Some templates (for example staff-only servers) have their own key, and this event key won't log in to instances built from them.
                     </div>
                 </div>
             </div>
