@@ -772,6 +772,7 @@ async def verified_roster(
                 EventParticipation.event_id == active_event.id,
                 EventParticipation.discord_verified_at.is_not(None),
                 User.snowflake_id.is_not(None),
+                User.is_active == True,  # noqa: E712  deactivated users lose the role (#52)
             )
         )
     ).scalars().all()
@@ -785,4 +786,53 @@ async def verified_roster(
         },
         verified_discord_ids=ids,
         count=len(ids),
+    )
+
+
+# ─── Role roster (#52) ───────────────────────────────────────────────
+
+class RoleRosterMember(BaseModel):
+    discord_id: str
+    role_ids: list[str]
+
+
+class RoleRosterResponse(BaseModel):
+    generated_at: datetime
+    active_event: dict | None  # {id, year, name} or null between seasons
+    managed_role_ids: list[str]
+    members: list[RoleRosterMember]
+    count: int
+
+
+@router.get("/role-roster", response_model=RoleRosterResponse)
+async def role_roster(
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """Discord role IDs each linked, active user should hold.
+
+    managed_role_ids are the active platform-managed Discord roles. For each,
+    the bot adds the role to listed members who should hold it and removes it
+    from everyone else. Discord roles not listed are never touched. A user
+    absent from members holds no managed role.
+
+    Same failure contract as verified-roster: a non-200 response must not be
+    reconciled, or a transient outage would strip everyone's roles.
+    """
+    _check_scope(api_key, "bot.manage_roles")
+    from app.services import discord_role_service as drs
+
+    m = await drs.compute(db, linked_only=True)
+    members = [
+        RoleRosterMember(discord_id=m.users[uid].snowflake_id, role_ids=m.role_ids_for(uid))
+        for uid in sorted(m.held)
+    ]
+    return RoleRosterResponse(
+        generated_at=datetime.now(timezone.utc),
+        active_event=(
+            {"id": m.event.id, "year": m.event.year, "name": m.event.name} if m.event else None
+        ),
+        managed_role_ids=sorted(r.discord_role_id for r in m.roles),
+        members=members,
+        count=len(members),
     )

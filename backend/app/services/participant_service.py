@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.user import User, UserRole
+from app.models.role import Role
 from app.models.vpn import VPNCredential
 from app.models.session import Session
 from app.services.session_revocation import revoke_user_sessions
@@ -1050,6 +1051,16 @@ class ParticipantService:
         participant.role = new_role
         # Keep is_admin in sync for legacy compatibility
         participant.is_admin = new_role == UserRole.ADMIN.value
+        # Permissions (and the bot role roster) come from role_obj when set, so
+        # a base-type change must move role_id too, or the two disagree (#52).
+        # A custom role of the same base type is kept.
+        current = (await self.session.get(Role, participant.role_id)) if participant.role_id else None
+        if current is None or current.base_type != new_role:
+            system_role = (await self.session.execute(
+                select(Role).where(Role.base_type == new_role, Role.is_system == True)  # noqa: E712
+            )).scalars().first()
+            participant.role_id = system_role.id if system_role else None
+            participant.permission_overrides = {}
         participant.updated_at = datetime.now(timezone.utc)
         await self.session.commit()
         await self.session.refresh(participant)

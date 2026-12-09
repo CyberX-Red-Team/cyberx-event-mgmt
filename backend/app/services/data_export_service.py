@@ -120,6 +120,8 @@ class DataExportService:
         own = {v.strip().lower() for v in (user.email, user.email_normalized,
                                            f"{user.first_name} {user.last_name}") if v}
         event_names = {e.id: e.name for e in (await self.session.execute(select(Event))).scalars().all()}
+        from app.models.discord_role import DiscordRole
+        label_names = dict((await self.session.execute(select(DiscordRole.id, DiscordRole.name))).all())
         data: dict[str, Any] = {}
         for src in REGISTRY:
             if not src.subject_columns or not src.export_columns:
@@ -148,6 +150,8 @@ class DataExportService:
                         row["ip_address"] = None  # the guardian's signature details
                         row["user_agent"] = None
                     row["your_role"] = "guardian" if row.get("guardian_user_id") == user.id else "participant"
+                elif src.key == "discord_role_assignments":
+                    row["discord_role"] = label_names.get(row["discord_role_id"])
                 if "event_id" in row:
                     row["event_name"] = event_names.get(row["event_id"])
                 for c in src.subject_columns:

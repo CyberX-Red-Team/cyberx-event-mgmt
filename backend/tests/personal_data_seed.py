@@ -9,6 +9,7 @@ from sqlalchemy import JSON, String, Text, select
 
 from app.api.utils.validation import normalize_email
 from app.database import Base
+from app.models.discord_role import DiscordRole, DiscordRoleAssignment
 from app.models.audit_log import AuditLog, EmailEvent, VPNRequest
 from app.models.cpe_certificate import CPECertificate
 from app.models.email_queue import EmailQueue
@@ -87,6 +88,10 @@ async def seed_person_everywhere(db, user: User, event: Event) -> None:
                    ssh_username="root", ssh_private_key="SEED-SSH-KEY", owner_id=user.id),
     ])
     await db.flush()
+    label = DiscordRole(name="Seed Label", discord_role_id="900000000000000099", scope="event")
+    db.add(label)
+    await db.flush()
+    db.add(DiscordRoleAssignment(discord_role_id=label.id, user_id=user.id, event_id=event.id))
     db.add(TLSCertificate(user_id=user.id, user_email=email, user_name=name, event_id=event.id,
                           ca_chain_id=ca.id, common_name="seed.example.org"))
     await db.commit()

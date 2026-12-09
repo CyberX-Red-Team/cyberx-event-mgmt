@@ -36,7 +36,7 @@ from app.api.routes import settings as settings_routes
 from app.api.routes import admin_actions, participant_actions, admin_keycloak, admin_cpe, participant_cpe
 from app.api.routes import admin_tls, participant_tls, admin_roles
 from app.api.routes.agent import agent_router, participant_router as agent_participant_router, admin_router as agent_admin_router
-from app.api.routes import bot as bot_routes, admin_api_keys
+from app.api.routes import bot as bot_routes, admin_api_keys, admin_discord_roles
 from app.api.routes import email_template_sync as email_template_sync_routes
 from app.api.routes import redirectors as redirectors_routes
 from app.api.routes import redirectors_pages
@@ -355,6 +355,7 @@ app.include_router(agent_admin_router)  # Admin agent task management
 app.include_router(bot_routes.router)  # External bot API (Discord verification)
 app.include_router(email_template_sync_routes.router)  # CI: event-email-templates repo -> portal
 app.include_router(admin_api_keys.router)  # Admin API key management
+app.include_router(admin_discord_roles.router)  # Discord role labels (#52)
 app.include_router(redirectors_routes.router)   # Redirector REST API
 app.include_router(redirectors_pages.router)    # Redirector web UI pages
 app.include_router(admin_pages.router)           # Admin pages (logs, etc.)
