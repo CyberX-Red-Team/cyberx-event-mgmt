@@ -4,6 +4,7 @@ from typing import Optional, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db, require_permission
@@ -85,6 +86,10 @@ async def check_bulk_eligibility(
     return {
         "event_id": event_id,
         "event_name": event.name,
+        "is_archived": bool(event.is_archived),
+        # "snapshot" for archived events: criteria come from each issued
+        # certificate, not recomputed (archive deleted the VPN credentials).
+        "criteria_source": "snapshot" if event.is_archived else "live",
         "total_participants": len(results),
         "eligible_count": eligible_count,
         "ineligible_count": len(results) - eligible_count,
@@ -282,18 +287,41 @@ async def list_certificates(
     service = CPECertificateService(db)
     certificates = await service.get_certificates_for_event(event_id, status=status_filter)
 
-    # Enrich with user info (prefer snapshots, fall back to live lookup)
+    # Enrich with user info (prefer snapshots, fall back to live lookup).
+    # One query for every live user, not one per certificate (#142).
+    user_ids = {c.user_id for c in certificates if c.user_id}
+    users = {}
+    if user_ids:
+        users = {
+            u.id: u for u in (await db.execute(
+                select(User).where(User.id.in_(user_ids))
+            )).scalars().all()
+        }
+
+    # Counts across all statuses, so the stat cards don't follow the filter.
+    status_counts = dict((await db.execute(
+        select(CPECertificate.status, func.count(CPECertificate.id))
+        .where(CPECertificate.event_id == event_id)
+        .group_by(CPECertificate.status)
+    )).all())
+    missing_pdf = (await db.execute(
+        select(func.count(CPECertificate.id)).where(
+            CPECertificate.event_id == event_id,
+            CPECertificate.status != "revoked",
+            CPECertificate.pdf_storage_key.is_(None),
+        )
+    )).scalar() or 0
+
     items = []
     for cert in certificates:
         email = cert.user_email
         first_name = None
         last_name = None
-        if cert.user_id:
-            user = await db.get(User, cert.user_id)
-            if user:
-                email = email or user.email
-                first_name = user.first_name
-                last_name = user.last_name
+        user = users.get(cert.user_id) if cert.user_id else None
+        if user:
+            email = email or user.email
+            first_name = user.first_name
+            last_name = user.last_name
         # If no live user, split snapshot name into first/last
         if not first_name and cert.user_name:
             parts = cert.user_name.split(" ", 1)
@@ -322,6 +350,8 @@ async def list_certificates(
         "event_id": event_id,
         "event_name": event.name,
         "total": len(items),
+        "status_counts": status_counts,
+        "missing_pdf_count": missing_pdf,
         "certificates": items,
     }
 
