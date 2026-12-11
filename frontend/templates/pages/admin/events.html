@@ -109,6 +109,14 @@
                             <div id="archiveInstancesFill" class="progress-bar bg-danger" role="progressbar" style="width: 0%"></div>
                         </div>
                     </div>
+                    <div id="archiveVpnBar" class="mb-3 d-none">
+                        <div class="d-flex justify-content-between small text-muted mb-1">
+                            <span>VPN credentials</span><span id="archiveVpnText"></span>
+                        </div>
+                        <div class="progress" style="height: 10px;">
+                            <div id="archiveVpnFill" class="progress-bar bg-danger" role="progressbar" style="width: 0%"></div>
+                        </div>
+                    </div>
                     <ul class="list-group mb-3" id="archiveStepList"></ul>
                     <div id="archiveResult" class="d-none">
                         <ul class="list-group mb-3" id="archiveResultCounts"></ul>
@@ -598,13 +606,15 @@
     const CASCADE_LINES = [
         ['jobs_cancelled', 'scheduled invitation jobs will be cancelled'],
         ['instances_terminated', 'cloud instances will be <strong>terminated</strong> (not recoverable)'],
-        ['vpn_creds_deleted', 'VPN credentials will be <strong>permanently deleted</strong> (DB + R2 wipe)'],
+        ['vpn_creds_deleted', "VPN credentials (the event's whole pool) will be <strong>permanently deleted</strong> (DB + R2 wipe)"],
         ['tls_certs_deleted', 'TLS certificates will be <strong>permanently deleted</strong> (bundles + keys wiped from R2)'],
         ['ca_chains_destroyed', 'Certificate Authorities will be <strong>torn down</strong> (step-ca containers + R2 signing keys)'],
         ['emails_purged', 'queued emails will be purged'],
         ['invites_nulled_used', 'used Discord invites will be nulled (already consumed)'],
         ['invites_queued_for_bot', 'unused Discord invites will be queued for bot revocation'],
+        ['actions_expired', 'unanswered participant actions will be expired (closed; kept as history)'],
         ['users_reset', 'participants will have their workflow state reset'],
+        ['in_person_cleared', 'participants will have their in-person attendance flag cleared'],
         ['sync_queue_cleared', 'pending Keycloak sync entries will be cleared'],
         ['templates_detached', 'instance templates will be detached (reusable for future events)'],
         ['redirectors_removed_platform', 'platform-provisioned redirectors will be <strong>removed</strong> (config deleted; box already terminated)'],
@@ -619,6 +629,7 @@
         ['ca', 'Tear down Certificate Authorities'],
         ['emails', 'Purge queued emails'],
         ['discord', 'Handle Discord invites'],
+        ['actions', 'Expire unanswered participant actions'],
         ['reset', 'Reset participant workflow state'],
         ['sync', 'Clear Keycloak sync queue'],
         ['templates', 'Detach instance templates'],
@@ -644,15 +655,17 @@
         status.className = 'fw-semibold ' + ({succeeded: 'text-success', partial: 'text-warning',
             failed: 'text-danger', interrupted: 'text-warning'}[job.status] || '');
 
-        const inst = (job.progress || {}).instances;
-        const bar = document.getElementById('archiveInstancesBar');
-        if (inst && inst.total) {
-            bar.classList.remove('d-none');
-            document.getElementById('archiveInstancesText').textContent = `${inst.done} / ${inst.total}`;
-            document.getElementById('archiveInstancesFill').style.width = `${Math.round(100 * inst.done / inst.total)}%`;
-        } else {
-            bar.classList.add('d-none');
-        }
+        [['instances', 'archiveInstances'], ['vpn', 'archiveVpn']].forEach(([key, id]) => {
+            const p = (job.progress || {})[key];
+            const bar = document.getElementById(id + 'Bar');
+            if (p && p.total) {
+                bar.classList.remove('d-none');
+                document.getElementById(id + 'Text').textContent = `${p.done} / ${p.total}`;
+                document.getElementById(id + 'Fill').style.width = `${Math.round(100 * p.done / p.total)}%`;
+            } else {
+                bar.classList.add('d-none');
+            }
+        });
 
         const finished = ['succeeded', 'partial', 'failed'].includes(job.status);
         const currentIdx = finished ? ARCHIVE_STEPS.length : ARCHIVE_STEPS.findIndex(([k]) => k === job.step);
@@ -804,6 +817,13 @@
             const muted = n === 0 ? 'text-muted' : '';
             return `<li class="list-group-item ${muted}"><strong>${n}</strong> ${label}</li>`;
         }).join('');
+        // A warning, not a deletion line: unscoped VPN rows (no event) aren't touched.
+        const unscoped = counts.vpn_unscoped_remaining || 0;
+        if (unscoped > 0) {
+            list.innerHTML += `<li class="list-group-item list-group-item-warning"><strong>${unscoped}</strong> ` +
+                `VPN credentials aren't linked to any event and will <strong>not</strong> be deleted; ` +
+                `attribute or delete them on the <a href="/admin/vpn">VPN page</a>.</li>`;
+        }
 
         loading.classList.add('d-none');
         content.classList.remove('d-none');

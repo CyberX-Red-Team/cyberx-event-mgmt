@@ -1,10 +1,15 @@
-"""Routes must persist changes even though app.database.get_db and
-app.dependencies.get_db hand out different sessions in production.
+"""Routes must really save their changes, tested the way production runs them.
 
-The shared `client` fixture overrides both with one session, which hid two
-bugs: confirming in-person attendance never saved confirmed_in_person, and the
-referrer "I'm their parent or guardian" link was never saved. This client gives
-each its own session, like production.
+The shared `client` fixture reuses one session for the whole test, which hid
+lost writes: confirming in-person attendance never saved confirmed_in_person,
+the referrer "I'm their parent or guardian" link was never saved, and admin- or
+sponsor-sent password reset tokens were never saved (#31). The cause was two
+separate get_db functions giving one request two sessions; app.dependencies now
+re-exports app.database.get_db, so a request gets one session.
+
+`split_client` opens a fresh session per request (per dependency function, if
+there were ever more than one), with production's session settings, and tests
+read results back through a separate session (`_fresh`).
 """
 import pytest
 import pytest_asyncio
@@ -128,3 +133,91 @@ async def test_duplicate_check_tolerates_several_pending_rows(db_session, admin_
     await db_session.commit()
     entry = await EmailQueueService(db_session).enqueue_email(user_id=admin_user.id, template_name="t")
     assert entry.status == "pending"  # returned an existing row instead of raising
+
+
+# --- #31: one get_db, one session per request --------------------------------
+
+def test_one_get_db_function():
+    """Two get_db functions give a request two sessions; there must be one."""
+    from app.database import get_db as database_get_db
+    from app.dependencies import get_db as dependencies_get_db
+    assert dependencies_get_db is database_get_db
+
+
+def test_no_route_depends_on_another_get_db():
+    """Walk every route's dependency tree: the only get_db is app.database.get_db."""
+    from fastapi.routing import APIRoute
+    from app.database import get_db as the_get_db
+
+    strays = set()
+
+    def walk(dependant):
+        for dep in dependant.dependencies:
+            call = dep.call
+            if getattr(call, "__name__", "") == "get_db" and call is not the_get_db:
+                strays.add(f"{call.__module__}.{call.__qualname__}")
+            walk(dep)
+
+    for route in app.routes:
+        if isinstance(route, APIRoute):
+            walk(route.dependant)
+    assert not strays, f"routes depend on a separate get_db: {sorted(strays)}"
+
+
+@pytest.fixture
+def reset_workflow_calls(monkeypatch):
+    """Record the PASSWORD_RESET workflow instead of sending email."""
+    from app.services.workflow_service import WorkflowService
+    calls = []
+
+    async def fake_trigger(self, trigger_event, user_id, custom_vars=None, force=False):
+        calls.append({"event": str(trigger_event), "user_id": user_id, "vars": dict(custom_vars or {})})
+        return 1
+
+    monkeypatch.setattr(WorkflowService, "trigger_workflow", fake_trigger)
+    return calls
+
+
+async def _assert_reset_saved_and_usable(split_client, async_engine, user_id, calls):
+    """The emailed link's token is in the database and completes a reset."""
+    from datetime import datetime, timezone
+    assert len(calls) == 1 and calls[0]["user_id"] == user_id
+    token = calls[0]["vars"]["reset_token"]
+    assert calls[0]["vars"]["reset_url"].endswith(f"token={token}")
+
+    saved = await _fresh(async_engine, User, user_id)
+    assert saved.password_reset_token == token
+    expires = saved.password_reset_expires
+    if expires.tzinfo is None:  # SQLite returns naive datetimes
+        expires = expires.replace(tzinfo=timezone.utc)
+    assert expires > datetime.now(timezone.utc)
+
+    split_client.cookies.clear()
+    r = await split_client.post("/api/auth/password/reset/complete",
+                                json={"token": token, "new_password": "Correct-Horse-Battery-9"})
+    assert r.status_code == 200, r.text
+    assert (await _fresh(async_engine, User, user_id)).password_reset_token is None
+
+
+async def test_admin_reset_link_token_is_saved(split_client, async_engine, admin_user, invitee_user,
+                                               reset_workflow_calls):
+    await _login(split_client, admin_user.email, "admin123")
+    r = await split_client.post(f"/api/admin/participants/{invitee_user.id}/reset-password")
+    assert r.status_code == 200, r.text
+    await _assert_reset_saved_and_usable(split_client, async_engine, invitee_user.id, reset_workflow_calls)
+
+
+async def test_sponsor_reset_link_token_is_saved(split_client, async_engine, sponsor_user, invitee_user,
+                                                 reset_workflow_calls):
+    await _login(split_client, sponsor_user.email, "sponsor123")
+    r = await split_client.post(f"/api/sponsors/my-invitees/{invitee_user.id}/reset-password")
+    assert r.status_code == 200, r.text
+    await _assert_reset_saved_and_usable(split_client, async_engine, invitee_user.id, reset_workflow_calls)
+
+
+async def test_theme_update_through_current_user_is_saved(split_client, async_engine, invitee_user):
+    await _login(split_client, invitee_user.email, "invitee123")
+    r = await split_client.put("/api/user/theme", json={"theme": "dark"})
+    assert r.status_code == 200, r.text
+    assert r.json()["theme"] == "dark"
+    assert (await _fresh(async_engine, User, invitee_user.id)).theme_preference == "dark"

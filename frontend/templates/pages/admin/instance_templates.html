@@ -82,7 +82,7 @@
                             <th>License</th>
                             <th>Usage</th>
                             <th>Status</th>
-                            <th width="120">Actions</th>
+                            <th width="160">Actions</th>
                         </tr>
                     </thead>
                     <tbody id="templatesTableBody">
@@ -200,6 +200,12 @@
                         </select>
                     </div>
 
+                    <div class="mb-3">
+                        <label class="form-label" for="templateMaxInstances">Max instances</label>
+                        <input type="number" class="form-control" id="templateMaxInstances" min="0" step="1" placeholder="No limit">
+                        <div class="form-text">Live instances allowed from this template, for everyone including admins. Blank or 0 = no template limit. The provider limit in Settings still applies.</div>
+                    </div>
+
                     <hr class="my-3">
                     <h6 class="fw-semibold mb-3">Redirector Configuration</h6>
                     <div class="mb-3">
@@ -231,11 +237,63 @@
     </div>
 </div>
 
+<!-- Per-template SSH key (#147) -->
+<div class="modal fade" id="sshKeyModal" tabindex="-1" aria-labelledby="sshKeyModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="sshKeyModalLabel">SSH key: <span id="sshKeyTemplateName"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="small text-muted">
+                    With its own key, new instances from this template get this key <strong>instead of the event key</strong>,
+                    so participants (who can download the event key) can't log in. Changing or removing the key
+                    affects <strong>new instances only</strong>.
+                </p>
+                <!-- Result of the last key action, shown in the modal (a toast is easy to miss behind it). -->
+                <div id="sshKeyNotice" class="alert small" role="status" style="display: none;"></div>
+                <div id="sshKeyNone" class="alert alert-light border">
+                    No template key. New instances get the event key.
+                </div>
+                <div id="sshKeySet" style="display: none;">
+                    <div class="mb-2"><span class="text-muted small">Fingerprint</span><br><code id="sshKeyFingerprint"></code></div>
+                    <label class="form-label small text-muted mb-1" for="sshKeyPublic">Public key</label>
+                    <textarea class="form-control form-control-sm font-monospace" id="sshKeyPublic" rows="3" readonly></textarea>
+                    <div id="sshKeyPublicOnly" class="form-text" style="display: none;">
+                        Pasted public key: the portal doesn't hold the private key.
+                    </div>
+                </div>
+                <div id="sshKeyRedirectorNote" class="alert alert-warning small mt-3" style="display: none;">
+                    Redirector template: the portal manages these redirectors with this key. Replacing or removing it
+                    means redirectors already built from this template fall back to the event key, which won't work
+                    unless that key is also on them.
+                </div>
+                <div id="sshKeyPasteWrap" class="mt-3">
+                    <label class="form-label small" for="sshKeyPaste">Or paste a public key (you keep the private key)</label>
+                    <textarea class="form-control form-control-sm font-monospace" id="sshKeyPaste" rows="2"
+                              placeholder="ssh-ed25519 AAAA... name"></textarea>
+                </div>
+            </div>
+            <div class="modal-footer justify-content-between">
+                <button type="button" class="btn btn-outline-danger" id="sshKeyRemoveBtn" onclick="removeTemplateKey()">Remove key</button>
+                <div class="d-flex gap-2">
+                    <button type="button" class="btn btn-outline-secondary" id="sshKeyDownloadBtn" onclick="downloadTemplateKey()">Download private key</button>
+                    <button type="button" class="btn btn-outline-primary" id="sshKeyPasteBtn" onclick="pasteTemplateKey()">Use pasted key</button>
+                    <button type="button" class="btn btn-primary" id="sshKeyGenerateBtn" onclick="generateTemplateKey()">Generate key pair</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
 // Global state
 let currentPage = 1;
 let templates = [];
 let templateModal;
+let sshKeyModal;
+let sshKeyTemplate = null;  // template shown in the SSH key modal
 let events = [];
 let cloudInitTemplates = [];
 let licenseProducts = [];
@@ -248,23 +306,8 @@ let digitaloceanSizes = [];
 let digitaloceanRegions = [];
 let digitaloceanImages = [];
 
-// CSRF token helper
-function getCSRFToken() {
-    return document.cookie.split('; ')
-        .find(row => row.startsWith('csrf_token='))
-        ?.split('=')[1] || '';
-}
-
-// Fetch wrapper with CSRF
-async function csrfFetch(url, options = {}) {
-    return fetch(url, {
-        ...options,
-        headers: {
-            ...options.headers,
-            'X-CSRF-Token': getCSRFToken()
-        }
-    });
-}
+// getCSRFToken / csrfFetch come from /static/js/csrf.js (layouts/base.html), which
+// retries once when the CSRF cookie was missing or replaced (#32).
 
 // Load events for dropdown
 async function loadEvents() {
@@ -503,7 +546,11 @@ function renderTemplates(items) {
     }
 
     tbody.innerHTML = items.map(t => {
-        const usage = t.current_instance_count || 0;
+        const used = Number(t.current_instance_count) || 0;
+        const usage = t.max_instances > 0
+            ? `${used} / ${Number(t.max_instances)}` +
+              (used >= t.max_instances ? ' <span class="badge bg-warning text-dark ms-1">Full</span>' : '')
+            : `${used}`;
         const statusBadge = t.is_active ?
             '<span class="badge bg-success">Active</span>' :
             '<span class="badge bg-secondary">Inactive</span>';
@@ -514,16 +561,20 @@ function renderTemplates(items) {
         return `
             <tr>
                 <td>
-                    <strong>${t.name}</strong>
-                    ${t.description ? `<br><small class="text-muted">${t.description}</small>` : ''}
+                    <strong>${escapeHtml(t.name)}</strong>
+                    ${t.has_ssh_key ? `<span class="badge bg-dark ms-1" title="New instances get this template's own SSH key, not the event key">Own SSH key</span>` : ''}
+                    ${t.description ? `<br><small class="text-muted">${escapeHtml(t.description)}</small>` : ''}
                 </td>
-                <td>${t.event_name || '<span class="badge bg-light text-dark">Unassigned</span>'}</td>
+                <td>${t.event_name ? escapeHtml(t.event_name) : '<span class="badge bg-light text-dark">Unassigned</span>'}</td>
                 <td>${providerBadge}</td>
-                <td>${t.cloud_init_template_name || '-'}</td>
-                <td>${t.license_product_name || '-'}</td>
+                <td>${t.cloud_init_template_name ? escapeHtml(t.cloud_init_template_name) : '-'}</td>
+                <td>${t.license_product_name ? escapeHtml(t.license_product_name) : '-'}</td>
                 <td>${usage}</td>
                 <td>${statusBadge}</td>
                 <td>
+                    <button class="btn btn-sm btn-outline-dark" onclick="openSshKeyModal(${t.id})" title="SSH key">
+                        <i data-feather="key"></i>
+                    </button>
                     <button class="btn btn-sm btn-primary" onclick="editTemplate(${t.id})" title="Edit">
                         <i data-feather="edit-2"></i>
                     </button>
@@ -599,6 +650,7 @@ function showCreateModal() {
     document.getElementById('templateId').value = '';
     document.getElementById('templateIsRedirector').checked = false;
     document.getElementById('templateSshUsername').value = 'root';
+    document.getElementById('templateMaxInstances').value = '';
     toggleRedirectorFields();
     toggleProviderFields();
     templateModal.show();
@@ -621,6 +673,7 @@ async function editTemplate(templateId) {
 
         document.getElementById('templateIsRedirector').checked = template.is_redirector || false;
         document.getElementById('templateSshUsername').value = template.ssh_username || 'root';
+        document.getElementById('templateMaxInstances').value = template.max_instances || '';
         toggleRedirectorFields();
 
         toggleProviderFields();
@@ -642,6 +695,14 @@ async function editTemplate(templateId) {
     }
 }
 
+// Max instances input: blank → null (no template limit), else a whole number
+function parseMaxInstances() {
+    const raw = document.getElementById('templateMaxInstances').value.trim();
+    if (raw === '') return null;
+    const n = parseInt(raw, 10);
+    return Number.isNaN(n) ? null : n;
+}
+
 // Save template
 async function saveTemplate() {
     const templateId = document.getElementById('templateId').value;
@@ -659,6 +720,7 @@ async function saveTemplate() {
             parseInt(document.getElementById('templateLicense').value) : null,
         is_redirector: document.getElementById('templateIsRedirector').checked,
         ssh_username: document.getElementById('templateSshUsername').value || 'root',
+        max_instances: parseMaxInstances(),
     };
 
     if (provider === 'openstack') {
@@ -684,6 +746,7 @@ async function saveTemplate() {
                     event_id: data.event_id,
                     is_redirector: data.is_redirector,
                     ssh_username: data.ssh_username,
+                    max_instances: data.max_instances,
                 })
             });
         } else {
@@ -733,6 +796,136 @@ async function deleteTemplate(templateId) {
     }
 }
 
+// =============================================================================
+// Per-template SSH key (#147)
+// =============================================================================
+function escapeHtml(text) {
+    if (text === null || text === undefined) return '';
+    const div = document.createElement('div');
+    div.textContent = String(text);
+    return div.innerHTML;
+}
+
+async function keyApiError(response, fallback) {
+    try {
+        const body = await response.json();
+        if (typeof body.detail === 'string') return body.detail;
+    } catch (e) { /* not JSON */ }
+    return fallback;
+}
+
+function renderSshKeyModal(key) {
+    const t = sshKeyTemplate;
+    document.getElementById('sshKeyTemplateName').textContent = t.name;
+    document.getElementById('sshKeyNone').style.display = key.has_ssh_key ? 'none' : '';
+    document.getElementById('sshKeySet').style.display = key.has_ssh_key ? '' : 'none';
+    document.getElementById('sshKeyFingerprint').textContent = key.ssh_key_fingerprint || '';
+    document.getElementById('sshKeyPublic').value = key.ssh_public_key || '';
+    document.getElementById('sshKeyPublicOnly').style.display = key.has_ssh_key && !key.has_ssh_private_key ? '' : 'none';
+    document.getElementById('sshKeyRedirectorNote').style.display = t.is_redirector && key.has_ssh_key ? '' : 'none';
+    // Redirector templates need the private half: no pasted keys.
+    document.getElementById('sshKeyPasteWrap').style.display = t.is_redirector ? 'none' : '';
+    document.getElementById('sshKeyPasteBtn').style.display = t.is_redirector ? 'none' : '';
+    document.getElementById('sshKeyPaste').value = '';
+    document.getElementById('sshKeyGenerateBtn').textContent = key.has_ssh_key ? 'Replace with new key pair' : 'Generate key pair';
+    document.getElementById('sshKeyDownloadBtn').style.display = key.has_ssh_private_key ? '' : 'none';
+    document.getElementById('sshKeyRemoveBtn').style.display = key.has_ssh_key ? '' : 'none';
+}
+
+async function openSshKeyModal(templateId) {
+    sshKeyTemplate = templates.find(t => t.id === templateId);
+    if (!sshKeyTemplate) return;
+    const response = await csrfFetch(`/api/admin/instance-templates/${templateId}/ssh-key`);
+    if (!response.ok) {
+        showError(await keyApiError(response, 'Failed to load the SSH key'));
+        return;
+    }
+    renderSshKeyModal(await response.json());
+    setSshKeyNotice(null);
+    sshKeyModal.show();
+}
+
+// Show (or clear, with null) the result of a key action inside the modal.
+// highlightDownload: after a new key pair, point at Download (instances built from now on need that key).
+function setSshKeyNotice(message, kind = 'success', highlightDownload = false) {
+    const el = document.getElementById('sshKeyNotice');
+    el.className = `alert alert-${kind} small`;
+    el.textContent = message || '';
+    el.style.display = message ? '' : 'none';
+    const dl = document.getElementById('sshKeyDownloadBtn');
+    dl.classList.toggle('btn-success', highlightDownload);
+    dl.classList.toggle('btn-outline-secondary', !highlightDownload);
+}
+
+function setSshKeyBusy(busy) {
+    document.querySelectorAll('#sshKeyModal .modal-footer button').forEach(b => { b.disabled = busy; });
+}
+
+async function sshKeyAction(method, suffix, body, confirmText, doneText) {
+    if (confirmText && !confirm(confirmText)) return;
+    const options = { method };
+    if (body) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+    }
+    setSshKeyBusy(true);  // disabled buttons also stop double clicks
+    try {
+        const response = await csrfFetch(`/api/admin/instance-templates/${sshKeyTemplate.id}/ssh-key${suffix}`, options);
+        if (!response.ok) {
+            setSshKeyNotice(await keyApiError(response, 'SSH key change failed'), 'danger');
+            return;
+        }
+        const key = await response.json();
+        renderSshKeyModal(key);
+        const message = typeof doneText === 'function' ? doneText(key) : doneText;
+        setSshKeyNotice(message, 'success', key.has_ssh_private_key && suffix === '/generate');
+        loadTemplates();
+    } catch (e) {
+        setSshKeyNotice('SSH key change failed. Check your connection and try again.', 'danger');
+    } finally {
+        setSshKeyBusy(false);
+    }
+}
+
+function generateTemplateKey() {
+    const replacing = document.getElementById('sshKeySet').style.display !== 'none';
+    sshKeyAction('POST', '/generate', null,
+        replacing ? 'Replace this template\'s key? New instances get the new key; existing instances keep the old one.' : null,
+        key => `${replacing ? 'Key replaced' : 'Key pair generated'} (${key.ssh_key_fingerprint}). `
+            + 'Download the private key now: instances created from here on get this key'
+            + (replacing ? ', and existing instances keep the old one.' : '.'));
+}
+
+function pasteTemplateKey() {
+    const value = document.getElementById('sshKeyPaste').value.trim();
+    if (!value) { setSshKeyNotice('Paste a public key first', 'danger'); return; }
+    sshKeyAction('PUT', '', { public_key: value }, null, 'Public key saved');
+}
+
+function removeTemplateKey() {
+    sshKeyAction('DELETE', '', null,
+        'Remove this template\'s key? New instances will get the event key again.', 'Key removed');
+}
+
+async function downloadTemplateKey() {
+    const response = await csrfFetch(`/api/admin/instance-templates/${sshKeyTemplate.id}/ssh-key/private`);
+    if (!response.ok) {
+        setSshKeyNotice(await keyApiError(response, 'Download failed'), 'danger');
+        return;
+    }
+    const data = await response.json();
+    const blob = new Blob([data.ssh_private_key], { type: 'application/x-pem-file' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `template-${data.template_id}-ssh-key.pem`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setSshKeyNotice(`Private key downloaded as ${a.download}. Keep it somewhere safe.`);
+}
+
 // Show success message
 function showSuccess(message) {
     // You can implement a toast notification here
@@ -748,6 +941,7 @@ function showError(message) {
 // Initialize on page load
 document.addEventListener('DOMContentLoaded', async () => {
     templateModal = new bootstrap.Modal(document.getElementById('templateModal'));
+    sshKeyModal = new bootstrap.Modal(document.getElementById('sshKeyModal'));
 
     // Load all dropdown data
     await Promise.all([

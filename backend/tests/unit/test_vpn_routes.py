@@ -83,12 +83,16 @@ class TestListVPNCredentials:
             sort_by="id",
             sort_order="asc",
             group_by=None,
+            event_id=5,
+            unscoped=False,
             current_user=mock_admin_user,
             service=mock_vpn_service,
             db=mock_db
         )
 
         mock_vpn_service.list_credentials.assert_called_once_with(
+            event_id=5,
+            unscoped=False,
             page=1,
             page_size=10,
             is_available=True,
@@ -182,9 +186,13 @@ class TestGetAvailableVPNCount:
     """Test GET /api/vpn/available-count endpoint."""
 
     async def test_get_available_vpn_count(self, mock_regular_user, mocker):
-        """Test getting available VPN count."""
+        """Test getting available VPN count: the active event's pool (#46)."""
+        from app.services.event_service import EventService
+
         mock_vpn_service = mocker.Mock()
         mock_vpn_service.get_available_count = AsyncMock(return_value=50)
+        mocker.patch.object(EventService, "get_active_event",
+                            AsyncMock(return_value=mocker.Mock(id=7)))
 
         result = await get_available_vpn_count(
             current_user=mock_regular_user,
@@ -192,3 +200,20 @@ class TestGetAvailableVPNCount:
         )
 
         assert result["available_count"] == 50
+        mock_vpn_service.get_available_count.assert_called_once_with(event_id=7)
+
+    async def test_get_available_vpn_count_no_active_event(self, mock_regular_user, mocker):
+        """No active event: no pool, so zero (#46)."""
+        from app.services.event_service import EventService
+
+        mock_vpn_service = mocker.Mock()
+        mock_vpn_service.get_available_count = AsyncMock(return_value=50)
+        mocker.patch.object(EventService, "get_active_event", AsyncMock(return_value=None))
+
+        result = await get_available_vpn_count(
+            current_user=mock_regular_user,
+            service=mock_vpn_service
+        )
+
+        assert result["available_count"] == 0
+        mock_vpn_service.get_available_count.assert_not_called()

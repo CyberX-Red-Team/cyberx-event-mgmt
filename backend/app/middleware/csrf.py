@@ -10,9 +10,19 @@ import secrets
 
 class CSRFMiddleware(BaseHTTPMiddleware):
     """
-    CSRF protection middleware for FastAPI/Starlette.
-    
-    Sets a signed CSRF token cookie and validates it on state-changing requests.
+    CSRF protection middleware for FastAPI/Starlette (double-submit cookie).
+
+    Sets a signed CSRF token cookie and, on state-changing requests, requires the
+    same token in the X-CSRF-Token header.
+
+    Lifetime (#32): tokens are checked by signature only, with no age limit, and
+    the cookie is a browser-session cookie (no Max-Age). A token must never
+    expire partway through a portal session: when it did, every action after
+    the cookie lapsed got a 403 and a retry, and pages without the retry failed.
+    The session cookie bounds the useful lifetime: a CSRF token is worthless
+    without a valid session. The token is rotated whenever the session cookie
+    is set or cleared (login and logout), which also prevents login CSRF and
+    token fixation.
     """
     
     def __init__(
@@ -26,7 +36,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         cookie_samesite: str = "lax",
         cookie_httponly: bool = False,
         cookie_path: str = "/",
-        token_max_age: int = 3600,  # 1 hour
+        session_cookie_name: str = "session_token",
     ):
         """
         Initialize CSRF middleware.
@@ -41,7 +51,8 @@ class CSRFMiddleware(BaseHTTPMiddleware):
             cookie_samesite: SameSite cookie policy
             cookie_httponly: Whether to set HttpOnly flag
             cookie_path: Cookie path
-            token_max_age: Max age of tokens in seconds
+            session_cookie_name: Session cookie whose Set-Cookie (login or
+                logout) triggers a new CSRF token
         """
         super().__init__(app)
         self.secret_key = secret_key
@@ -52,7 +63,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         self.cookie_samesite = cookie_samesite
         self.cookie_httponly = cookie_httponly
         self.cookie_path = cookie_path
-        self.token_max_age = token_max_age
+        self.session_cookie_name = session_cookie_name
         self.serializer = URLSafeTimedSerializer(secret_key)
     
     def _generate_token(self) -> str:
@@ -62,16 +73,16 @@ class CSRFMiddleware(BaseHTTPMiddleware):
     
     def _validate_token(self, token: str) -> bool:
         """
-        Validate a CSRF token.
-        
+        Validate a CSRF token by its signature only (no age limit; see class docstring).
+
         Args:
             token: The token to validate
-            
+
         Returns:
             True if valid, False otherwise
         """
         try:
-            self.serializer.loads(token, max_age=self.token_max_age)
+            self.serializer.loads(token)
             return True
         except (BadSignature, Exception):
             return False
@@ -97,7 +108,8 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         """Attach a fresh CSRF cookie to the response if one was generated."""
         if not needed:
             return
-        cookie_value = f"{self.cookie_name}={token}; Path={self.cookie_path}; Max-Age={self.token_max_age}"
+        # No Max-Age/Expires: a browser-session cookie, so it can't lapse mid-session.
+        cookie_value = f"{self.cookie_name}={token}; Path={self.cookie_path}"
         if self.cookie_secure:
             cookie_value += "; Secure"
         if self.cookie_samesite:
@@ -156,5 +168,17 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
         # Process request
         response = await call_next(request)
+        if self._sets_session_cookie(response):
+            # Login or logout: start the new session (or anonymous state) with a new token.
+            csrf_token = self._generate_token()
+            new_token_needed = True
         self._set_csrf_cookie(response, csrf_token, new_token_needed)
         return response
+
+    def _sets_session_cookie(self, response: Response) -> bool:
+        """True if the response sets or clears the session cookie (login or logout)."""
+        prefix = f"{self.session_cookie_name}=".lower()
+        return any(
+            value.lstrip().lower().startswith(prefix)
+            for value in response.headers.getlist("set-cookie")
+        )

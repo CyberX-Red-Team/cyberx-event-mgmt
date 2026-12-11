@@ -24,6 +24,8 @@ class VPNCredentialResponse(BaseModel):
     assigned_to_user_id: Optional[int]
     assigned_at: Optional[datetime]
     created_at: datetime
+    # Event pool the credential belongs to; None = unscoped (never assigned)
+    event_id: Optional[int] = None
 
     # Assigned user info (if assigned to user)
     assigned_to_email: Optional[str] = None
@@ -57,6 +59,30 @@ class VPNStats(BaseModel):
     total_credentials: int
     available_count: int
     assigned_count: int
+    # Credentials with no event (global, whatever the event filter): never
+    # assigned until an admin attributes them to an event (#46)
+    unscoped_count: int = 0
+
+
+class VPNAttributeUnscopedRequest(BaseModel):
+    """Attribute unscoped credentials to an event (#46).
+
+    Give ``vpn_ids`` to attribute exactly those rows, or ``expected_count``
+    (the unscoped count the admin saw) to attribute every unscoped row.
+    """
+
+    event_id: int
+    vpn_ids: Optional[List[int]] = Field(default=None, max_length=10000)
+    expected_count: Optional[int] = Field(default=None, ge=0)
+
+
+class VPNAttributeUnscopedResponse(BaseModel):
+    """Result of attributing unscoped credentials to an event."""
+
+    success: bool
+    message: str
+    event_id: int
+    attributed_count: int
 
 
 class VPNAssignRequest(BaseModel):
@@ -137,6 +163,7 @@ class VPNImportJobResponse(BaseModel):
     file_size_bytes: int
     assignment_type: str
     endpoint_override: Optional[str] = None
+    event_id: Optional[int] = None
 
     total_files: Optional[int] = None
     processed_files: int
@@ -172,6 +199,28 @@ class VPNBulkDeleteRequest(BaseModel):
     vpn_ids: List[int] = Field(..., description="List of VPN credential IDs to delete")
 
 
+DELETE_ALL_CONFIRM_PHRASE = "DELETE ALL VPN CREDENTIALS"
+
+
+class VPNDeleteAllRequest(BaseModel):
+    """Delete-all needs the phrase typed out (#46)."""
+
+    confirm: str = Field(..., description=f'Must be exactly "{DELETE_ALL_CONFIRM_PHRASE}"')
+
+
+class VPNDeleteByEventRequest(BaseModel):
+    """Delete one event's whole VPN pool. expected_count must match the pool now."""
+
+    event_id: int
+    expected_count: int = Field(..., ge=0)
+
+
+class VPNDeleteUnscopedRequest(BaseModel):
+    """Delete every unscoped row. expected_count must match the unscoped count now."""
+
+    expected_count: int = Field(..., ge=0)
+
+
 class VPNBulkDeleteResponse(BaseModel):
     """Response from queueing a bulk VPN deletion job.
 
@@ -191,7 +240,8 @@ class VPNDeleteJobResponse(BaseModel):
 
     id: int
     status: str  # pending | processing | completed | failed
-    mode: str  # by_ids | all
+    mode: str  # by_ids | all | by_event | unscoped
+    event_id: Optional[int] = None  # by_event only
     total_credentials: Optional[int] = None
     processed_credentials: int
     deleted_count: int
@@ -265,3 +315,4 @@ class VPNInstancePoolStats(BaseModel):
     total: int = Field(..., description="Total INSTANCE_AUTO_ASSIGN VPNs")
     available: int = Field(..., description="Available INSTANCE_AUTO_ASSIGN VPNs")
     assigned: int = Field(..., description="Assigned INSTANCE_AUTO_ASSIGN VPNs")
+    unscoped_count: int = Field(0, description="Credentials of any type with no event (global)")

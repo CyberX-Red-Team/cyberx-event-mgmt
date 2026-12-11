@@ -1043,8 +1043,12 @@ VPN imports run **asynchronously** in a background job so the admin UI does
 not block on large ZIPs. The flow is:
 
 1. **Prepare ZIP file**: Contains WireGuard `.conf` files.
-2. **Upload**: Admin uploads via `POST /api/vpn/import`. The upload is
-   staged to R2 and a `vpn_import_jobs` row is created in `pending` state.
+2. **Upload**: Admin picks the **event** the configs are for (the active
+   event is preselected; an inactive event being prepared is fine, an
+   archived one isn't) and uploads via `POST /api/vpn/import?event_id=N`.
+   The upload is staged to R2 and a `vpn_import_jobs` row is created in
+   `pending` state. Every imported credential belongs to that event: VPN
+   pools are per event, and assignment only draws from the event's own pool.
 3. **Queue response**: The endpoint returns immediately with the job id.
 4. **Background processing**: A scheduled task picks up pending jobs every
    30 seconds, parses the ZIP cooperatively, deduplicates against existing
@@ -1085,6 +1089,35 @@ Related endpoints:
 - `GET /api/vpn/import-jobs` — recent jobs (history)
 - `POST /api/vpn/import-jobs/{id}/retry` — retry a failed job
 - `DELETE /api/vpn/import-jobs/{id}` — delete a completed/failed job
+
+### Deleting VPN Credentials
+
+Deletes run as background jobs (progress via `GET /api/vpn/delete-jobs/{id}`)
+and remove each credential's R2 config file too. Normally you don't delete
+by hand: **archiving an event deletes its whole pool**.
+
+- **Delete Selected** (`POST /api/vpn/bulk-delete`): the ticked rows.
+- **Delete this event's pool** (`POST /api/vpn/delete-by-event`, body
+  `{event_id, expected_count}`): shown when the Event filter is set to one
+  event; you type the pool size to confirm. For a pool imported into the
+  wrong event, or a cancelled event.
+- **Delete unscoped** (`POST /api/vpn/delete-unscoped`, body
+  `{expected_count}`): every credential with no event, from the warning
+  banner. Only once you know they belong to a past event.
+- **Delete All** (`POST /api/vpn/delete-all`, body
+  `{"confirm": "DELETE ALL VPN CREDENTIALS"}`): every credential in every
+  event, including the next event's pool. You type the phrase to confirm.
+  Avoid it between events; archive instead.
+
+`expected_count` must match the current count (409 otherwise), so nobody
+deletes rows they didn't see. Each queued delete is audited as
+`VPN_DELETE_QUEUED`. Deleting credentials never revokes the WireGuard peers on
+the VPN server.
+
+**Unscoped credentials** were imported before VPN pools were per event
+(v1.14). They're never assigned. The VPN page shows a banner with their count:
+**Attribute to event…** moves them into an event's pool (not an archived
+one), **Delete unscoped…** removes them.
 
 ---
 
@@ -1305,6 +1338,7 @@ If a person needs both admin capabilities AND event participation:
 | **Invitation Recipients** | Sponsors only (`role = 'sponsor'`) | Invitees + Sponsors (`role IN ('invitee', 'sponsor')`) |
 | **Admin Users** | Not invited | Not invited |
 | **VPN Requests** | Sponsors only | All confirmed users (invitees + sponsors) |
+| **Instance & Redirector Provisioning** | Sponsors only (instances still get a VPN) | All cleared users, once `vpn_available` is on |
 | **Email Workflows** | Sponsors only | All users (invitees + sponsors) |
 | **Portal Access** | All roles (limited for invitees) | All roles (full access for confirmed users) |
 | **Invitation Count** | ~5-20 (sponsors) | 100-500+ (all invitees + sponsors) |
@@ -1428,6 +1462,18 @@ The `bulk_invite` workflow email typically includes:
    b. Toggle is_active off/on to trigger workflow (only new 50 receive emails)
 ```
 
+### End of Event
+
+1. **Deactivate** the event.
+2. **Archive** it (Admin → Events). This deletes the event's whole VPN pool
+   (database and R2), with its instances, certificates and the rest of the
+   cascade; see [EVENT_MANAGEMENT.md](EVENT_MANAGEMENT.md#archiving-an-event).
+3. **Retire the WireGuard peers on the VPN server by hand.** The portal never
+   revokes server-side peers.
+4. Import the next event's configs **into that event** (it can still be
+   inactive). Don't use Delete All between events: it would also wipe a pool
+   already imported for the next event.
+
 ### Event Settings Guide
 
 #### When to Use Test Mode
@@ -1481,6 +1527,23 @@ The `bulk_invite` workflow email typically includes:
 - Users need access for preparation
 
 **Note**: VPN availability is independent of registration status
+
+`vpn_available` also opens self-service instance and redirector provisioning to everyone. While the event is in test mode, sponsors can provision before that, to rehearse templates, cloud-init and VPN auto-assignment. Their instances are **real VMs that cost money** and each holds an `INSTANCE_AUTO_ASSIGN` VPN credential. Delete them before opening the event. You can find them in the audit log: their `INSTANCE_CREATE` / `REDIRECTOR_INSTANCE_PROVISIONED` entries have `test_mode_rehearsal: true`.
+
+#### Instance and Redirector Limits
+
+| Limit | Where to set it | Applies to |
+|-------|-----------------|-----------|
+| Max instances per template | **Admin → Instance Templates** (edit a template). Blank or 0 = no template limit. | Live instances from that template, for everyone, admins included. |
+| OpenStack / DigitalOcean Max Instances | **Admin → Settings → Provider Instance Limits**. 0 = unlimited. | Live instances on that provider. Enforced on template provisioning (participant instances and redirectors) for everyone, admins included. |
+| Max Redirectors per User | **Admin → Settings → Provider Instance Limits**. 0 = unlimited. | Live instances a sponsor or participant created from redirector templates. Admins are exempt. |
+
+- **Which limit wins:** both the template and provider limits are checked, and whichever is hit first refuses (409, with the reason shown to the user).
+- **What counts:** deleted instances don't count. Instances in `ERROR` (the provider call failed) still count until someone deletes them.
+- **Admin creates:** an admin's raw creates on the Instances page (single and bulk) don't use templates, so neither limit applies to them, but they do count toward the provider total.
+- **Defaults:** every limit starts as "no limit". Set them before the event opens.
+
+See `docs/REDIRECTOR_MANAGEMENT.md` for the redirector rules.
 
 ---
 
@@ -2082,15 +2145,13 @@ WHERE u.email = 'admin@example.com'
 
 #### Orphaned VPN Credentials
 
-**Issue**: VPN assigned but user deleted
+**Issue**: VPN credentials left over from a past event, or with no event.
 
-**Fix:**
-```sql
-UPDATE vpn_credentials
-SET assigned_to_user_id = NULL,
-    assigned_at = NULL
-WHERE assigned_to_user_id NOT IN (SELECT id FROM users);
-```
+A deleted user's credentials keep their event (the user link is cleared
+automatically), so the event's archive deletes them. Credentials with no
+event ("unscoped", imported before v1.14) show in a banner on the VPN page:
+set the Event filter to **Unscoped (legacy)** to see them, then
+**Attribute to event…** or **Delete unscoped…**. No SQL needed.
 
 #### Missing Event Participations
 

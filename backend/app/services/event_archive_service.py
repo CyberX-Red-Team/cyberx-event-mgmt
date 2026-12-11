@@ -3,18 +3,30 @@
 Archiving an event is a destructive multi-step operation that:
   - cancels scheduled APScheduler jobs tied to the event
   - terminates provider VMs (OpenStack/DigitalOcean) and soft-marks instance rows
-  - hard-deletes VPN credentials (DB row + R2 config file)
+  - hard-deletes the event's whole VPN pool (#46: every row with its event_id,
+    plus legacy unscoped rows on its instances or participants), DB row + R2
+    config file, in chunks with progress; a row whose file isn't deleted is
+    kept and listed as a failure (rerun to retry). Unscoped rows not tied to
+    the event are left and counted (vpn_unscoped_remaining)
   - hard-deletes TLS certificates (DB row + R2 cert bundle + R2 encrypted key)
   - tears down the per-event step-ca (sidecar container removal + R2 signing
     material); a chain whose sidecar isn't confirmed removed is kept for a retry
   - purges pending email queue rows whose user is an event participant
   - splits Discord invites: verified→null immediately; unverified→leave for the
     external Discord bot to revoke via GET/POST /api/bot/invites endpoints
+  - expires the event's still-pending participant actions (status 'expired'),
+    so the portal stops offering them and they can't be answered late (#48)
   - resets per-event workflow fields on participant User rows via the existing
     bulk_reset_workflow_state method (reset_event_participation=False,
-    reset_credentials=False — we preserve history + pandas passwords)
-  - clears pending PasswordSyncQueue rows for participants and flips
-    User.keycloak_synced=False on those users
+    reset_credentials=False — we preserve history + pandas passwords), and
+    clears User.confirmed_in_person (set by answering an in_person_attendance
+    action; it's global, so it must not carry into the next event)
+  - clears pending credential PasswordSyncQueue rows (create_user /
+    update_password) for participants and flips User.keycloak_synced=False on
+    those users. Pending enable_user/disable_user rows are kept: the event's
+    Keycloak may still be up, so a deactivated user must still be disabled
+    there. They hold no password, and the daily data_retention job expires
+    them after 14 days.
   - detaches instance templates by nulling their event_id (templates become
     reusable across events)
   - removes redirectors tied to the event so they drop out of every UI:
@@ -25,9 +37,12 @@ Archiving an event is a destructive multi-step operation that:
     box is the instance already destroyed above, and a BYOD redirector's box
     belongs to the participant and must never be touched.
 
+Unarchiving does not restore expired actions or confirmed_in_person.
+
 Preserved on archive:
   - CPECertificate, ParticipantAction, AuditLog, InstanceTemplate (row kept),
-    EventParticipation rows, PasswordSyncQueue(synced=True), User identity
+    EventParticipation rows, PasswordSyncQueue(synced=True), pending
+    PasswordSyncQueue enable_user/disable_user rows, User identity
     fields. Redirectors NOT tied to the event (no event-instance link and not
     owned by a participant — e.g. standalone admin infrastructure) are left
     intact.
@@ -41,15 +56,16 @@ import logging
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.models.email_queue import EmailQueue, EmailQueueStatus
 from app.models.event import Event, EventParticipation
 from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
-from app.models.password_sync_queue import PasswordSyncQueue
+from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
 from app.models.redirector import Redirector
 from app.models.tls_certificate import CAChain, TLSCertificate
 from app.models.user import User
@@ -59,11 +75,18 @@ from app.services.email_queue_service import EmailQueueService
 from app.services.instance_service import InstanceService
 from app.services.participant_service import ParticipantService
 from app.services.stepca_service import StepCAService, certificate_r2_keys
-from app.services.vpn_service import VPNService
+from app.services.vpn_delete_service import delete_credentials_chunked
 from app.tasks.scheduler import get_scheduler
 from app.utils.external_stubs import externals_stubbed
+from app.utils.r2_client import R2Client
 
 logger = logging.getLogger(__name__)
+
+# Cap on per-file VPN failure lines in the archive job's failures list.
+MAX_VPN_FAILURE_LINES = 20
+
+# Pending sync rows that archive purges (they carry an encrypted password).
+_CREDENTIAL_OPERATIONS = (SyncOperation.CREATE_USER.value, SyncOperation.UPDATE_PASSWORD.value)
 
 
 class EventArchiveService:
@@ -71,7 +94,7 @@ class EventArchiveService:
 
     # Step labels, in cascade order (also the progress "step" values).
     STEPS = ("jobs", "instances", "vpn", "tls", "ca", "emails", "discord",
-             "reset", "sync", "templates", "redirectors", "finalize")
+             "actions", "reset", "sync", "templates", "redirectors", "finalize")
 
     def __init__(self, session: AsyncSession):
         self.session = session
@@ -111,9 +134,11 @@ class EventArchiveService:
 
         Returns a counts dict with keys:
             jobs_cancelled, instances_terminated, vpn_creds_deleted,
+            vpn_unscoped_remaining (unscoped VPN rows left behind; a warning),
             tls_certs_deleted, ca_chains_destroyed, emails_purged,
-            invites_nulled_used, invites_queued_for_bot, users_reset,
-            sync_queue_cleared, templates_detached, participant_count
+            invites_nulled_used, invites_queued_for_bot, actions_expired,
+            users_reset, in_person_cleared, sync_queue_cleared,
+            templates_detached, participant_count
         """
         event = await self.session.get(Event, event_id)
         if not event:
@@ -136,12 +161,15 @@ class EventArchiveService:
             "instances_terminated": 0,
             "instances_failed": 0,
             "vpn_creds_deleted": 0,
+            "vpn_unscoped_remaining": 0,
             "tls_certs_deleted": 0,
             "ca_chains_destroyed": 0,
             "emails_purged": 0,
             "invites_nulled_used": 0,
             "invites_queued_for_bot": 0,
+            "actions_expired": 0,
             "users_reset": 0,
+            "in_person_cleared": 0,
             "sync_queue_cleared": 0,
             "templates_detached": 0,
             "redirectors_removed_platform": 0,
@@ -168,9 +196,11 @@ class EventArchiveService:
         self.failures.extend(instance_failures)
 
         vpn_ids = await self._safe(
-            "collect_vpn", self._collect_vpn_ids(instance_ids, participant_user_ids),
+            "collect_vpn", self._collect_vpn_ids(event_id, participant_user_ids),
             default=[])
-        await self._report("vpn")
+        counts["vpn_unscoped_remaining"] = await self._safe(
+            "count_unscoped_vpn", self._count_unscoped_remaining(vpn_ids))
+        await self._report("vpn", done=0, total=len(vpn_ids))
         counts["vpn_creds_deleted"] = await self._safe(
             "vpn", self._delete_vpn_credentials(vpn_ids, dry_run))
 
@@ -190,9 +220,15 @@ class EventArchiveService:
         counts["invites_nulled_used"] = nulled_used
         counts["invites_queued_for_bot"] = queued_for_bot
 
+        await self._report("actions")
+        counts["actions_expired"] = await self._safe(
+            "actions", self._expire_pending_actions(event_id, dry_run))
+
         await self._report("reset")
         counts["users_reset"] = await self._safe(
             "reset", self._reset_participants(participant_user_ids, dry_run))
+        counts["in_person_cleared"] = await self._safe(
+            "in_person", self._clear_in_person(participant_user_ids, dry_run))
         await self._report("sync")
         counts["sync_queue_cleared"] = await self._safe(
             "sync", self._clear_keycloak_sync(participant_user_ids, dry_run))
@@ -310,39 +346,76 @@ class EventArchiveService:
             return 0, [f"instance termination step failed: {e}"]
 
     async def _collect_vpn_ids(
-        self, instance_ids: list[int], participant_user_ids: list[int]
+        self, event_id: int, participant_user_ids: list[int]
     ) -> list[int]:
-        """VPNs attached to this event's instances OR assigned to participants."""
-        filters = []
-        if instance_ids:
-            filters.append(VPNCredential.assigned_to_instance_id.in_(instance_ids))
+        """The event's whole VPN pool (#46), plus legacy unscoped rows
+        (``event_id IS NULL``) on any of its instances, deleted ones included,
+        or held by its participants. Rows scoped to another event are never
+        touched, even when a participant of this event holds them."""
+        all_instance_ids = select(Instance.id).where(Instance.event_id == event_id)
+        legacy = [VPNCredential.assigned_to_instance_id.in_(all_instance_ids)]
         if participant_user_ids:
-            filters.append(VPNCredential.assigned_to_user_id.in_(participant_user_ids))
-        if not filters:
-            return []
-        from sqlalchemy import or_
-
+            legacy.append(VPNCredential.assigned_to_user_id.in_(participant_user_ids))
         rows = (
             await self.session.execute(
-                select(VPNCredential.id).where(or_(*filters))
+                select(VPNCredential.id).where(or_(
+                    VPNCredential.event_id == event_id,
+                    and_(VPNCredential.event_id.is_(None), or_(*legacy)),
+                )).order_by(VPNCredential.id)
             )
         ).scalars().all()
         return list(rows)
 
+    async def _count_unscoped_remaining(self, collected_ids: list[int]) -> int:
+        """Unscoped rows this archive won't delete (shown as a warning)."""
+        unscoped = (
+            await self.session.execute(
+                select(func.count()).select_from(VPNCredential)
+                .where(VPNCredential.event_id.is_(None))
+            )
+        ).scalar() or 0
+        if not collected_ids:
+            return unscoped
+        collected_unscoped = 0
+        for start in range(0, len(collected_ids), 1000):  # bounded IN lists
+            collected_unscoped += (
+                await self.session.execute(
+                    select(func.count()).select_from(VPNCredential).where(
+                        VPNCredential.event_id.is_(None),
+                        VPNCredential.id.in_(collected_ids[start:start + 1000]),
+                    )
+                )
+            ).scalar() or 0
+        return unscoped - collected_unscoped
+
     async def _delete_vpn_credentials(self, vpn_ids: list[int], dry_run: bool) -> int:
+        """Delete rows and their R2 files in chunks, reporting progress per
+        chunk (the heartbeat keeps a long delete from looking stale). A row
+        whose file wasn't deleted is kept and listed in ``self.failures``, so
+        the job ends partial and a rerun retries it."""
         if not vpn_ids:
             return 0
         if dry_run:
             return len(vpn_ids)
-        try:
-            service = VPNService(self.session)
-            deleted, failed, errors = await service.delete_credentials(vpn_ids)
-            for err in errors:
-                logger.warning("VPN deletion error during archive: %s", err)
-            return deleted
-        except Exception as e:
-            logger.error("VPN credential deletion failed: %s", e)
-            return 0
+
+        async def on_chunk(done: int, total: int, _chunk) -> None:
+            await self._report("vpn", done=done, total=total)
+
+        r2 = R2Client.from_settings()
+        result = await delete_credentials_chunked(
+            self.session, vpn_ids, r2.delete_object,
+            parallelism=get_settings().VPN_IMPORT_R2_PARALLELISM,
+            on_chunk=on_chunk,
+            keep_rows_on_r2_failure=True,
+        )
+        keys = result.failed_keys
+        for key in keys[:MAX_VPN_FAILURE_LINES]:
+            self.failures.append(f"VPN config file not deleted (row kept): {key}")
+        if len(keys) > MAX_VPN_FAILURE_LINES:
+            self.failures.append(
+                f"...and {len(keys) - MAX_VPN_FAILURE_LINES} more VPN config files not deleted"
+            )
+        return len(result.deleted_ids)
 
     async def _delete_tls_certificates(self, event_id: int, dry_run: bool) -> int:
         certs = (
@@ -469,6 +542,45 @@ class EventArchiveService:
                 await self.session.rollback()
         return nulled_used, queued_for_bot
 
+    async def _expire_pending_actions(self, event_id: int, dry_run: bool) -> int:
+        """Mark the event's still-pending actions 'expired'. Answered and
+        cancelled actions are kept as they are. Idempotent (a resumed archive
+        finds nothing left to expire)."""
+        from sqlalchemy import func
+        from app.models.participant_action import ActionStatus, ParticipantAction
+
+        where = (
+            ParticipantAction.event_id == event_id,
+            ParticipantAction.status == ActionStatus.PENDING.value,
+        )
+        count = (await self.session.execute(
+            select(func.count(ParticipantAction.id)).where(*where)
+        )).scalar_one()
+        if dry_run or not count:
+            return count
+        await self.session.execute(
+            update(ParticipantAction).where(*where).values(status=ActionStatus.EXPIRED.value)
+        )
+        await self.session.commit()
+        return count
+
+    async def _clear_in_person(self, participant_user_ids: list[int], dry_run: bool) -> int:
+        """Clear the global confirmed_in_person flag for this event's participants
+        (admins included), so it doesn't carry into the next event."""
+        if not participant_user_ids:
+            return 0
+        from sqlalchemy import func
+
+        where = (User.id.in_(participant_user_ids), User.confirmed_in_person.is_(True))
+        count = (await self.session.execute(
+            select(func.count(User.id)).where(*where)
+        )).scalar_one()
+        if dry_run or not count:
+            return count
+        await self.session.execute(update(User).where(*where).values(confirmed_in_person=False))
+        await self.session.commit()
+        return count
+
     async def _reset_participants(
         self, participant_user_ids: list[int], dry_run: bool
     ) -> int:
@@ -510,6 +622,7 @@ class EventArchiveService:
                     select(PasswordSyncQueue.id).where(
                         PasswordSyncQueue.user_id.in_(participant_user_ids),
                         PasswordSyncQueue.synced == False,  # noqa: E712
+                        PasswordSyncQueue.operation.in_(_CREDENTIAL_OPERATIONS),
                     )
                 )
             ).scalars().all()
@@ -521,6 +634,7 @@ class EventArchiveService:
                     delete(PasswordSyncQueue).where(
                         PasswordSyncQueue.user_id.in_(participant_user_ids),
                         PasswordSyncQueue.synced == False,  # noqa: E712
+                        PasswordSyncQueue.operation.in_(_CREDENTIAL_OPERATIONS),
                     )
                 )
             await self.session.execute(

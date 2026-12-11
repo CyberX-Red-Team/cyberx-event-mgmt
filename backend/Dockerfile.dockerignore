@@ -8,6 +8,7 @@
 !backend/app/
 !frontend/templates/
 !frontend/static/
+!agent/
 
 # Never, even inside allowed directories:
 **/__pycache__

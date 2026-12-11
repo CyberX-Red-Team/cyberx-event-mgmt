@@ -22,17 +22,22 @@ Error mapping from SSHService exceptions:
     NginxReloadError    → 500 Internal Server Error
 """
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select, or_
+from sqlalchemy import func, select, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.utils.clearance import require_cleared
 from app.dependencies import get_db, require_permission
 from app.models.user import User
 from app.models.redirector import Redirector, StreamConfig
 from app.services.event_service import EventService
+from app.services.infra_key_service import (
+    InfraKeyUnavailable, resolve_for_instance, resolve_for_redirector, template_key,
+)
 from app.schemas.redirector import (
     RedirectorCreate, RedirectorUpdate, RedirectorOut, RedirectorListOut,
     RedirectorFromInstance, ProvisionRedirectorRequest,
@@ -40,13 +45,23 @@ from app.schemas.redirector import (
     StreamConfigCreate, StreamConfigUpdate, StreamConfigContentUpdate,
     StreamConfigOut,
     DeployResult, TestConnectionResult, ConfigPreview, CheckPortRequest,
+    RebootRequest, RebootResult,
 )
 from app.services.redirector_service import (
     RedirectorService,
     StreamSniCollisionError,
     NoBridgePortAvailableError,
 )
-from app.services.instance_service import InstanceService
+from app.services.instance_service import InstanceService, ProvisioningRefused
+from app.utils.provisioning import (
+    USER_REDIRECTOR_LOCK_NS,
+    ProvisioningBusy,
+    get_redirector_max_per_user,
+    is_admin,
+    is_sponsor,
+    provision_lock,
+    provisioning_open,
+)
 from app.models.instance import Instance
 from app.models.instance_template import InstanceTemplate
 from app.models.cloud_init_template import CloudInitTemplate
@@ -55,6 +70,9 @@ from app.models.cloud_init_template import CloudInitTemplate
 # Templates are considered redirector-eligible when is_redirector=True OR their
 # linked cloud-init template name matches this constant.
 REDIRECTOR_CLOUD_INIT_NAME = "Redirector Init"
+
+# One portal-requested reboot per redirector per this many seconds (#36).
+REBOOT_COOLDOWN_SECONDS = 300
 from app.services.ssh_service import (
     SSHService,
     SSHConnectionError, SSHAuthError, NginxReloadError, SSHCommandError,
@@ -118,6 +136,7 @@ def _build_redirector_out(
         os_info=redirector.os_info,
         last_deployed_at=redirector.last_deployed_at,
         last_tested_at=redirector.last_tested_at,
+        last_reboot_at=redirector.last_reboot_at,
         stream_count=stream_count,
         created_at=redirector.created_at,
         updated_at=redirector.updated_at,
@@ -148,20 +167,16 @@ async def _make_ssh_service(
 ) -> SSHService:
     """Decrypt SSH credentials and return an SSHService instance.
 
-    Uses the active event's infrastructure key when use_infrastructure_key=True,
-    otherwise decrypts the redirector's Fernet-encrypted BYOD key.
+    With use_infrastructure_key=True the key comes from infra_key_service
+    (template key, else the instance's event key, else the active event's;
+    #147). Otherwise decrypts the redirector's Fernet-encrypted BYOD key.
     """
     if redirector.use_infrastructure_key:
-        event_svc = EventService(db)
-        event = await event_svc.get_active_event()
-        if not event or not event.ssh_private_key:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="This redirector uses the infrastructure key, but the active event "
-                       "has no SSH key pair. Generate one in Event settings or switch "
-                       "to a BYOD key.",
-            )
-        private_key_pem = event.ssh_private_key
+        try:
+            key = await resolve_for_redirector(db, redirector)
+        except InfraKeyUnavailable as e:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
+        private_key_pem = key.private_key_pem
         passphrase = None
     else:
         private_key_pem = svc.get_decrypted_key(redirector)
@@ -404,6 +419,19 @@ def _is_redirector_template(template: InstanceTemplate) -> bool:
     return False
 
 
+async def _count_user_redirector_instances(db: AsyncSession, user_id: int) -> int:
+    """Live (not deleted) instances this user created from redirector templates."""
+    return (await db.execute(
+        select(func.count(Instance.id))
+        .join(InstanceTemplate, Instance.instance_template_id == InstanceTemplate.id)
+        .where(
+            Instance.created_by_user_id == user_id,
+            Instance.deleted_at.is_(None),
+            _is_redirector_template_filter(),
+        )
+    )).scalar_one()
+
+
 # ---------------------------------------------------------------------------
 # CyberX Redirector endpoints (static paths — must precede /{redirector_id})
 # ---------------------------------------------------------------------------
@@ -544,14 +572,12 @@ async def create_from_instance(
             detail=f"A redirector is already linked to this instance ('{existing.name}').",
         )
 
-    # Validate infra key exists
-    event_svc = EventService(db)
-    event = await event_svc.get_active_event()
-    if not event or not event.ssh_private_key:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Active event has no SSH key pair. Generate one in Event settings.",
-        )
+    # Validate a private key exists for this instance (template key, the
+    # instance's event key, or the active event's; #147)
+    try:
+        await resolve_for_instance(db, instance)
+    except InfraKeyUnavailable as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
     # Name uniqueness
     name = payload.name or instance.name
@@ -628,10 +654,20 @@ async def create_from_instance(
 async def provision_redirector_instance(
     payload: ProvisionRedirectorRequest,
     request: Request,
-    current_user: User = Depends(require_permission("redirectors.manage")),
+    current_user: User = Depends(require_cleared("redirectors.manage")),
     db: AsyncSession = Depends(get_db),
 ):
     """Provision a new cloud instance from a redirector template.
+
+    Each VM costs money, so non-admins are gated (#128):
+    - participants under 18 need guardian clearance (require_cleared);
+    - provisioning must be open: the event's VPN is available, or the event is in
+      test mode and the user is a sponsor;
+    - the template's max_instances and the provider caps apply (409), checked
+      under a per-template lock in InstanceService.provision_from_template;
+    - at most ``redirector_max_per_user`` live redirector instances per user
+      (0 = unlimited), checked and created under a per-user advisory lock.
+    Admins bypass the availability gate and the per-user cap, not the provider caps.
 
     Returns the instance ID and status. The frontend polls /instance-status/{id}
     until ACTIVE, then calls /from-instance to complete registration.
@@ -639,7 +675,10 @@ async def provision_redirector_instance(
     # Validate template
     result = await db.execute(
         select(InstanceTemplate)
-        .options(selectinload(InstanceTemplate.cloud_init_template))
+        .options(
+            selectinload(InstanceTemplate.cloud_init_template),
+            selectinload(InstanceTemplate.event),
+        )
         .where(InstanceTemplate.id == payload.template_id)
     )
     template = result.scalar_one_or_none()
@@ -649,27 +688,75 @@ async def provision_redirector_instance(
             detail="Invalid or inactive redirector template.",
         )
 
-    event_svc = EventService(db)
-    event = await event_svc.get_active_event()
-    if not event:
+    event = template.event
+    if not event or not event.is_active or event.is_archived:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="No active event.",
+            detail="This template's event is not the active event.",
         )
-    if not event.ssh_private_key:
+    # The new instance gets the template's key if it has one, else the
+    # event key (#147); the portal needs the matching private key to manage it.
+    if not template_key(template) and not event.ssh_private_key:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Active event has no SSH key pair.",
+            detail="Neither this template nor the active event has an SSH key pair.",
         )
 
-    # Provision via existing InstanceService
-    instance_svc = InstanceService(db)
-    instance = await instance_svc.create_from_template(
-        template_id=payload.template_id,
-        name=payload.name,
-        assigned_to_user_id=current_user.id,
-        created_by_user_id=current_user.id,
-    )
+    admin = is_admin(current_user)
+    if not admin and not provisioning_open(current_user, event):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Redirector provisioning is not available yet for {event.name}.",
+        )
+
+    # A test-mode sponsor rehearsal still gets a VPN, as for participant instances.
+    rehearsal = bool(not event.vpn_available and event.test_mode and is_sponsor(current_user))
+
+    limit = 0 if admin else await get_redirector_max_per_user(db)
+    user_id = current_user.id
+    try:
+        async with provision_lock(db, USER_REDIRECTOR_LOCK_NS, current_user.id):
+            count_before = await _count_user_redirector_instances(db, current_user.id)
+            if limit and count_before >= limit:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"You already have {count_before} redirector instance(s); "
+                        f"the limit is {limit}. Delete one before creating another."
+                    ),
+                )
+            try:
+                # Checks the template and provider caps under the template lock
+                # (lock order: this per-user lock, then the template lock).
+                instance = await InstanceService(db).provision_from_template(
+                    template_id=payload.template_id,
+                    name=payload.name,
+                    assigned_to_user_id=current_user.id,
+                    created_by_user_id=current_user.id,
+                    test_mode_rehearsal=rehearsal,
+                )
+            except ProvisioningRefused as e:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+            except ProvisioningBusy:
+                raise  # template lock timed out; handled below
+            except ValueError as e:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            except Exception:
+                # payload/user_id, not ORM attributes: a failed create rolls the
+                # session back (to release its VPN, #46), expiring loaded rows.
+                logger.exception(
+                    "Failed to provision redirector instance (template %s, user %s)",
+                    payload.template_id, user_id,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to provision redirector instance.",
+                )
+    except ProvisioningBusy:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Another request for this redirector is still being processed. Try again in a moment.",
+        )
 
     audit = AuditService(db)
     await audit.log(
@@ -681,6 +768,10 @@ async def provision_redirector_instance(
             "template_id": template.id,
             "template_name": template.name,
             "name": payload.name,
+            "provider": template.provider,
+            "per_user_count_before": count_before,
+            "limit": limit,
+            **({"test_mode_rehearsal": True} if rehearsal else {}),
         },
         ip_address=request.client.host if request.client else None,
     )
@@ -778,7 +869,10 @@ async def update_redirector(
                 ),
             )
 
-    redirector = await svc.update_redirector(redirector, update_data)
+    try:
+        redirector = await svc.update_redirector(redirector, update_data)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
     audit = AuditService(db)
     await audit.log(
@@ -872,6 +966,97 @@ async def test_connection(
     )
 
     return TestConnectionResult(**result)
+
+
+@router.post("/{redirector_id}/reboot", response_model=RebootResult)
+async def reboot_redirector(
+    redirector_id: str,
+    request: Request,
+    payload: RebootRequest | None = None,
+    current_user: User = Depends(require_permission("redirectors.manage")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Reboot a CyberX-provisioned redirector through its cloud provider (#36).
+
+    For when SSH is unreachable, so it never uses SSH. Allowed for the owner,
+    the owner's sponsor and admins; public visibility doesn't grant it. A hard
+    power-cycle is admin-only. 409 for BYOD redirectors (no linked instance) or
+    an instance that's gone; 429 within the cooldown. The status becomes
+    "unknown" until the next connection test.
+    """
+    hard = bool(payload and payload.hard)
+    svc = RedirectorService(db)
+    redirector = await _get_authorized_redirector(redirector_id, current_user, svc, db=db)
+    if hard and not is_admin(current_user):
+        raise HTTPException(status_code=403, detail="Only admins can power-cycle a redirector.")
+    if redirector.instance_id is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This redirector isn't a CyberX-provisioned instance; reboot it through your own provider.",
+        )
+    instance = await db.get(Instance, redirector.instance_id)
+    if instance is None or instance.status == "DELETED" or not instance.provider_instance_id:
+        raise HTTPException(status_code=409, detail="The redirector's cloud instance no longer exists.")
+    provider, provider_id, instance_id = instance.provider, instance.provider_instance_id, instance.id
+
+    # Claim the cooldown atomically, so two clicks can't both reboot.
+    now = datetime.now(timezone.utc)
+    previous = redirector.last_reboot_at
+    claimed = await db.execute(
+        update(Redirector)
+        .where(
+            Redirector.id == redirector_id,
+            or_(Redirector.last_reboot_at.is_(None),
+                Redirector.last_reboot_at < now - timedelta(seconds=REBOOT_COOLDOWN_SECONDS)),
+        )
+        .values(last_reboot_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if (claimed.rowcount or 0) == 0:
+        await db.rollback()
+        raise HTTPException(
+            status_code=429,
+            detail=f"This redirector was rebooted less than {REBOOT_COOLDOWN_SECONDS // 60} minutes ago. "
+                   "Give it a few minutes to come back, then test the connection.",
+        )
+    await db.commit()
+
+    from app.services.cloud_provider_factory import CloudProviderFactory
+    try:
+        ok = await CloudProviderFactory.get_provider(provider, db).reboot_instance(provider_id, hard=hard)
+    except Exception as e:  # provider misconfigured or unreachable
+        logger.error("Reboot of redirector %s failed: %s", redirector_id, e)
+        ok = False
+
+    if not ok:
+        # Give the cooldown back: nothing was rebooted.
+        await db.execute(
+            update(Redirector).where(Redirector.id == redirector_id)
+            .values(last_reboot_at=previous).execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        raise HTTPException(status_code=502, detail="The cloud provider didn't accept the reboot. Try again shortly.")
+
+    await db.execute(
+        update(Redirector).where(Redirector.id == redirector_id)
+        .values(status="unknown").execution_options(synchronize_session=False)
+    )
+    await AuditService(db).log(
+        action="REDIRECTOR_REBOOT",
+        user_id=current_user.id,
+        resource_type="REDIRECTOR",
+        details={"redirector_id": redirector_id, "instance_id": instance_id,
+                 "provider": provider, "hard": hard},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
+    kind = "Power-cycle" if hard else "Reboot"
+    return RebootResult(
+        success=True,
+        message=f"{kind} requested. The redirector should be back in a minute or two; then test the connection.",
+        hard=hard,
+        cooldown_seconds=REBOOT_COOLDOWN_SECONDS,
+    )
 
 
 @router.post("/{redirector_id}/check-nginx-setup")

@@ -1,0 +1,458 @@
+{% extends "layouts/dashboard.html" %}
+
+{% block title %}Discord Roles{% endblock %}
+
+{% block extra_css %}
+<style>
+    .label-chip {
+        display: inline-flex; align-items: center; gap: .25rem;
+        padding: .15rem .55rem; border-radius: 999px; font-size: .78rem; font-weight: 600;
+        color: #fff; background: var(--chip, #5865f2); white-space: nowrap;
+    }
+    .label-chip.inactive { opacity: .45; }
+    .rule-summary { font-size: .8rem; }
+    #membersTable td { vertical-align: middle; }
+</style>
+{% endblock %}
+
+{% block content %}
+<header class="page-header page-header-dark bg-gradient-primary-to-secondary pb-10">
+    <div class="container-xl px-4">
+        <div class="page-header-content pt-4">
+            <div class="row align-items-center justify-content-between">
+                <div class="col-auto mt-4">
+                    <h1 class="page-header-title">
+                        <div class="page-header-icon"><i data-feather="tag"></i></div>
+                        Discord Roles
+                    </h1>
+                    <div class="page-header-subtitle">Labels on users that the Discord bot mirrors as server roles</div>
+                </div>
+                <div class="col-12 col-xl-auto mt-4">
+                    <button class="btn btn-light btn-sm" onclick="openEditModal(null)">
+                        <i data-feather="plus" class="me-1"></i> New Label
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</header>
+
+<div class="container-xl px-4 mt-n10">
+    <div class="card mb-4">
+        <div class="card-body small">
+            <p class="mb-2">
+                Each label is one Discord server role. People get a label <strong>automatically</strong> when they match
+                its rule, or <strong>by hand</strong> (here or from the Users page). Anyone can hold several labels.
+                Labels are separate from platform roles, which control what someone can do in the portal.
+            </p>
+            <p class="mb-0 text-muted">
+                <strong>Event</strong> labels: hand tags apply to the active event only and clear when the next event starts.
+                <strong>Persistent</strong> labels: hand tags last until removed.
+                Active event: <span id="activeEventName">…</span>
+            </p>
+        </div>
+    </div>
+
+    <div class="card">
+        <div class="card-header">Labels</div>
+        <div class="card-body">
+            <div class="table-responsive">
+                <table class="table table-hover table-sm mb-0">
+                    <thead>
+                        <tr>
+                            <th>Label</th>
+                            <th>Discord role ID</th>
+                            <th>Scope</th>
+                            <th>Automatic rule</th>
+                            <th class="text-center">Members</th>
+                            <th class="text-center">Active</th>
+                            <th width="140">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="labelsBody">
+                        <tr><td colspan="7" class="text-center py-4 text-muted">Loading…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Create / edit -->
+<div class="modal fade" id="editModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="editTitle">New Label</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row g-3">
+                    <div class="col-md-6">
+                        <label class="form-label" for="fName">Name</label>
+                        <input class="form-control" id="fName" maxlength="100" placeholder="e.g. Red Team">
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label" for="fSnowflake">Discord role ID</label>
+                        <input class="form-control font-monospace" id="fSnowflake" maxlength="32" placeholder="e.g. 1234567890123456789">
+                        <div class="form-text">Discord: Server Settings → Roles → ⋯ → Copy Role ID (needs Developer Mode).</div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label" for="fColor">Chip color</label>
+                        <div class="d-flex align-items-center gap-2">
+                            <input type="color" class="form-control form-control-color" id="fColor" value="#5865f2">
+                            <div class="form-check mb-0">
+                                <input class="form-check-input" type="checkbox" id="fColorDefault">
+                                <label class="form-check-label small" for="fColorDefault">Use default (Discord blue)</label>
+                            </div>
+                        </div>
+                        <div class="form-text">Only changes how this label's chip looks in the portal; it doesn't change the role in Discord.</div>
+                    </div>
+                    <div class="col-md-6">
+                        <label class="form-label" for="fScope">Scope</label>
+                        <select class="form-select" id="fScope">
+                            <option value="event">Event (hand tags reset each event)</option>
+                            <option value="persistent">Persistent (hand tags last until removed)</option>
+                        </select>
+                        <div class="form-text" id="fScopeHint"></div>
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label" for="fDescription">Description</label>
+                        <input class="form-control" id="fDescription" maxlength="500">
+                    </div>
+                    <div class="col-12">
+                        <div class="form-check form-switch">
+                            <input class="form-check-input" type="checkbox" id="fActive" checked>
+                            <label class="form-check-label" for="fActive">Active (the bot manages this Discord role)</label>
+                        </div>
+                    </div>
+                </div>
+
+                <hr>
+                <h6 class="mb-1">Automatic rule <span class="text-muted small fw-normal">(optional)</span></h6>
+                <p class="small text-muted mb-2">
+                    Leave everything unchecked for a hand-tag-only label. Otherwise people get the label when they
+                    match <strong>every</strong> section you fill in (within a section, any checked option matches).
+                </p>
+                <div class="row g-3">
+                    <div class="col-md-4">
+                        <div class="small fw-semibold mb-1">Active-event status</div>
+                        <div id="fStatuses"></div>
+                    </div>
+                    <div class="col-md-4">
+                        <div class="small fw-semibold mb-1">Discord</div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="fVerified">
+                            <label class="form-check-label small" for="fVerified">Verified (/verify) for the active event</label>
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <div class="small fw-semibold mb-1">Platform role</div>
+                        <div id="fPlatformRoles" style="max-height: 180px; overflow-y: auto;"></div>
+                    </div>
+                </div>
+                <div class="alert alert-danger small mt-3 mb-0" id="editError" style="display:none;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" id="saveBtn" onclick="saveLabel()">Save</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Members -->
+<div class="modal fade" id="membersModal" tabindex="-1">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Members of <span id="membersLabel"></span></h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <div class="mb-3">
+                    <label class="form-label small" for="addEmails">Tag people by email (one per line or comma-separated)</label>
+                    <textarea class="form-control form-control-sm" id="addEmails" rows="3" placeholder="person@example.org"></textarea>
+                    <div class="d-flex justify-content-between align-items-center mt-2">
+                        <div class="small text-muted" id="addResult"></div>
+                        <button class="btn btn-sm btn-primary" onclick="addByEmail()">
+                            <i data-feather="plus" class="me-1"></i> Tag
+                        </button>
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-sm" id="membersTable">
+                        <thead>
+                            <tr><th>Name</th><th>Email</th><th>How</th><th class="text-center">Discord linked</th><th></th></tr>
+                        </thead>
+                        <tbody id="membersBody"></tbody>
+                    </table>
+                </div>
+                <div class="small text-muted">People matched by the rule can't be untagged here; change the rule instead.
+                    People not linked to Discord get the role once they link their account.</div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{{ super() }}
+<script>
+const STATUSES = [['confirmed', 'Confirmed'], ['invited', 'Invited'], ['declined', 'Declined'], ['no_response', 'No response']];
+let labels = [];
+let platformRoles = [];
+let activeEvent = null;
+const DEFAULT_CHIP_COLOR = '#5865f2';
+let editingId = null;
+let membersOf = null;
+let editModal, membersModal;
+
+document.addEventListener('DOMContentLoaded', async () => {
+    editModal = new bootstrap.Modal(document.getElementById('editModal'));
+    membersModal = new bootstrap.Modal(document.getElementById('membersModal'));
+    document.getElementById('membersModal').addEventListener('hidden.bs.modal', loadLabels);
+    // Picking a color means "use this color"; ticking the default puts the picker back on it.
+    document.getElementById('fColor').addEventListener('input', () => {
+        document.getElementById('fColorDefault').checked = false;
+    });
+    document.getElementById('fColorDefault').addEventListener('change', e => {
+        if (e.target.checked) document.getElementById('fColor').value = DEFAULT_CHIP_COLOR;
+    });
+    document.getElementById('fStatuses').innerHTML = STATUSES.map(([v, l]) => `
+        <div class="form-check"><input class="form-check-input f-status" type="checkbox" value="${v}" id="st-${v}">
+        <label class="form-check-label small" for="st-${v}">${l}</label></div>`).join('');
+    await Promise.all([loadPlatformRoles(), loadLabels()]);
+});
+
+function esc(t) {
+    const d = document.createElement('div');
+    d.textContent = t == null ? '' : String(t);
+    return d.innerHTML;
+}
+
+function chip(l) {
+    const color = l.color || DEFAULT_CHIP_COLOR;
+    return `<span class="label-chip${l.is_active === false ? ' inactive' : ''}" style="--chip:${esc(color)}">${esc(l.name)}</span>`;
+}
+
+async function apiJson(url, options) {
+    const r = await csrfFetch(url, options);
+    let body = null;
+    try { body = await r.json(); } catch (e) { /* non-JSON error */ }
+    if (!r.ok) {
+        const d = body && body.detail;
+        throw new Error(typeof d === 'string' ? d : (Array.isArray(d) ? d.map(x => x.msg).join('; ') : `Request failed (${r.status})`));
+    }
+    return body;
+}
+
+async function loadPlatformRoles() {
+    try {
+        platformRoles = await apiJson('/api/admin/discord-roles/platform-roles');
+    } catch (e) {
+        platformRoles = [];
+    }
+    document.getElementById('fPlatformRoles').innerHTML = platformRoles.map(r => `
+        <div class="form-check"><input class="form-check-input f-prole" type="checkbox" value="${r.id}" id="pr-${r.id}">
+        <label class="form-check-label small" for="pr-${r.id}">${esc(r.name)} <span class="text-muted">(${esc(r.base_type)})</span></label></div>`).join('');
+}
+
+function ruleSummary(rule) {
+    if (!rule) return '<span class="text-muted">Hand tags only</span>';
+    const parts = [];
+    if (rule.event_statuses) {
+        const names = rule.event_statuses.map(s => (STATUSES.find(x => x[0] === s) || [s, s])[1]);
+        parts.push(names.join(' or ') + ' for active event');
+    }
+    if (rule.verified) parts.push('verified in Discord');
+    if (rule.platform_role_ids) {
+        const names = rule.platform_role_ids.map(id => (platformRoles.find(r => r.id === id) || {name: '#' + id}).name);
+        parts.push('platform role ' + names.join(' or '));
+    }
+    return esc(parts.join(' AND '));
+}
+
+async function loadLabels() {
+    const tbody = document.getElementById('labelsBody');
+    try {
+        const data = await apiJson('/api/admin/discord-roles');
+        labels = data.roles;
+        activeEvent = data.active_event;
+        document.getElementById('activeEventName').textContent =
+            activeEvent ? `${activeEvent.name} (${activeEvent.year})` : 'none (between events: event labels have no members)';
+    } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="7" class="text-danger text-center py-4">${esc(e.message)}</td></tr>`;
+        return;
+    }
+    if (!labels.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">No labels yet. Create one for each Discord role the platform should manage.</td></tr>';
+        return;
+    }
+    tbody.innerHTML = labels.map(l => `
+        <tr>
+            <td>${chip(l)}${l.description ? `<div class="small text-muted mt-1">${esc(l.description)}</div>` : ''}</td>
+            <td><code>${esc(l.discord_role_id)}</code></td>
+            <td><span class="badge ${l.scope === 'event' ? 'bg-info' : 'bg-secondary'}">${l.scope === 'event' ? 'Event' : 'Persistent'}</span></td>
+            <td class="rule-summary">${ruleSummary(l.rule)}</td>
+            <td class="text-center">${l.member_count}<div class="small text-muted">${l.linked_member_count} linked</div></td>
+            <td class="text-center">
+                <div class="form-check form-switch d-inline-block mb-0">
+                    <input class="form-check-input" type="checkbox" ${l.is_active ? 'checked' : ''} onchange="toggleActive(${l.id}, this)">
+                </div>
+            </td>
+            <td>
+                <div class="btn-group btn-group-sm">
+                    <button class="btn btn-outline-primary" title="Members" onclick="openMembers(${l.id})"><i data-feather="users"></i></button>
+                    <button class="btn btn-outline-secondary" title="Edit" onclick="openEditModal(${l.id})"><i data-feather="edit-2"></i></button>
+                    <button class="btn btn-outline-danger" title="Delete" onclick="deleteLabel(${l.id})"><i data-feather="trash-2"></i></button>
+                </div>
+            </td>
+        </tr>`).join('');
+    feather.replace();
+}
+
+function openEditModal(id) {
+    editingId = id;
+    const l = id ? labels.find(x => x.id === id) : null;
+    document.getElementById('editTitle').textContent = l ? `Edit ${l.name}` : 'New Label';
+    document.getElementById('fName').value = l ? l.name : '';
+    document.getElementById('fSnowflake').value = l ? l.discord_role_id : '';
+    document.getElementById('fDescription').value = l && l.description ? l.description : '';
+    document.getElementById('fColor').value = l && l.color ? l.color : DEFAULT_CHIP_COLOR;
+    document.getElementById('fColorDefault').checked = !(l && l.color);
+    document.getElementById('fScope').value = l ? l.scope : 'event';
+    document.getElementById('fScopeHint').textContent = l ? "Scope can only change while the label has no hand tags." : '';
+    document.getElementById('fActive').checked = l ? l.is_active : true;
+    const rule = (l && l.rule) || {};
+    document.querySelectorAll('.f-status').forEach(cb => { cb.checked = (rule.event_statuses || []).includes(cb.value); });
+    document.getElementById('fVerified').checked = !!rule.verified;
+    document.querySelectorAll('.f-prole').forEach(cb => { cb.checked = (rule.platform_role_ids || []).includes(parseInt(cb.value)); });
+    document.getElementById('editError').style.display = 'none';
+    editModal.show();
+}
+
+async function saveLabel() {
+    const rule = {
+        event_statuses: [...document.querySelectorAll('.f-status:checked')].map(cb => cb.value),
+        verified: document.getElementById('fVerified').checked,
+        platform_role_ids: [...document.querySelectorAll('.f-prole:checked')].map(cb => parseInt(cb.value)),
+    };
+    const hasRule = rule.event_statuses.length || rule.verified || rule.platform_role_ids.length;
+    const body = {
+        name: document.getElementById('fName').value.trim(),
+        discord_role_id: document.getElementById('fSnowflake').value.trim(),
+        description: document.getElementById('fDescription').value.trim(),
+        scope: document.getElementById('fScope').value,
+        is_active: document.getElementById('fActive').checked,
+    };
+    if (!document.getElementById('fColorDefault').checked) body.color = document.getElementById('fColor').value;
+    else if (editingId) body.clear_color = true;
+    const errBox = document.getElementById('editError');
+    errBox.style.display = 'none';
+    const btn = document.getElementById('saveBtn');
+    btn.disabled = true;
+    try {
+        if (editingId) {
+            const current = labels.find(x => x.id === editingId);
+            if (current.scope === body.scope) delete body.scope;
+            if (hasRule) body.rule = rule; else body.clear_rule = true;
+            await apiJson(`/api/admin/discord-roles/${editingId}`, { method: 'PUT', body });
+        } else {
+            if (hasRule) body.rule = rule;
+            await apiJson('/api/admin/discord-roles', { method: 'POST', body });
+        }
+        editModal.hide();
+        showToast('Label saved', 'success');
+        loadLabels();
+    } catch (e) {
+        errBox.textContent = e.message;
+        errBox.style.display = 'block';
+    } finally {
+        btn.disabled = false;
+    }
+}
+
+async function toggleActive(id, el) {
+    try {
+        await apiJson(`/api/admin/discord-roles/${id}`, { method: 'PUT', body: { is_active: el.checked } });
+        loadLabels();
+    } catch (e) {
+        el.checked = !el.checked;
+        showToast(e.message, 'danger');
+    }
+}
+
+async function deleteLabel(id) {
+    const l = labels.find(x => x.id === id);
+    if (!confirm(`Delete the label "${l.name}" and its hand tags?\n\n` +
+        'The bot will stop managing this Discord role and leave it on whoever has it now. ' +
+        'To take the role off everyone, clear the rule and tags first and wait for the bot to catch up.')) return;
+    try {
+        await apiJson(`/api/admin/discord-roles/${id}`, { method: 'DELETE' });
+        showToast('Label deleted', 'success');
+        loadLabels();
+    } catch (e) {
+        showToast(e.message, 'danger');
+    }
+}
+
+async function openMembers(id) {
+    membersOf = labels.find(x => x.id === id);
+    document.getElementById('membersLabel').innerHTML = chip(membersOf);
+    document.getElementById('addEmails').value = '';
+    document.getElementById('addResult').textContent = '';
+    await loadMembers();
+    membersModal.show();
+}
+
+async function loadMembers() {
+    const tbody = document.getElementById('membersBody');
+    tbody.innerHTML = '<tr><td colspan="5" class="text-muted text-center">Loading…</td></tr>';
+    try {
+        const data = await apiJson(`/api/admin/discord-roles/${membersOf.id}/members`);
+        if (!data.members.length) {
+            tbody.innerHTML = `<tr><td colspan="5" class="text-muted text-center">${membersOf.is_active ? 'No members' : 'Inactive label: no members while off'}</td></tr>`;
+            return;
+        }
+        tbody.innerHTML = data.members.map(m => `
+            <tr>
+                <td>${esc((m.first_name || '') + ' ' + (m.last_name || ''))}</td>
+                <td class="small">${esc(m.email)}</td>
+                <td>${m.by_rule ? '<span class="badge bg-light text-dark border" title="Matches the automatic rule">Auto</span> ' : ''}${m.manual ? '<span class="badge bg-primary">Tagged</span>' : ''}</td>
+                <td class="text-center">${m.linked ? '<i data-feather="check" class="text-success"></i>' : '<span class="text-muted small">not yet</span>'}</td>
+                <td class="text-end">${m.manual ? `<button class="btn btn-sm btn-outline-danger" title="Remove hand tag" onclick="untag(${m.user_id})"><i data-feather="x"></i></button>` : ''}</td>
+            </tr>`).join('');
+        feather.replace();
+    } catch (e) {
+        tbody.innerHTML = `<tr><td colspan="5" class="text-danger text-center">${esc(e.message)}</td></tr>`;
+    }
+}
+
+async function addByEmail() {
+    const emails = document.getElementById('addEmails').value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+    if (!emails.length) return;
+    const out = document.getElementById('addResult');
+    try {
+        const r = await apiJson(`/api/admin/discord-roles/${membersOf.id}/assign`, { method: 'POST', body: { emails } });
+        let msg = `Tagged ${r.added.length}`;
+        if (r.already_assigned.length) msg += `, ${r.already_assigned.length} already tagged`;
+        if (r.not_found_emails.length) msg += `. Not found: ${r.not_found_emails.join(', ')}`;
+        out.textContent = msg;
+        document.getElementById('addEmails').value = r.not_found_emails.join('\n');
+        loadMembers();
+    } catch (e) {
+        out.textContent = e.message;
+    }
+}
+
+async function untag(userId) {
+    try {
+        await apiJson(`/api/admin/discord-roles/${membersOf.id}/unassign`, { method: 'POST', body: { user_ids: [userId] } });
+        loadMembers();
+    } catch (e) {
+        showToast(e.message, 'danger');
+    }
+}
+</script>
+{% endblock %}

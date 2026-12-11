@@ -556,6 +556,7 @@ async def get_action_statistics(
         func.sum(case((ParticipantAction.status == ActionStatus.DECLINED.value, 1), else_=0)).label('declined'),
         func.sum(case((ParticipantAction.status == ActionStatus.PENDING.value, 1), else_=0)).label('pending'),
         func.sum(case((ParticipantAction.status == ActionStatus.CANCELLED.value, 1), else_=0)).label('cancelled'),
+        func.sum(case((ParticipantAction.status == ActionStatus.EXPIRED.value, 1), else_=0)).label('expired'),
     ).group_by(
         ParticipantAction.batch_id,
         ParticipantAction.action_type,
@@ -583,7 +584,8 @@ async def get_action_statistics(
             "confirmed": row.confirmed,
             "declined": row.declined,
             "pending": row.pending,
-            "cancelled": row.cancelled
+            "cancelled": row.cancelled,
+            "expired": row.expired or 0,
         }
         for row in stats
     ]

@@ -146,7 +146,9 @@ class Settings(BaseSettings):
 
     # Session Configuration
     SESSION_EXPIRY_HOURS: int = 24
-    CSRF_TOKEN_MAX_AGE: int = 0  # seconds; 0 = match session lifetime
+    # Unused since #32 (CSRF tokens no longer expire on their own; the session
+    # cookie bounds them). Kept so an existing env var or .env entry still loads.
+    CSRF_TOKEN_MAX_AGE: int = 0
 
     # Email Job
     BULK_EMAIL_INTERVAL_MINUTES: int = 45
@@ -184,6 +186,11 @@ class Settings(BaseSettings):
     R2_SECRET_ACCESS_KEY: str = ""
     R2_BUCKET: str = ""
     R2_CUSTOM_DOMAIN: str = ""
+    # Set to R2_BUCKET's exact value to confirm that bucket belongs to THIS
+    # environment only. Enables the orphan VPN config sweep (#17), which deletes
+    # vpn-configs/ files no credential references; a shared bucket would lose the
+    # other environment's files, so it stays off unless the names match.
+    R2_SWEEP_BUCKET: str = ""
 
     # Download Link Generation - nginx secure_link alternative (optional)
     DOWNLOAD_SECRET: str = ""

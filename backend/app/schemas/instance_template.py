@@ -25,6 +25,8 @@ class InstanceTemplateCreate(BaseModel):
     event_id: Optional[int] = None
     is_redirector: bool = False
     ssh_username: str = Field(default="root", max_length=50)
+    # Max live instances from this template; None or 0 = no template limit
+    max_instances: Optional[int] = Field(None, ge=0)
 
 
 class InstanceTemplateUpdate(BaseModel):
@@ -36,6 +38,8 @@ class InstanceTemplateUpdate(BaseModel):
     ssh_username: Optional[str] = Field(None, max_length=50)
     # event_id: None detaches; int assigns (must be a non-archived event)
     event_id: Optional[int] = None
+    # None (sent explicitly) or 0 clears the template limit
+    max_instances: Optional[int] = Field(None, ge=0)
 
 
 class InstanceTemplateResponse(BaseModel):
@@ -60,6 +64,12 @@ class InstanceTemplateResponse(BaseModel):
     is_active: bool
     is_redirector: bool = False
     ssh_username: str = "root"
+    max_instances: Optional[int] = None
+    current_instance_count: Optional[int] = None  # Computed: live instances from this template
+    # Own SSH key (#147): never the private half
+    has_ssh_key: bool = False
+    has_ssh_private_key: bool = False
+    ssh_key_fingerprint: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -82,3 +92,23 @@ class InstanceFromTemplateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     visibility: str = Field(default="private", pattern="^(private|public)$")
     notes: Optional[str] = None
+
+
+class TemplateSSHPublicKeyRequest(BaseModel):
+    """Paste a public key (no private half; not allowed on redirector templates)."""
+    public_key: str = Field(..., min_length=1, max_length=16384)
+
+
+class TemplateSSHKeyResponse(BaseModel):
+    template_id: int
+    has_ssh_key: bool
+    has_ssh_private_key: bool
+    ssh_key_fingerprint: Optional[str] = None
+    ssh_public_key: Optional[str] = None
+
+
+class TemplateSSHPrivateKeyResponse(BaseModel):
+    template_id: int
+    template_name: str
+    ssh_public_key: Optional[str]
+    ssh_private_key: str

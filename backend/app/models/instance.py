@@ -40,6 +40,10 @@ class Instance(Base):
     # Common fields
     image_id = Column(String(100), nullable=False)
     key_name = Column(String(100), nullable=True)
+    # Fingerprint of the infrastructure public key cloud-init put on the
+    # instance (template key or event key, #147), so the portal picks the
+    # matching private key later even after keys are added or rotated.
+    ssh_key_fingerprint = Column(String(100), nullable=True)
     cloud_init_template_id = Column(Integer, ForeignKey("cloud_init_templates.id", ondelete="SET NULL"), nullable=True)
     license_product_id = Column(Integer, ForeignKey("license_products.id", ondelete="SET NULL"), nullable=True, index=True)
     instance_template_id = Column(Integer, ForeignKey("instance_templates.id", ondelete="SET NULL"), nullable=True, index=True)

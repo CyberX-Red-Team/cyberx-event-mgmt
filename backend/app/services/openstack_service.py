@@ -16,6 +16,7 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.models.instance import Instance
 from app.models.vpn import VPNCredential
+from app.services.redirector_service import isolate_redirector_for_instance
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,33 @@ class OpenStackService:
         logger.error("Failed to delete Nova instance %s: %d", openstack_id, resp.status_code)
         return False
 
+    async def reboot_instance(self, instance_id: str, hard: bool = False) -> bool:
+        """Reboot a Nova server (SOFT, or HARD with hard=True). Returns True
+        when Nova accepts the action (202)."""
+        from app.utils.external_stubs import externals_stubbed
+        reboot_type = "HARD" if hard else "SOFT"
+        if externals_stubbed():
+            logger.info("[STUB] would %s-reboot OpenStack instance %s", reboot_type, instance_id)
+            return True
+
+        await self._ensure_authenticated()
+        try:
+            async with httpx.AsyncClient(verify=True, timeout=30) as client:
+                resp = await client.post(
+                    f"{self._nova_url}/servers/{instance_id}/action",
+                    headers=self._headers(),
+                    json={"reboot": {"type": reboot_type}},
+                )
+        except Exception as e:
+            logger.error("Failed to reboot Nova instance %s: %s", instance_id, e)
+            return False
+
+        if resp.status_code == 202:
+            logger.info("Nova instance %s: %s reboot requested", instance_id, reboot_type)
+            return True
+        logger.error("Failed to reboot Nova instance %s: %d", instance_id, resp.status_code)
+        return False
+
     async def get_instance_status_from_openstack(self, openstack_id: str) -> Optional[dict]:
         """Get server details from Nova API."""
         await self._ensure_authenticated()
@@ -387,6 +415,9 @@ class OpenStackService:
             raise ValueError("flavor_id, image_id, and network_id are required")
 
         # Render cloud-init template if provided
+        template = None
+        variables = None
+        cloud_init_svc = None
         if template_id and not user_data:
             from app.services.cloud_init_service import CloudInitService
             from app.services.license_service import LicenseService
@@ -487,7 +518,57 @@ class OpenStackService:
 
                 logger.info("Rendered cloud-init template %d for instance %s", template_id, name)
 
-        # VPN assignment (event-based)
+        # From the VPN reservation to the instance commit, a failure releases
+        # the reserved VPN back to the event's pool (#46).
+        reserved: list[int] = []
+        try:
+            return await self._reserve_create_and_save(
+                name=name,
+                flavor_id=flavor_id,
+                image_id=image_id,
+                network_id=network_id,
+                key_name=key_name,
+                template_id=template_id,
+                license_product_id=license_product_id,
+                event_id=event_id,
+                assigned_to_user_id=assigned_to_user_id,
+                created_by_user_id=created_by_user_id,
+                user_data=user_data,
+                template=template,
+                variables=variables,
+                cloud_init_svc=cloud_init_svc,
+                reserved=reserved,
+            )
+        except Exception:
+            if reserved:
+                from app.services.vpn_service import VPNService
+                await VPNService(self.session).release_instance_reservation(reserved[0])
+            raise
+
+    async def _reserve_create_and_save(
+        self,
+        *,
+        name: str,
+        flavor_id: str,
+        image_id: str,
+        network_id: str,
+        key_name: str | None,
+        template_id: int | None,
+        license_product_id: int | None,
+        event_id: int | None,
+        assigned_to_user_id: int | None,
+        created_by_user_id: int | None,
+        user_data: str | None,
+        template,
+        variables: dict | None,
+        cloud_init_svc,
+        reserved: list,
+    ) -> Instance:
+        """Reserve a VPN from the event's pool, create the server, save the row.
+
+        The reserved VPN id is appended to ``reserved`` as soon as it's taken,
+        so the caller can release it if anything below raises.
+        """
         vpn_token_hash = None
         vpn_token_expires_at = None
         vpn_ip = None
@@ -514,9 +595,12 @@ class OpenStackService:
 
                 # Temporarily assign VPN with instance_id=None (will update after instance creation)
                 # We need to reserve the VPN before rendering the template
-                success, message, vpn = await vpn_svc.assign_vpn_to_instance(instance_id=0)  # Placeholder
+                success, message, vpn = await vpn_svc.assign_vpn_to_instance(
+                    instance_id=0, event_id=event_id  # Placeholder; this event's pool (#46)
+                )
 
                 if success and vpn:
+                    reserved.append(vpn.id)
                     # Generate single-use token for cloud-init
                     raw_token = secrets.token_urlsafe(48)
                     vpn_token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
@@ -549,6 +633,27 @@ class OpenStackService:
             user_data=user_data,
         )
 
+        if not server and assigned_vpn_id is not None:
+            # No server: don't link (and waste) the VPN; release it in the
+            # ERROR row's commit below.
+            from sqlalchemy import update
+            await self.session.execute(
+                update(VPNCredential)
+                .where(
+                    VPNCredential.id == assigned_vpn_id,
+                    VPNCredential.assigned_to_instance_id.is_(None),
+                    VPNCredential.assigned_to_user_id.is_(None),
+                )
+                .values(is_available=True, assigned_instance_at=None)
+                .execution_options(synchronize_session=False)
+            )
+            logger.warning(
+                "OpenStack returned no server for %s; releasing reserved VPN %d",
+                name, assigned_vpn_id,
+            )
+            assigned_vpn_id = None
+            vpn_ip = vpn_token_hash = vpn_token_expires_at = None
+
         # Track in DB
         instance = Instance(
             name=name,
@@ -570,20 +675,25 @@ class OpenStackService:
             vpn_config_token_expires_at=vpn_token_expires_at,  # Token expiry
         )
         self.session.add(instance)
+
+        # Link the reserved VPN in the same commit as the insert (#46).
+        if assigned_vpn_id is not None:
+            from sqlalchemy import update
+            await self.session.flush()
+            await self.session.execute(
+                update(VPNCredential)
+                .where(VPNCredential.id == assigned_vpn_id)
+                .values(
+                    assigned_to_instance_id=instance.id,
+                    assigned_instance_at=datetime.now(timezone.utc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+
         await self.session.commit()
         await self.session.refresh(instance)
-
-        # Update VPN assignment with actual instance_id
-        if assigned_vpn_id:
-            vpn_update_result = await self.session.execute(
-                select(VPNCredential).where(VPNCredential.id == assigned_vpn_id)
-            )
-            vpn_to_update = vpn_update_result.scalar_one_or_none()
-            if vpn_to_update:
-                vpn_to_update.assigned_to_instance_id = instance.id
-                vpn_to_update.assigned_instance_at = datetime.now(timezone.utc)
-                await self.session.commit()
-                logger.info("Updated VPN %d with instance ID %d", assigned_vpn_id, instance.id)
+        if assigned_vpn_id is not None:
+            logger.info("Linked VPN %d to instance %d", assigned_vpn_id, instance.id)
 
         return instance
 
@@ -656,6 +766,7 @@ class OpenStackService:
 
         instance.status = "DELETED"
         instance.deleted_at = datetime.now(timezone.utc)
+        await isolate_redirector_for_instance(self.session, instance.id)
         await self.session.commit()
 
         logger.info("Instance deleted: %s (id=%d)", instance.name, instance.id)
@@ -686,6 +797,7 @@ class OpenStackService:
                 # Server not found on OpenStack
                 instance.status = "DELETED"
                 instance.deleted_at = datetime.now(timezone.utc)
+                await isolate_redirector_for_instance(self.session, instance.id)
 
             await self.session.commit()
             await self.session.refresh(instance)

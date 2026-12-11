@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.models.user import User, UserRole
+from app.models.role import Role
 from app.models.vpn import VPNCredential
 from app.models.session import Session
 from app.services.session_revocation import revoke_user_sessions
+from app.services.keycloak_sync_service import queue_keycloak_state_sync
 from app.models.event import EventParticipation
 from app.utils.security import hash_password
 from app.services.email_queue_service import EmailQueueService
@@ -502,6 +504,12 @@ class ParticipantService:
         # Track if confirmation status changed to YES
         old_confirmed = participant.confirmed
         was_confirmed = old_confirmed == 'YES'
+        was_active = participant.is_active
+
+        # is_active is nullable, but "no value" means "leave it" (the admin edit
+        # form sends is_active on every save).
+        if 'is_active' in kwargs and kwargs['is_active'] is None:
+            kwargs = {k: v for k, v in kwargs.items() if k != 'is_active'}
 
         # SECURITY: Remove pandas_username from updates if somehow present
         # Usernames are auto-generated and should never be manually editable
@@ -554,6 +562,8 @@ class ParticipantService:
             participant.confirmed_at = datetime.now(timezone.utc)
 
         participant.updated_at = datetime.now(timezone.utc)
+        if participant.is_active != was_active:
+            await self._apply_active_change(participant)
         await self.session.commit()
         await self.session.refresh(participant)
 
@@ -834,37 +844,41 @@ class ParticipantService:
 
         return True, new_password
 
-    async def bulk_activate(self, participant_ids: List[int]) -> Tuple[int, List[int]]:
-        """Activate multiple participants."""
+    async def _apply_active_change(self, participant: User) -> None:
+        """Side effects of a changed is_active, in the caller's transaction: sync
+        the Keycloak account state and, on deactivation, end portal sessions (so a
+        quick reactivation doesn't revive old cookies). Doesn't commit."""
+        await queue_keycloak_state_sync(self.session, participant)
+        if not participant.is_active:
+            await revoke_user_sessions(self.session, [participant.id])
+
+    async def _bulk_set_active(
+        self, participant_ids: List[int], active: bool
+    ) -> Tuple[int, List[int]]:
+        """success_count counts participants found, changed or not."""
         success_count = 0
         failed_ids = []
 
         for pid in participant_ids:
             participant = await self.get_participant(pid)
             if participant:
-                participant.is_active = True
+                if participant.is_active != active:
+                    participant.is_active = active
+                    await self._apply_active_change(participant)
                 success_count += 1
             else:
                 failed_ids.append(pid)
 
         await self.session.commit()
         return success_count, failed_ids
+
+    async def bulk_activate(self, participant_ids: List[int]) -> Tuple[int, List[int]]:
+        """Activate multiple participants."""
+        return await self._bulk_set_active(participant_ids, True)
 
     async def bulk_deactivate(self, participant_ids: List[int]) -> Tuple[int, List[int]]:
         """Deactivate multiple participants."""
-        success_count = 0
-        failed_ids = []
-
-        for pid in participant_ids:
-            participant = await self.get_participant(pid)
-            if participant:
-                participant.is_active = False
-                success_count += 1
-            else:
-                failed_ids.append(pid)
-
-        await self.session.commit()
-        return success_count, failed_ids
+        return await self._bulk_set_active(participant_ids, False)
 
     async def get_statistics(self, sponsor_id: Optional[int] = None) -> dict:
         """
@@ -1037,6 +1051,16 @@ class ParticipantService:
         participant.role = new_role
         # Keep is_admin in sync for legacy compatibility
         participant.is_admin = new_role == UserRole.ADMIN.value
+        # Permissions (and the bot role roster) come from role_obj when set, so
+        # a base-type change must move role_id too, or the two disagree (#52).
+        # A custom role of the same base type is kept.
+        current = (await self.session.get(Role, participant.role_id)) if participant.role_id else None
+        if current is None or current.base_type != new_role:
+            system_role = (await self.session.execute(
+                select(Role).where(Role.base_type == new_role, Role.is_system == True)  # noqa: E712
+            )).scalars().first()
+            participant.role_id = system_role.id if system_role else None
+            participant.permission_overrides = {}
         participant.updated_at = datetime.now(timezone.utc)
         await self.session.commit()
         await self.session.refresh(participant)

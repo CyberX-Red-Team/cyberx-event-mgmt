@@ -33,6 +33,8 @@ templates.env.globals["app_environment"] = _settings.ENVIRONMENT
 from app.services.email_delivery import email_sandbox_enabled  # noqa: E402
 templates.env.globals["sendgrid_sandbox_mode"] = email_sandbox_enabled(_settings)
 templates.env.globals["url_prefix"] = "/admin"
+from app.utils.provisioning import is_sponsor  # noqa: E402
+templates.env.globals["is_sponsor"] = is_sponsor
 
 
 # Authentication pages
@@ -459,6 +461,24 @@ async def admin_instance_templates_page(
             "request": request,
             "current_user": current_user,
             "active_page": "instance-templates",
+            "now": datetime.now()
+        }
+    )
+
+
+@router.get("/admin/discord-roles", response_class=HTMLResponse)
+async def admin_discord_roles_page(
+    request: Request,
+    current_user: User = Depends(require_permission("discord.manage"))
+):
+    """Render the Discord role labels page (#52)."""
+    return templates.TemplateResponse(
+        request,
+        "pages/admin/discord_roles.html",
+        {
+            "request": request,
+            "current_user": current_user,
+            "active_page": "discord_roles",
             "now": datetime.now()
         }
     )

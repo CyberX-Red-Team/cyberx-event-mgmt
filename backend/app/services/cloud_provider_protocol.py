@@ -55,6 +55,16 @@ class CloudProviderInterface(Protocol):
         """
         ...
 
+    async def reboot_instance(self, instance_id: str, hard: bool = False) -> bool:
+        """Reboot an instance (#36). hard=False asks the OS to restart;
+        hard=True power-cycles it (like pulling the plug).
+
+        Returns:
+            True if the provider accepted the request (the reboot itself is
+            asynchronous), False otherwise
+        """
+        ...
+
     async def get_instance_status(self, instance_id: str) -> Optional[dict]:
         """Get instance status from provider.
 

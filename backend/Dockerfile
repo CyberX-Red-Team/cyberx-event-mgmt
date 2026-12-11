@@ -41,6 +41,8 @@ ENV PATH=/opt/venv/bin:$PATH \
 COPY --from=deps /opt/venv /opt/venv
 WORKDIR /app/backend
 COPY --chown=app:app frontend /app/frontend
+# Served by /api/agent/install/* for instance cloud-init (routes/agent.py: _AGENT_DIR).
+COPY --chown=app:app agent /app/agent
 COPY --chown=app:app backend/alembic.ini backend/docker-entrypoint.sh ./
 COPY --chown=app:app backend/migrations ./migrations
 COPY --chown=app:app backend/app ./app

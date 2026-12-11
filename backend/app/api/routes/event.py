@@ -9,12 +9,13 @@ from app.dependencies import (
     get_current_active_user,
     require_permission,
 )
-from app.api.exceptions import not_found, forbidden, bad_request
+from app.api.exceptions import not_found, forbidden, bad_request, conflict, server_error
+from app.utils.encryption import EncryptionError
 from app.api.utils.pagination import calculate_pagination
 from app.api.utils.dependencies import get_event_service
 from app.models.user import User, participation_summary
 from app.models.event import generate_slug
-from app.services.event_service import EventService
+from app.services.event_service import EventHasVPNCredentials, EventService
 from app.schemas.event import (
     EventCreate,
     EventUpdate,
@@ -299,8 +300,15 @@ async def delete_event(
     current_user: User = Depends(require_permission("events.delete")),
     service: EventService = Depends(get_event_service)
 ):
-    """Delete an event. Admin only."""
-    success = await service.delete_event(event_id)
+    """Delete an event. Admin only.
+
+    Refused (409) while the event still has VPN credentials (#46): archive it
+    or delete its VPN pool first.
+    """
+    try:
+        success = await service.delete_event(event_id)
+    except EventHasVPNCredentials as e:
+        raise conflict(str(e))
     if not success:
         raise not_found("Event not found")
 
@@ -512,9 +520,15 @@ async def get_event_ssh_private_key(
         if not participation or participation.status != "confirmed":
             raise forbidden("You must be a confirmed participant to access this event's SSH key")
 
+    try:
+        private_key = event.get_ssh_private_key()
+    except EncryptionError:
+        logger.error("Event %s SSH private key could not be decrypted (check ENCRYPTION_KEY)", event.id)
+        raise server_error("The event's SSH key can't be read right now. Contact an admin.")
+
     return EventSSHPrivateKeyResponse(
         event_id=event.id,
         event_name=event.name,
-        ssh_private_key=event.ssh_private_key,
-        has_ssh_key=bool(event.ssh_private_key)
+        ssh_private_key=private_key,
+        has_ssh_key=bool(private_key)
     )

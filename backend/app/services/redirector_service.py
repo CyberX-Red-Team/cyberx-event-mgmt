@@ -13,7 +13,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.redirector import Redirector, StreamConfig
+from app.models.redirector import Redirector, RedirectorStatus, StreamConfig
 from app.services.nginx_config_service import (
     SNI_BRIDGE_PORT_MIN,
     SNI_BRIDGE_PORT_MAX,
@@ -33,6 +33,22 @@ class StreamSniCollisionError(ValueError):
 
 class NoBridgePortAvailableError(RuntimeError):
     """Raised when the SNI bridge port pool for a redirector is exhausted."""
+
+
+async def isolate_redirector_for_instance(session: AsyncSession, instance_id: int) -> Optional[Redirector]:
+    """Mark the redirector built on a deleted instance as isolated.
+
+    Call this whenever an instance is marked deleted, in the same session and
+    before that change is committed, so both land together. Every delete path
+    (single, bulk, participant, event archive) goes through here, so a
+    redirector never stays linked to a gone VM looking merely "offline" (the
+    status sync skips isolated redirectors). Returns the redirector, or None.
+    """
+    result = await session.execute(select(Redirector).where(Redirector.instance_id == instance_id))
+    redirector = result.scalar_one_or_none()
+    if redirector is not None and redirector.status != RedirectorStatus.ISOLATED.value:
+        redirector.status = RedirectorStatus.ISOLATED.value
+    return redirector
 
 
 class RedirectorService:
@@ -148,6 +164,20 @@ class RedirectorService:
         Update a redirector from a dict of changed fields (from model_dump(exclude_unset=True)).
         SSH key fields: only updated when non-empty string is provided.
         """
+        new_ssh_port = data.get("ssh_port")
+        if new_ssh_port is not None and new_ssh_port != redirector.ssh_port:
+            clash = (await self.session.execute(
+                select(StreamConfig.name).where(
+                    StreamConfig.redirector_id == redirector.id,
+                    StreamConfig.listen_port == new_ssh_port,
+                ).limit(1)
+            )).scalar_one_or_none()
+            if clash is not None:
+                raise ValueError(
+                    f"Stream '{clash}' listens on port {new_ssh_port}; nginx would take "
+                    "SSH's port and lock you out. Move that stream first."
+                )
+
         simple_fields = (
             "name", "current_ip", "ssh_port", "ssh_username",
             "nginx_stream_dir", "notes", "visibility",
@@ -233,9 +263,21 @@ class RedirectorService:
         )
         return result.scalar_one_or_none()
 
+    async def _check_not_ssh_port(self, redirector_id: str, listen_port: int) -> None:
+        """A stream on the redirector's SSH port would make nginx grab it and
+        lock everyone out of SSH (#36)."""
+        ssh_port = (await self.session.execute(
+            select(Redirector.ssh_port).where(Redirector.id == redirector_id)
+        )).scalar_one_or_none()
+        if ssh_port is not None and listen_port == ssh_port:
+            raise ValueError(
+                f"Port {listen_port} is this redirector's SSH port; pick another listen port."
+            )
+
     async def create_stream(self, redirector_id: str, data: dict) -> StreamConfig:
         sni_hostname = data.get("sni_hostname")
         listen_port = data["listen_port"]
+        await self._check_not_ssh_port(redirector_id, listen_port)
 
         # Enforce SNI/legacy collision rule BEFORE allocating a bridge port —
         # so a rejected create doesn't burn a port slot.
@@ -385,6 +427,8 @@ class RedirectorService:
         # unique constraint anyway, but we surface a clearer error first).
         effective_listen_port = data.get("listen_port", stream.listen_port)
         effective_sni = data.get("sni_hostname", stream.sni_hostname)
+        if "listen_port" in data and data["listen_port"] != stream.listen_port:
+            await self._check_not_ssh_port(stream.redirector_id, data["listen_port"])
         if (
             "listen_port" in data and data["listen_port"] != stream.listen_port
         ) or (

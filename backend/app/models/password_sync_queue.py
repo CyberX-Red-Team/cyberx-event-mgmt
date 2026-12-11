@@ -10,7 +10,7 @@ class SyncOperation(str, enum.Enum):
     CREATE_USER = "create_user"
     UPDATE_PASSWORD = "update_password"
     DELETE_USER = "delete_user"
-    DISABLE_USER = "disable_user"  # e.g. a minor whose guardian consent was withdrawn
+    DISABLE_USER = "disable_user"  # deactivated user, or a minor not cleared for the event
     ENABLE_USER = "enable_user"
 
 
@@ -22,6 +22,9 @@ class PasswordSyncQueue(Base):
     - A user confirms participation (CREATE_USER)
     - A password is reset (UPDATE_PASSWORD)
     - A participant is removed (DELETE_USER)
+    - A user is deactivated or reactivated, or a minor's access is suspended
+      or resumed (DISABLE_USER / ENABLE_USER; processing applies the user's
+      current desired state, see keycloak_sync_service.desired_keycloak_enabled)
 
     A background job processes unsynced entries periodically.
     """

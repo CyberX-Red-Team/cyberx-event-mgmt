@@ -19,9 +19,12 @@ from app.models.user import User
 from app.services import minor_service
 from app.services.workflow_service import WorkflowService
 from app.utils.security import hash_password
+from tests import keycloak_fake
 from tests.personal_data_seed import make_user
 
 pytestmark = pytest.mark.asyncio
+
+keycloak = keycloak_fake.keycloak  # fixture
 
 TODAY = date.today()
 MINOR_BIRTH = {"birth_year": TODAY.year - 17, "birth_month": TODAY.month}   # 17 now
@@ -261,7 +264,8 @@ async def _in_person(db, user, event, status="confirmed"):
     await db.commit()
 
 
-async def test_withdrawal_suspends_access_and_in_person(client, db_session, active_event, workflow_calls):
+async def test_withdrawal_suspends_access_and_in_person(client, db_session, active_event, workflow_calls,
+                                                        keycloak):
     guardian, minor = await _linked_and_cleared(client, db_session, active_event)
     await _in_person(db_session, guardian, active_event)
     await _in_person(db_session, minor, active_event)
@@ -288,7 +292,56 @@ async def test_withdrawal_suspends_access_and_in_person(client, db_session, acti
     assert await minor_service.participant_is_cleared(db_session, await _reload(db_session, User, minor.id),
                                                       active_event)
     assert await count(db_session, PasswordSyncQueue, PasswordSyncQueue.operation == "enable_user") == 1
+    # One state row per user: resume rewrote the pending disable row.
+    assert await count(db_session, PasswordSyncQueue, PasswordSyncQueue.operation == "disable_user") == 0
     assert len(workflow_calls) == 1
+
+
+async def _admin_sets_active(client, admin_user, minor_id, value):
+    await login(client, admin_user.email, "admin123")
+    resp = await client.put(f"/api/admin/participants/{minor_id}", json={"is_active": value})
+    assert resp.status_code == 200, resp.text
+
+
+async def _process_keycloak_queue(db, keycloak, minor_id):
+    """Run the sync job against the fake Keycloak (minor already exists there, enabled)."""
+    from app.services.keycloak_sync_service import KeycloakSyncService
+    username = (await _reload(db, User, minor_id)).pandas_username
+    keycloak.add_user(username, enabled=True)
+    result = await KeycloakSyncService(db).process_sync_queue()
+    assert result["failed"] == 0 and result["skipped"] == 0
+    return username
+
+
+async def test_reactivating_a_suspended_minor_keeps_keycloak_disabled(
+        client, db_session, active_event, workflow_calls, admin_user, keycloak):
+    guardian, minor = await _linked_and_cleared(client, db_session, active_event)
+    assert (await client.post(f"/api/guardian/minors/{minor.id}/withdraw")).status_code == 200
+    await _admin_sets_active(client, admin_user, minor.id, False)
+    await _admin_sets_active(client, admin_user, minor.id, True)
+    assert (await _reload(db_session, User, minor.id)).is_active is True
+
+    username = await _process_keycloak_queue(db_session, keycloak, minor.id)
+    assert keycloak.enabled_puts() and set(keycloak.enabled_puts()) == {False}
+    assert keycloak.users[username]["enabled"] is False
+
+
+async def test_resuming_a_deactivated_minor_keeps_keycloak_disabled(
+        client, db_session, active_event, workflow_calls, admin_user, keycloak):
+    guardian, minor = await _linked_and_cleared(client, db_session, active_event)
+    assert (await client.post(f"/api/guardian/minors/{minor.id}/withdraw")).status_code == 200
+    await _admin_sets_active(client, admin_user, minor.id, False)
+    await login(client, guardian.email)
+    assert (await consent(client, minor.id)).status_code == 200     # resume
+    ep = (await db_session.execute(
+        select(EventParticipation).where(EventParticipation.user_id == minor.id))).scalar_one()
+    assert ep.suspended_at is None
+    assert await count(db_session, PasswordSyncQueue, PasswordSyncQueue.operation == "enable_user") == 0
+    assert await count(db_session, PasswordSyncQueue, PasswordSyncQueue.operation == "disable_user") == 1
+
+    username = await _process_keycloak_queue(db_session, keycloak, minor.id)
+    assert keycloak.enabled_puts() and set(keycloak.enabled_puts()) == {False}
+    assert keycloak.users[username]["enabled"] is False
 
 
 async def test_guardian_declining_event_suspends_minor(client, db_session, active_event, workflow_calls):

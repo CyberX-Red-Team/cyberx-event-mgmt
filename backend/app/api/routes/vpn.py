@@ -13,21 +13,24 @@ from app.dependencies import (
     require_permission,
     permissions
 )
-from app.api.exceptions import not_found, forbidden, bad_request, server_error, rate_limited
+from app.api.exceptions import not_found, forbidden, bad_request, conflict, server_error, rate_limited
 from app.api.utils.request import extract_client_metadata
 from app.api.utils.dependencies import (
     get_vpn_service,
     get_participant_service
 )
 from app.models.user import User
+from app.utils.provisioning import provisioning_open
 from app.models.vpn import VPNCredential
 from app.models.event import Event
 from app.models.app_setting import AppSetting
 from app.models.audit_log import AuditLog
 from app.models.instance import Instance
-from app.services.vpn_service import VPNService
+from app.services.vpn_service import VPNService, VPNEventError
+from app.services.event_service import EventService
+from app.services.audit_service import AuditService
 from app.services.vpn_import_service import VPNImportService
-from app.services.vpn_delete_service import VPNDeleteService
+from app.services.vpn_delete_service import DeleteCountMismatch, VPNDeleteService
 from app.services.participant_service import ParticipantService
 from app.models.vpn_import_job import VPNImportJob
 from app.models.vpn_delete_job import VPNDeleteJob
@@ -48,6 +51,10 @@ from app.schemas.vpn import (
     VPNMyCredentialsResponse,
     VPNBulkDeleteRequest,
     VPNBulkDeleteResponse,
+    VPNDeleteAllRequest,
+    VPNDeleteByEventRequest,
+    VPNDeleteUnscopedRequest,
+    DELETE_ALL_CONFIRM_PHRASE,
     VPNDeleteJobResponse,
     VPNDeleteJobListResponse,
     VPNRequestBatchesResponse,
@@ -56,6 +63,8 @@ from app.schemas.vpn import (
     VPNBulkUpdateAssignmentTypeRequest,
     VPNBulkUpdateAssignmentTypeResponse,
     VPNInstancePoolStats,
+    VPNAttributeUnscopedRequest,
+    VPNAttributeUnscopedResponse,
 )
 from app.config import get_settings
 
@@ -65,6 +74,16 @@ router = APIRouter(prefix="/api/vpn", tags=["VPN Management"])
 
 # Rate limiting storage (in production, use Redis)
 _rate_limit_cache: dict = {}
+
+NO_ACTIVE_EVENT_POOL = "No active event; VPN pools are per event"
+
+
+async def _require_active_event(db: AsyncSession) -> Event:
+    """The active event, whose pool admin assignment draws from (#46); 409 if none."""
+    event = await EventService(db).get_active_event()
+    if event is None:
+        raise conflict(NO_ACTIVE_EVENT_POOL)
+    return event
 
 
 async def build_vpn_response(
@@ -121,6 +140,7 @@ async def build_vpn_response(
         file_hash=vpn.file_hash,
         request_batch_id=vpn.request_batch_id,
         is_available=vpn.is_available,
+        event_id=vpn.event_id,
         assigned_to_user_id=vpn.assigned_to_user_id,
         assigned_at=vpn.assigned_at,
         created_at=vpn.created_at,
@@ -203,12 +223,16 @@ async def list_vpn_credentials(
     sort_by: str = Query("id", description="Sort field"),
     sort_order: str = Query("asc", description="Sort order: asc or desc"),
     group_by: Optional[str] = Query(None, description="Group by column (disables pagination)"),
+    event_id: Optional[int] = Query(None, description="Only this event's pool"),
+    unscoped: bool = Query(False, description="Only credentials with no event (overrides event_id)"),
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     service: VPNService = Depends(get_vpn_service),
     db: AsyncSession = Depends(get_db)
 ):
     """List all VPN credentials (admin/sponsor only)."""
     credentials, total = await service.list_credentials(
+        event_id=event_id,
+        unscoped=unscoped,
         page=page,
         page_size=page_size,
         is_available=is_available,
@@ -246,12 +270,67 @@ async def list_vpn_credentials(
 
 @router.get("/stats", response_model=VPNStats)
 async def get_vpn_stats(
+    event_id: Optional[int] = Query(None, description="Only this event's pool (default: all)"),
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     service: VPNService = Depends(get_vpn_service)
 ):
-    """Get VPN statistics (admin/sponsor only)."""
-    stats = await service.get_statistics()
+    """Get VPN statistics (admin/sponsor only). ``unscoped_count`` is always global."""
+    stats = await service.get_statistics(event_id=event_id)
     return VPNStats(**stats)
+
+
+@router.post("/attribute-unscoped", response_model=VPNAttributeUnscopedResponse)
+async def attribute_unscoped_credentials(
+    data: VPNAttributeUnscopedRequest,
+    request: Request,
+    current_user: User = Depends(require_permission("vpn.manage_pool")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Attribute unscoped VPN credentials (no event) to an event (#46).
+
+    Unscoped rows were imported before pools were per event, and are never
+    assigned. With ``vpn_ids``, exactly those rows (all must be unscoped, else
+    409). Without them, ``expected_count`` must equal the current unscoped
+    count (409 otherwise), and every unscoped row is attributed. The event
+    must exist and not be archived (archived: delete the rows instead).
+    """
+    service = VPNService(db)
+    try:
+        ids = await service.attribute_unscoped(
+            data.event_id,
+            vpn_ids=data.vpn_ids,
+            expected_count=data.expected_count,
+        )
+    except VPNEventError as e:
+        await db.rollback()
+        if e.status_code == 404:
+            raise not_found("Event", data.event_id)
+        if e.status_code == 400:
+            raise bad_request(str(e))
+        raise conflict(str(e))
+
+    ip_address, user_agent = extract_client_metadata(request)
+    await AuditService(db).log(
+        action="VPN_ATTRIBUTE_UNSCOPED",
+        user_id=current_user.id,
+        resource_type="VPN",
+        details={
+            "event_id": data.event_id,
+            "count": len(ids),
+            "vpn_ids": ids[:100],
+        },
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    await db.commit()
+
+    return VPNAttributeUnscopedResponse(
+        success=True,
+        message=f"Attributed {len(ids)} VPN credential(s) to event {data.event_id}",
+        event_id=data.event_id,
+        attributed_count=len(ids),
+    )
 
 
 @router.post("/assign", response_model=VPNAssignResponse)
@@ -274,11 +353,16 @@ async def assign_vpn(
     from app.api.utils.clearance import ensure_cleared
     await ensure_cleared(vpn_service.session, participant)
 
+    # Pools are per event (#46): draw from the active event's pool.
+    # vpn_available stays unchecked for admins.
+    active_event = await _require_active_event(vpn_service.session)
+
     # Assign requested number of VPNs
     count, message, vpns = await vpn_service.request_vpns(
         user_id=data.participant_id,
         count=data.count,
-        username=participant.pandas_username
+        username=participant.pandas_username,
+        event_id=active_event.id,
     )
 
     return VPNAssignResponse(
@@ -296,10 +380,19 @@ async def bulk_assign_vpn(
     vpn_service: VPNService = Depends(get_vpn_service),
     participant_service: ParticipantService = Depends(get_participant_service)
 ):
-    """Bulk assign VPN to multiple participants (admin only)."""
+    """Bulk assign VPN to multiple participants (admin only).
+
+    Draws from the active event's pool (#46); 409 if there's no active event.
+    """
+    from app.services.minor_service import participant_is_cleared
+
     total_assigned = 0
     failed_ids = []
     errors = []
+
+    # Loaded once: the pool to draw from, and the event for the minor check
+    active_event = await _require_active_event(vpn_service.session)
+    active_event_id = active_event.id
 
     for participant_id in data.participant_ids:
         participant = await participant_service.get_participant(participant_id)
@@ -309,11 +402,8 @@ async def bulk_assign_vpn(
             continue
 
         # Skip (and report) participants under 18 without valid guardian consent
-        from app.services.event_service import EventService
-        from app.services.minor_service import participant_is_cleared
         if not await participant_is_cleared(
-            vpn_service.session, participant,
-            await EventService(vpn_service.session).get_current_event(),
+            vpn_service.session, participant, active_event,
         ):
             failed_ids.append(participant_id)
             errors.append(f"Participant {participant_id}: awaiting guardian consent")
@@ -322,7 +412,8 @@ async def bulk_assign_vpn(
         count, message, _ = await vpn_service.request_vpns(
             user_id=participant_id,
             count=data.count_per_participant,
-            username=participant.pandas_username
+            username=participant.pandas_username,
+            event_id=active_event_id,
         )
 
         if count > 0:
@@ -354,6 +445,7 @@ def _serialize_import_job(job: VPNImportJob) -> VPNImportJobResponse:
         file_size_bytes=job.file_size_bytes,
         assignment_type=job.assignment_type,
         endpoint_override=job.endpoint_override,
+        event_id=job.event_id,
         total_files=job.total_files,
         processed_files=job.processed_files,
         imported_count=job.imported_count,
@@ -373,6 +465,7 @@ async def import_vpn_configs(
     file: UploadFile = File(..., description="ZIP file containing WireGuard .conf files"),
     endpoint: Optional[str] = Query(None, description="Optional VPN server endpoint override (ip:port)"),
     assignment_type: str = Query("USER_REQUESTABLE", description="Assignment type: USER_REQUESTABLE | INSTANCE_AUTO_ASSIGN | RESERVED"),
+    event_id: Optional[int] = Query(None, description="Event whose pool these configs join (default: the active event)"),
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     db: AsyncSession = Depends(get_db),
 ):
@@ -392,6 +485,10 @@ async def import_vpn_configs(
     - USER_REQUESTABLE: VPNs available for participant self-service requests (default)
     - INSTANCE_AUTO_ASSIGN: VPNs automatically assigned to instances in events with vpn_available=true
     - RESERVED: VPNs held in reserve, not available for auto-assignment
+
+    Every imported credential joins one event's pool (#46): ``event_id``, or
+    the active event when omitted. Inactive events are allowed (the next
+    event is prepared while inactive); archived events are not.
     """
     valid_types = ["USER_REQUESTABLE", "INSTANCE_AUTO_ASSIGN", "RESERVED"]
     if assignment_type not in valid_types:
@@ -401,6 +498,19 @@ async def import_vpn_configs(
 
     if not file.filename or not file.filename.endswith(".zip"):
         raise bad_request("File must be a ZIP archive")
+
+    event_service = EventService(db)
+    if event_id is None:
+        target_event = await event_service.get_active_event()
+        if target_event is None:
+            raise bad_request("Choose the event these VPN configs are for")
+    else:
+        target_event = await event_service.get_event(event_id)
+        if target_event is None:
+            raise not_found("Event", event_id)
+        if target_event.is_archived:
+            raise bad_request("Can't import VPN configs into an archived event")
+    target_event_id = target_event.id
 
     content = await file.read()
 
@@ -418,6 +528,7 @@ async def import_vpn_configs(
             assignment_type=assignment_type,
             endpoint=endpoint,
             user_id=current_user.id,
+            event_id=target_event_id,
         )
     except RuntimeError as e:
         raise server_error(str(e))
@@ -620,8 +731,7 @@ async def request_vpn_credentials(
 
     # Check VPN availability
     # Sponsors can request VPN in test mode, everyone else needs vpn_available
-    is_sponsor = current_user.role == 'sponsor' or current_user.is_sponsor_role
-    vpn_allowed = active_event.vpn_available or (active_event.test_mode and is_sponsor)
+    vpn_allowed = provisioning_open(current_user, active_event)
 
     if not vpn_allowed:
         raise forbidden(f"VPN access for {active_event.name} is not yet available. Please check back closer to the event date.")
@@ -646,7 +756,8 @@ async def request_vpn_credentials(
     count, message, vpns = await service.request_vpns(
         user_id=current_user.id,
         count=data.count,
-        username=current_user.pandas_username
+        username=current_user.pandas_username,
+        event_id=active_event.id,
     )
 
     # Get total VPNs for user
@@ -891,8 +1002,11 @@ async def get_available_vpn_count(
     current_user: User = Depends(require_permission("vpn.view")),
     service: VPNService = Depends(get_vpn_service)
 ):
-    """Get count of available VPN credentials."""
-    count = await service.get_available_count()
+    """Get count of available VPN credentials in the active event's pool (0 if none)."""
+    active_event = await EventService(service.session).get_active_event()
+    if active_event is None:
+        return {"available_count": 0}
+    count = await service.get_available_count(event_id=active_event.id)
     return {"available_count": count}
 
 
@@ -903,10 +1017,14 @@ def _serialize_delete_job(job: VPNDeleteJob) -> VPNDeleteJobResponse:
         items = job.errors.get("items")
         if isinstance(items, list):
             error_items = [str(x) for x in items]
+    event_id = None
+    if isinstance(job.target_ids, dict) and job.target_ids.get("event_id") is not None:
+        event_id = int(job.target_ids["event_id"])
     return VPNDeleteJobResponse(
         id=job.id,
         status=job.status,
         mode=job.mode,
+        event_id=event_id,
         total_credentials=job.total_credentials,
         processed_credentials=job.processed_credentials,
         deleted_count=job.deleted_count,
@@ -952,24 +1070,108 @@ async def bulk_delete_vpn_credentials(
     )
 
 
+async def _audit_delete_job(db, request: Request, user: User, job: VPNDeleteJob, **details) -> None:
+    ip_address, user_agent = extract_client_metadata(request)
+    await AuditService(db).log(
+        action="VPN_DELETE_QUEUED",
+        user_id=user.id,
+        resource_type="VPN",
+        details={"job_id": job.id, "mode": job.mode,
+                 "count": job.total_credentials, **details},
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
 @router.post("/delete-all", response_model=VPNBulkDeleteResponse)
 async def delete_all_vpn_credentials(
+    data: VPNDeleteAllRequest,
+    request: Request,
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Queue a delete of every VPN credential (admin only).
+    Queue a delete of every VPN credential, in every event (admin only).
 
-    The deletion runs asynchronously in a background task. Progress can be
-    polled via ``GET /api/vpn/delete-jobs/{job_id}``. Requires admin role.
+    The body must carry ``{"confirm": "DELETE ALL VPN CREDENTIALS"}`` (400
+    otherwise): this also wipes the next event's pool. Prefer archiving the
+    event, or delete-by-event. Progress: ``GET /api/vpn/delete-jobs/{job_id}``.
     """
+    if data.confirm != DELETE_ALL_CONFIRM_PHRASE:
+        raise bad_request(f'Type "{DELETE_ALL_CONFIRM_PHRASE}" to confirm')
     delete_service = VPNDeleteService(db)
     job = await delete_service.queue_delete_all(user_id=current_user.id)
+    await _audit_delete_job(db, request, current_user, job)
     await db.commit()
 
     return VPNBulkDeleteResponse(
         success=True,
         message=f"Delete-all queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
+        job_id=job.id,
+        status=job.status,
+    )
+
+
+@router.post("/delete-by-event", response_model=VPNBulkDeleteResponse)
+async def delete_vpn_credentials_by_event(
+    data: VPNDeleteByEventRequest,
+    request: Request,
+    current_user: User = Depends(require_permission("vpn.manage_pool")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Queue a delete of one event's whole VPN pool (#46).
+
+    ``expected_count`` must equal the pool size now (409 otherwise), so
+    nobody deletes rows they didn't see. Archiving the event does this too;
+    this is for a pool imported into the wrong event, or a cancelled event.
+    """
+    event = (await db.execute(select(Event).where(Event.id == data.event_id))).scalar_one_or_none()
+    if event is None:
+        raise not_found("Event", data.event_id)
+    delete_service = VPNDeleteService(db)
+    try:
+        job = await delete_service.queue_delete_by_event(
+            data.event_id, data.expected_count, user_id=current_user.id
+        )
+    except DeleteCountMismatch as e:
+        raise conflict(str(e))
+    await _audit_delete_job(db, request, current_user, job, event_id=data.event_id)
+    await db.commit()
+
+    return VPNBulkDeleteResponse(
+        success=True,
+        message=f"Delete of event {data.event_id}'s VPN pool queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
+        job_id=job.id,
+        status=job.status,
+    )
+
+
+@router.post("/delete-unscoped", response_model=VPNBulkDeleteResponse)
+async def delete_unscoped_vpn_credentials(
+    data: VPNDeleteUnscopedRequest,
+    request: Request,
+    current_user: User = Depends(require_permission("vpn.manage_pool")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Queue a delete of every unscoped VPN credential (no event; imported
+    before pools were per event). ``expected_count`` must equal the unscoped
+    count now (409 otherwise).
+    """
+    delete_service = VPNDeleteService(db)
+    try:
+        job = await delete_service.queue_delete_unscoped(
+            data.expected_count, user_id=current_user.id
+        )
+    except DeleteCountMismatch as e:
+        raise conflict(str(e))
+    await _audit_delete_job(db, request, current_user, job)
+    await db.commit()
+
+    return VPNBulkDeleteResponse(
+        success=True,
+        message=f"Delete of unscoped VPN credentials queued. Poll /api/vpn/delete-jobs/{job.id} for status.",
         job_id=job.id,
         status=job.status,
     )
@@ -1160,6 +1362,7 @@ async def bulk_update_vpn_assignment_type(
 
 @router.get("/stats/instance-pool", response_model=VPNInstancePoolStats)
 async def get_instance_pool_stats(
+    event_id: Optional[int] = Query(None, description="Only this event's pool (default: all)"),
     current_user: User = Depends(require_permission("vpn.manage_pool")),
     service: VPNService = Depends(get_vpn_service)
 ):
@@ -1169,10 +1372,11 @@ async def get_instance_pool_stats(
     Returns counts of total, available, and assigned INSTANCE_AUTO_ASSIGN VPNs.
     Useful for monitoring VPN pool capacity before creating events.
     """
-    stats = await service.get_instance_pool_stats()
+    stats = await service.get_instance_pool_stats(event_id=event_id)
 
     return VPNInstancePoolStats(
         total=stats["total"],
         available=stats["available"],
-        assigned=stats["assigned"]
+        assigned=stats["assigned"],
+        unscoped_count=stats["unscoped_count"],
     )

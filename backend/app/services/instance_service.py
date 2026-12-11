@@ -4,7 +4,7 @@ import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import Optional
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -13,6 +13,8 @@ from app.models.instance import Instance
 from app.models.user import User
 from app.models.vpn import VPNCredential
 from app.services.cloud_provider_factory import CloudProviderFactory
+from app.services.redirector_service import isolate_redirector_for_instance
+from app.utils.ssh_keys import public_key_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,10 @@ class InstanceDeletionError(Exception):
     instance that was already gone (e.g. torn down by hand) is not an error:
     providers report a 404 as a successful delete.
     """
+
+
+class ProvisioningRefused(Exception):
+    """A template or provider cap refused the create (routes answer 409 with the reason)."""
 
 
 class InstanceService:
@@ -50,13 +56,16 @@ class InstanceService:
         created_by_user_id: int | None = None,
         user_data: str | None = None,
         ssh_public_key: str | None = None,
+        test_mode_rehearsal: bool = False,
+        template_ssh_public_key: str | None = None,
     ) -> Instance:
         """Create instance on any cloud provider and track in DB.
 
         This method handles:
         - Provider selection via factory
         - Cloud-init template rendering
-        - VPN assignment (if event has vpn_available=True)
+        - VPN assignment (if event has vpn_available=True, or the event is in
+          test mode and this is a sponsor rehearsal: test_mode_rehearsal=True)
         - License token generation
         - SSH key injection
         - Instance creation on provider
@@ -77,6 +86,10 @@ class InstanceService:
             created_by_user_id: User ID who created instance
             user_data: Raw cloud-init user data (overrides template)
             ssh_public_key: Individual SSH public key
+            test_mode_rehearsal: A sponsor is provisioning before vpn_available
+                while the event is in test mode; assign a VPN anyway
+            template_ssh_public_key: The instance template's own key (#147).
+                Replaces the event key on the instance when set.
 
         Returns:
             Created Instance object
@@ -109,14 +122,19 @@ class InstanceService:
                     "DigitalOcean requires size, image, and region"
                 )
 
-        # Render cloud-init template if provided
+        # Render cloud-init template if provided. The infrastructure key is the
+        # template's own key if it has one, else the event key (#147); its
+        # fingerprint is saved so the portal later knows which private key
+        # opens this instance.
+        infra_public_key = None
         if template_id and not user_data:
+            infra_public_key = template_ssh_public_key or await self._event_public_key(event_id)
             user_data = await self._render_cloud_init_template(
                 template_id=template_id,
                 name=name,
                 license_product_id=license_product_id,
-                event_id=event_id,
                 ssh_public_key=ssh_public_key,
+                infra_public_key=infra_public_key,
             )
 
         # VPN assignment (event-based)
@@ -131,6 +149,7 @@ class InstanceService:
                 name=name,
                 template_id=template_id,
                 user_data=user_data,
+                test_mode_rehearsal=test_mode_rehearsal,
             )
 
             if vpn_data:
@@ -140,6 +159,77 @@ class InstanceService:
                 assigned_vpn_id = vpn_data["vpn_id"]
                 user_data = vpn_data["user_data"]  # Re-rendered with VPN vars
 
+        # From here to the instance commit, a failure releases the reserved
+        # VPN back to the event's pool (#46): with no saved instance (or an
+        # ERROR instance without a config token) nobody can fetch the config.
+        try:
+            instance = await self._create_and_save(
+                provider_service=provider_service,
+                name=name,
+                provider=provider,
+                size=size,
+                image=image,
+                region=region,
+                network=network,
+                key_name=key_name,
+                user_data=user_data,
+                template_id=template_id,
+                license_product_id=license_product_id,
+                event_id=event_id,
+                assigned_to_user_id=assigned_to_user_id,
+                created_by_user_id=created_by_user_id,
+                assigned_vpn_id=assigned_vpn_id,
+                vpn_ip=vpn_ip,
+                vpn_token_hash=vpn_token_hash,
+                vpn_token_expires_at=vpn_token_expires_at,
+                ssh_key_fingerprint=public_key_fingerprint(infra_public_key),
+            )
+        except Exception:
+            if assigned_vpn_id is not None:
+                from app.services.vpn_service import VPNService
+                await VPNService(self.session).release_instance_reservation(assigned_vpn_id)
+            raise
+
+        logger.info(
+            "Created instance %s on %s (provider_id=%s, db_id=%d)",
+            name,
+            provider,
+            instance.provider_instance_id,
+            instance.id
+        )
+
+        return instance
+
+    async def _create_and_save(
+        self,
+        *,
+        provider_service,
+        name: str,
+        provider: str,
+        size: str | None,
+        image: str | None,
+        region: str | None,
+        network: str | None,
+        key_name: str | None,
+        user_data: str | None,
+        template_id: int | None,
+        license_product_id: int | None,
+        event_id: int | None,
+        assigned_to_user_id: int | None,
+        created_by_user_id: int | None,
+        assigned_vpn_id: int | None,
+        vpn_ip: str | None,
+        vpn_token_hash: str | None,
+        vpn_token_expires_at: datetime | None,
+        ssh_key_fingerprint: str | None = None,
+    ) -> Instance:
+        """Create the VM on the provider and save the Instance row.
+
+        A reserved VPN (``assigned_vpn_id``) is linked to the instance in the
+        same commit as the insert. If the provider returns no VM, the ERROR
+        row is saved without VPN fields and the VPN goes back to the pool in
+        that same commit.
+        """
         # Generate agent token and inject into cloud-init
         raw_agent_token = secrets.token_urlsafe(48)
         agent_token_hash = hashlib.sha256(
@@ -167,6 +257,26 @@ class InstanceService:
             key_name=key_name,
             user_data=user_data,
         )
+
+        if not instance_data and assigned_vpn_id is not None:
+            # No VM: don't link (and waste) the VPN; release it with the
+            # ERROR row's commit below.
+            await self.session.execute(
+                update(VPNCredential)
+                .where(
+                    VPNCredential.id == assigned_vpn_id,
+                    VPNCredential.assigned_to_instance_id.is_(None),
+                    VPNCredential.assigned_to_user_id.is_(None),
+                )
+                .values(is_available=True, assigned_instance_at=None)
+                .execution_options(synchronize_session=False)
+            )
+            logger.warning(
+                "Provider returned no VM for %s; releasing reserved VPN %d",
+                name, assigned_vpn_id,
+            )
+            assigned_vpn_id = None
+            vpn_ip = vpn_token_hash = vpn_token_expires_at = None
 
         # Extract IP address and status
         ip_address = None
@@ -196,6 +306,7 @@ class InstanceService:
         instance = Instance(
             name=name,
             provider=provider,
+            ssh_key_fingerprint=ssh_key_fingerprint,
             provider_instance_id=provider_instance_id,
             status=status,
             ip_address=ip_address,
@@ -223,20 +334,25 @@ class InstanceService:
             agent_token_hash=agent_token_hash,
         )
         self.session.add(instance)
+
+        # Link the reserved VPN in the same commit as the insert, so a crash
+        # can't leave a reserved, unlinked row.
+        if assigned_vpn_id is not None:
+            await self.session.flush()
+            await self.session.execute(
+                update(VPNCredential)
+                .where(VPNCredential.id == assigned_vpn_id)
+                .values(
+                    assigned_to_instance_id=instance.id,
+                    assigned_instance_at=datetime.now(timezone.utc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+
         await self.session.commit()
         await self.session.refresh(instance)
-
-        # Update VPN assignment with actual instance_id
-        if assigned_vpn_id:
-            await self._update_vpn_instance_assignment(assigned_vpn_id, instance.id)
-
-        logger.info(
-            "Created instance %s on %s (provider_id=%s, db_id=%d)",
-            name,
-            provider,
-            provider_instance_id,
-            instance.id
-        )
+        if assigned_vpn_id is not None:
+            logger.info("Linked VPN %d to instance %d", assigned_vpn_id, instance.id)
 
         return instance
 
@@ -245,8 +361,8 @@ class InstanceService:
         template_id: int,
         name: str,
         license_product_id: int | None,
-        event_id: int | None,
         ssh_public_key: str | None,
+        infra_public_key: str | None = None,
     ) -> str:
         """Render cloud-init template with variables.
 
@@ -254,7 +370,6 @@ class InstanceService:
         """
         from app.services.cloud_init_service import CloudInitService
         from app.services.license_service import LicenseService
-        from app.models.event import Event
 
         cloud_init_svc = CloudInitService(self.session)
         template = await cloud_init_svc.get_template(template_id)
@@ -298,23 +413,17 @@ class InstanceService:
         if self.settings.VPN_ALLOWED_IPS:
             variables["vpn_allowed_ips"] = self.settings.VPN_ALLOWED_IPS
 
-        # Collect all available SSH keys (both individual and event keys)
+        # SSH keys: the requester's own key (admin raw create only) plus the
+        # infrastructure key (template key, else event key; see caller).
         ssh_keys = []
 
         if ssh_public_key:
             ssh_keys.append(ssh_public_key)
             logger.info("Using individual SSH key for instance %s", name)
 
-        if event_id:
-            result = await self.session.execute(
-                select(Event).where(Event.id == event_id)
-            )
-            event = result.scalar_one_or_none()
-            if event:
-                if event.is_active and event.ssh_public_key:
-                    if event.ssh_public_key not in ssh_keys:
-                        ssh_keys.append(event.ssh_public_key)
-                        logger.info("Added event %d SSH key to instance %s", event_id, name)
+        if infra_public_key and infra_public_key not in ssh_keys:
+            ssh_keys.append(infra_public_key)
+            logger.info("Added infrastructure SSH key to instance %s", name)
 
         # Format SSH keys for cloud-init template
         if ssh_keys:
@@ -339,14 +448,27 @@ class InstanceService:
 
         return user_data
 
+    async def _event_public_key(self, event_id: int | None) -> str | None:
+        """The event's public key, if the event is active and has one."""
+        from app.models.event import Event
+        if not event_id:
+            return None
+        event = await self.session.get(Event, event_id)
+        if event and event.is_active and event.ssh_public_key:
+            return event.ssh_public_key
+        return None
+
     async def _assign_vpn_if_enabled(
         self,
         event_id: int,
         name: str,
         template_id: int | None,
         user_data: str | None,
+        test_mode_rehearsal: bool = False,
     ) -> Optional[dict]:
-        """Assign VPN to instance if event has VPN enabled.
+        """Assign VPN to instance if event has VPN enabled, or for a test-mode
+        sponsor rehearsal. test_mode is re-checked here so a stale flag can't
+        assign VPNs after test mode ends.
 
         Returns dict with VPN data or None if VPN not assigned.
         """
@@ -359,15 +481,18 @@ class InstanceService:
         )
         event = event_result.scalar_one_or_none()
 
-        if not event or not event.vpn_available:
+        if not event or not (event.vpn_available or (test_mode_rehearsal and event.test_mode)):
             return None
 
         logger.info("Event %d has VPN enabled, assigning VPN to instance %s", event_id, name)
 
         vpn_svc = VPNService(self.session)
 
-        # Temporarily assign VPN with placeholder instance_id
-        success, message, vpn = await vpn_svc.assign_vpn_to_instance(instance_id=0)
+        # Reserve a VPN from this event's pool (#46), placeholder instance_id;
+        # create_and_track_instance links it in the instance's commit.
+        success, message, vpn = await vpn_svc.assign_vpn_to_instance(
+            instance_id=0, event_id=event_id
+        )
 
         if not success or not vpn:
             logger.warning("Failed to assign VPN to instance %s: %s", name, message)
@@ -405,22 +530,6 @@ class InstanceService:
             "user_data": user_data,
         }
 
-    async def _update_vpn_instance_assignment(
-        self,
-        vpn_id: int,
-        instance_id: int
-    ) -> None:
-        """Update VPN record with actual instance_id after instance creation."""
-        vpn_result = await self.session.execute(
-            select(VPNCredential).where(VPNCredential.id == vpn_id)
-        )
-        vpn = vpn_result.scalar_one_or_none()
-        if vpn:
-            vpn.assigned_to_instance_id = instance_id
-            vpn.assigned_instance_at = datetime.now(timezone.utc)
-            await self.session.commit()
-            logger.info("Updated VPN %d with instance ID %d", vpn_id, instance_id)
-
     async def create_from_template(
         self,
         template_id: int,
@@ -430,6 +539,7 @@ class InstanceService:
         visibility: str = "private",
         notes: Optional[str] = None,
         ssh_public_key: Optional[str] = None,
+        test_mode_rehearsal: bool = False,
     ) -> Instance:
         """Create instance from a template.
 
@@ -477,6 +587,8 @@ class InstanceService:
             assigned_to_user_id=assigned_to_user_id,
             created_by_user_id=created_by_user_id,
             ssh_public_key=ssh_public_key,
+            test_mode_rehearsal=test_mode_rehearsal,
+            template_ssh_public_key=template.ssh_public_key,
         )
 
         # Update instance with template reference and participant fields
@@ -493,6 +605,46 @@ class InstanceService:
         )
 
         return instance
+
+    async def provision_from_template(
+        self,
+        template_id: int,
+        name: str,
+        assigned_to_user_id: int,
+        created_by_user_id: int,
+        visibility: str = "private",
+        notes: Optional[str] = None,
+        test_mode_rehearsal: bool = False,
+    ) -> Instance:
+        """Check the template and provider caps, then create, under a per-template lock.
+
+        Every self-service template path (participant instances, redirectors) goes
+        through here, so the per-template cap can't be raced: the count and the
+        create run under a Postgres advisory lock keyed by template id. The
+        provider cap is checked too, but best-effort across templates (a
+        provider-wide lock would serialise every provision on that provider).
+
+        Raises:
+            ProvisioningRefused: a cap (or template/event state) refuses the create
+            ProvisioningBusy: the template lock wasn't free in time
+            ValueError: bad template or visibility (from create_from_template)
+        """
+        from app.services.instance_template_service import InstanceTemplateService
+        from app.utils.provisioning import TEMPLATE_LOCK_NS, provision_lock
+
+        async with provision_lock(self.session, TEMPLATE_LOCK_NS, template_id):
+            ok, reason = await InstanceTemplateService(self.session).check_can_provision(template_id)
+            if not ok:
+                raise ProvisioningRefused(reason)
+            return await self.create_from_template(
+                template_id=template_id,
+                name=name,
+                assigned_to_user_id=assigned_to_user_id,
+                created_by_user_id=created_by_user_id,
+                visibility=visibility,
+                notes=notes,
+                test_mode_rehearsal=test_mode_rehearsal,
+            )
 
     _SORTABLE_INSTANCE_COLUMNS = {
         "id", "name", "status", "ip_address", "vpn_ip", "visibility",
@@ -686,12 +838,15 @@ class InstanceService:
                     instance.name, instance.id, reason
                 )
 
-        # Soft-delete in database
+        # Soft-delete in database, isolating any redirector built on it in the same commit
         instance.status = "DELETED"
         instance.deleted_at = datetime.now(timezone.utc)
+        redirector = await isolate_redirector_for_instance(self.session, instance.id)
         await self.session.commit()
 
         logger.info("Instance soft-deleted in DB: %s (id=%d)", instance.name, instance.id)
+        if redirector is not None:
+            logger.info("Redirector %s isolated: its instance %d was deleted", redirector.id, instance.id)
         return True
 
     async def bulk_delete_instances(self, instance_ids: list[int], on_progress=None) -> tuple[int, list[str]]:

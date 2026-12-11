@@ -216,6 +216,19 @@ jobs:
             -e DATABASE_URL=postgresql://u:p@localhost/db -e SECRET_KEY=x \
             cyberx-portal:ci -c "import app.main; print('app imports OK')"
 
+      # Instance cloud-init downloads these from /api/agent/install/*. They live
+      # outside backend/, so check the image has them where the route looks.
+      - name: Agent install files inside the image
+        run: |
+          docker run --rm --entrypoint python \
+            -e DATABASE_URL=postgresql://u:p@localhost/db -e SECRET_KEY=x \
+            cyberx-portal:ci -c "
+          from app.api.routes.agent import _AGENT_DIR
+          names = ('cyberx-agent.py', 'cyberx-agent.service', 'requirements.txt')
+          missing = [n for n in names if not (_AGENT_DIR / n).is_file()]
+          assert not missing, f'missing in {_AGENT_DIR}: {missing}'
+          print('agent install files OK in', _AGENT_DIR)"
+
   documentation:
     name: Documentation Check
     runs-on: ubuntu-latest

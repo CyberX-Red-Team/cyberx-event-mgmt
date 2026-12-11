@@ -3,6 +3,11 @@
 Manages an encrypted queue of credential changes that need to be pushed
 to Keycloak when it becomes available. Supports create, update, and delete
 operations with retry logic.
+
+Account state (enabled/disabled) is queued as ENABLE_USER / DISABLE_USER rows.
+These rows don't carry the state themselves: processing applies the user's
+*current* desired state (``desired_keycloak_enabled``), so their order doesn't
+matter and at most one pending state row per user is kept.
 """
 import logging
 from datetime import datetime, timezone
@@ -13,11 +18,73 @@ from sqlalchemy import select, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.models.event import Event
 from app.models.password_sync_queue import PasswordSyncQueue, SyncOperation
 from app.models.user import User
 from app.utils.encryption import encrypt_field, decrypt_field
 
 logger = logging.getLogger(__name__)
+
+# Pending rows of one family supersede each other; rows of different families
+# never do (a state change must not overwrite a pending password, and v.v.).
+_SYNC_FAMILIES = (
+    frozenset({SyncOperation.CREATE_USER.value, SyncOperation.UPDATE_PASSWORD.value}),  # credentials
+    frozenset({SyncOperation.ENABLE_USER.value, SyncOperation.DISABLE_USER.value}),     # state
+    frozenset({SyncOperation.DELETE_USER.value}),
+)
+STATE_OPERATIONS = (SyncOperation.ENABLE_USER.value, SyncOperation.DISABLE_USER.value)
+
+
+def _http_client(**kwargs) -> httpx.AsyncClient:
+    """Every Keycloak HTTP call goes through here (tests swap in a MockTransport)."""
+    return httpx.AsyncClient(**kwargs)
+
+
+async def keycloak_event(db: AsyncSession) -> Optional[Event]:
+    """Event the connected Keycloak belongs to: the active event, else the latest
+    non-archived one (its Keycloak may still be up for a few days after the event)."""
+    event = (await db.execute(
+        select(Event).where(Event.is_active.is_(True))
+        .order_by(Event.year.desc(), Event.id.desc()).limit(1)
+    )).scalar_one_or_none()
+    if event is not None:
+        return event
+    return (await db.execute(
+        select(Event).where(Event.is_archived.isnot(True))
+        .order_by(Event.year.desc(), Event.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+async def desired_keycloak_enabled(
+    db: AsyncSession, user: Optional[User], event: Optional[Event] = None
+) -> bool:
+    """Should this user's Keycloak account be enabled? Active, and cleared for the
+    event (adults always; minors need an activated, unsuspended participation and
+    valid guardian consent)."""
+    if user is None or not user.is_active:
+        return False
+    event = event or await keycloak_event(db)
+    from app.services.minor_service import participant_is_cleared  # lazy: avoids an import cycle
+    return await participant_is_cleared(db, user, event)
+
+
+async def queue_keycloak_state_sync(
+    db: AsyncSession, user: User, event: Optional[Event] = None
+) -> None:
+    """Queue ENABLE_USER/DISABLE_USER for the user's current desired state.
+
+    Only when Keycloak sync is configured (PASSWORD_SYNC_ENABLED and KEYCLOAK_URL,
+    the cron job's gate), and only for users with a Keycloak username. Doesn't commit.
+    """
+    settings = get_settings()
+    if not (settings.PASSWORD_SYNC_ENABLED and settings.KEYCLOAK_URL):
+        return
+    if not user.pandas_username:  # no Keycloak account was ever made
+        return
+    await db.flush()  # prod sessions don't autoflush; the rule reads participations
+    enabled = await desired_keycloak_enabled(db, user, event)
+    op = SyncOperation.ENABLE_USER if enabled else SyncOperation.DISABLE_USER
+    await KeycloakSyncService(db).queue_user_sync(user.id, user.pandas_username, None, op)
 
 
 class KeycloakSyncService:
@@ -40,21 +107,26 @@ class KeycloakSyncService:
         For CREATE_USER and UPDATE_PASSWORD, the password is encrypted
         before storage. For DELETE_USER, password is not needed.
 
-        If an unsynced entry already exists for this user, it is updated
-        (upsert) to avoid duplicate queue entries.
+        If unsynced entries of the same family (credentials, state, delete)
+        already exist for this user, the newest is updated (upsert) and any
+        older ones are removed. Rows of other families are left alone.
         """
         encrypted_password = None
         if password and operation != SyncOperation.DELETE_USER:
             encrypted_password = encrypt_field(password)
 
-        # Check for existing unsynced entry for this user
-        result = await self.session.execute(
+        # Existing unsynced entries of the same family for this user
+        family = next(f for f in _SYNC_FAMILIES if operation.value in f)
+        rows = (await self.session.execute(
             select(PasswordSyncQueue).where(
                 PasswordSyncQueue.user_id == user_id,
-                PasswordSyncQueue.synced == False
-            )
-        )
-        existing = result.scalar_one_or_none()
+                PasswordSyncQueue.synced == False,  # noqa: E712
+                PasswordSyncQueue.operation.in_(family),
+            ).order_by(PasswordSyncQueue.id)
+        )).scalars().all()
+        existing = rows[-1] if rows else None
+        for extra in rows[:-1]:
+            await self.session.delete(extra)  # superseded by the newest row of the family
 
         if existing:
             existing.username = username
@@ -193,10 +265,14 @@ class KeycloakSyncService:
             return await self._update_keycloak_password(entry, admin_token)
         elif entry.operation == SyncOperation.DELETE_USER.value:
             return await self._delete_keycloak_user(entry, admin_token)
-        elif entry.operation in (SyncOperation.DISABLE_USER.value, SyncOperation.ENABLE_USER.value):
-            return await self._set_keycloak_enabled(
-                entry, admin_token, entry.operation == SyncOperation.ENABLE_USER.value
-            )
+        elif entry.operation in STATE_OPERATIONS:
+            # Apply the user's current state, not the one at queue time.
+            user = await self._get_user_profile(entry.user_id) if entry.user_id else None
+            enabled = await desired_keycloak_enabled(self.session, user)
+            entry.operation = (
+                SyncOperation.ENABLE_USER if enabled else SyncOperation.DISABLE_USER
+            ).value  # record what was applied
+            return await self._set_keycloak_enabled(entry, admin_token, enabled)
         else:
             logger.error(f"Unknown sync operation: {entry.operation}")
             return False
@@ -214,14 +290,16 @@ class KeycloakSyncService:
         admin_token: str,
         kc_user_id: str,
         user: User,
-        username: str
+        username: str,
+        enabled: bool,
     ) -> None:
-        """Update a Keycloak user's profile fields (email, name)."""
+        """Update a Keycloak user's profile fields (email, name) and enabled state."""
         profile_payload = {
             "firstName": user.first_name or "",
             "lastName": user.last_name or "",
             "email": f"{username}@pandas.red",
             "emailVerified": True,
+            "enabled": enabled,
         }
         resp = await client.put(
             f"{self.settings.KEYCLOAK_URL}/admin/realms/"
@@ -243,8 +321,10 @@ class KeycloakSyncService:
 
         # Look up local user for profile fields
         local_user = await self._get_user_profile(entry.user_id)
+        # Created (or updated) in the right state: inactive users and uncleared minors disabled.
+        enabled = local_user is not None and await desired_keycloak_enabled(self.session, local_user)
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with _http_client(timeout=10.0) as client:
             # Check if user already exists
             existing_id = await self._find_keycloak_user(client, admin_token, entry.username)
 
@@ -252,7 +332,7 @@ class KeycloakSyncService:
                 # User exists — update profile and password
                 if local_user:
                     await self._update_keycloak_profile(
-                        client, admin_token, existing_id, local_user, entry.username
+                        client, admin_token, existing_id, local_user, entry.username, enabled
                     )
                 await self._assign_user_groups(client, admin_token, existing_id)
                 if password:
@@ -264,7 +344,7 @@ class KeycloakSyncService:
             # Create new user
             user_payload = {
                 "username": entry.username,
-                "enabled": True,
+                "enabled": enabled,
                 "email": f"{entry.username}@pandas.red",
                 "emailVerified": True,
                 "firstName": (local_user.first_name or "") if local_user else "",
@@ -300,7 +380,7 @@ class KeycloakSyncService:
                 if kc_user_id:
                     if local_user:
                         await self._update_keycloak_profile(
-                            client, admin_token, kc_user_id, local_user, entry.username
+                            client, admin_token, kc_user_id, local_user, entry.username, enabled
                         )
                     await self._assign_user_groups(client, admin_token, kc_user_id)
                     if password:
@@ -324,7 +404,7 @@ class KeycloakSyncService:
             logger.error(f"No password to sync for user {entry.username}")
             return False
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with _http_client(timeout=10.0) as client:
             kc_user_id = await self._find_keycloak_user(client, admin_token, entry.username)
 
             if not kc_user_id:
@@ -343,7 +423,7 @@ class KeycloakSyncService:
         self, entry: PasswordSyncQueue, admin_token: str
     ) -> bool:
         """Delete a user from Keycloak."""
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with _http_client(timeout=10.0) as client:
             kc_user_id = await self._find_keycloak_user(client, admin_token, entry.username)
 
             if not kc_user_id:
@@ -370,7 +450,7 @@ class KeycloakSyncService:
         self, entry: PasswordSyncQueue, admin_token: str, enabled: bool
     ) -> bool:
         """Enable or disable a Keycloak user (account kept, sign-in blocked when disabled)."""
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with _http_client(timeout=10.0) as client:
             kc_user_id = await self._find_keycloak_user(client, admin_token, entry.username)
             if not kc_user_id:
                 logger.info(f"User {entry.username} not found in Keycloak, nothing to "
@@ -487,7 +567,7 @@ class KeycloakSyncService:
 
     async def _get_admin_token(self) -> str:
         """Get Keycloak admin access token via client credentials grant."""
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with _http_client(timeout=10.0) as client:
             response = await client.post(
                 f"{self.settings.KEYCLOAK_URL}/realms/"
                 f"{self.settings.KEYCLOAK_REALM}/protocol/openid-connect/token",
@@ -562,7 +642,7 @@ class KeycloakSyncService:
         headers = {"Authorization": f"Bearer {admin_token}"}
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with _http_client(timeout=10.0) as client:
                 # List existing webhooks
                 resp = await client.get(webhooks_url, headers=headers)
 
@@ -636,7 +716,7 @@ class KeycloakSyncService:
             return False
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with _http_client(timeout=5.0) as client:
                 response = await client.get(
                     f"{self.settings.KEYCLOAK_URL}/realms/"
                     f"{self.settings.KEYCLOAK_REALM}"

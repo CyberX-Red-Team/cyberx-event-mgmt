@@ -47,6 +47,13 @@
                         <div class="form-text">0 = unlimited</div>
                     </div>
                 </div>
+                <div class="row">
+                    <div class="col-md-6 mb-3">
+                        <label class="form-label">Max Redirectors per User</label>
+                        <input type="number" class="form-control" id="redirectorMaxPerUser" min="0" value="0">
+                        <div class="form-text">Live redirector instances each sponsor or participant may create. Admins are exempt. 0 = unlimited</div>
+                    </div>
+                </div>
 
                 <div class="d-flex justify-content-end">
                     <button type="button" class="btn btn-primary" onclick="saveProviderLimits()">
@@ -189,23 +196,8 @@
 </div>
 
 <script>
-// CSRF token helper
-function getCSRFToken() {
-    return document.cookie.split('; ')
-        .find(row => row.startsWith('csrf_token='))
-        ?.split('=')[1] || '';
-}
-
-// Fetch wrapper with CSRF
-async function csrfFetch(url, options = {}) {
-    return fetch(url, {
-        ...options,
-        headers: {
-            ...options.headers,
-            'X-CSRF-Token': getCSRFToken()
-        }
-    });
-}
+// getCSRFToken / csrfFetch come from /static/js/csrf.js (layouts/base.html), which
+// retries once when the CSRF cookie was missing or replaced (#32).
 
 // Load provider limits
 async function loadProviderLimits() {
@@ -215,6 +207,7 @@ async function loadProviderLimits() {
             const data = await response.json();
             document.getElementById('openstackLimit').value = data.openstack;
             document.getElementById('digitaloceanLimit').value = data.digitalocean;
+            document.getElementById('redirectorMaxPerUser').value = data.redirector_max_per_user ?? 0;
         }
     } catch (error) {
         console.error('Failed to load provider limits:', error);
@@ -225,6 +218,7 @@ async function loadProviderLimits() {
 async function saveProviderLimits() {
     const openstackLimit = parseInt(document.getElementById('openstackLimit').value);
     const digitaloceanLimit = parseInt(document.getElementById('digitaloceanLimit').value);
+    const redirectorMaxPerUser = parseInt(document.getElementById('redirectorMaxPerUser').value);
 
     try {
         const response = await csrfFetch('/api/admin/settings/provider-limits', {
@@ -232,7 +226,8 @@ async function saveProviderLimits() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 openstack: openstackLimit,
-                digitalocean: digitaloceanLimit
+                digitalocean: digitaloceanLimit,
+                redirector_max_per_user: Number.isNaN(redirectorMaxPerUser) ? 0 : redirectorMaxPerUser
             })
         });
 
@@ -319,7 +314,7 @@ const AVAILABLE_SCOPES = [
     { value: 'bot.update', label: 'Bot: Update Participant Data' },
     { value: 'bot.admin_link', label: 'Bot: Admin Link Discord (bypass invite code)' },
     { value: 'bot.manage_invites', label: 'Bot: Manage Discord Invites (revoke unused on archive)' },
-    { value: 'bot.manage_roles', label: 'Bot: Manage Verified Role (reconcile against active-event roster)' },
+    { value: 'bot.manage_roles', label: 'Bot: Manage Roles (verified roster and Discord role labels)' },
     { value: 'email_templates.write', label: 'CI: Sync email templates (event-email-templates repo)' },
 ];
 

@@ -93,14 +93,29 @@ For instances provisioned through the platform's cloud infrastructure (OpenStack
 
 **Flow:**
 1. Operator selects an existing ACTIVE instance from a redirector template, or provisions a new one
-2. The instance already has the infrastructure key injected via cloud-init
+2. The instance already has the infrastructure key injected via cloud-init: the template's own key if it has one, otherwise the event key (see [Which SSH key the portal uses](#which-ssh-key-the-portal-uses))
 3. Platform auto-populates name, IP, SSH username from the instance and template
 4. Redirector is registered and ready immediately
 
 **Requirements:**
 - An instance template marked as a redirector template (`is_redirector=True` or using "Redirector Init" cloud-init)
-- An active event with an SSH key pair generated
+- An SSH key pair on the template, or on the active event
 - The cloud-init template must install nginx with stream module
+
+**Who can provision a new instance, and when** (`POST /api/redirectors/provision-and-register`).
+Every provisioned instance is a paid VM, so the request is checked in this order before any provider call:
+
+1. **Minor clearance.** A participant under 18 needs an active guardian consent for the current event (the same rule as VPN, instances, TLS and CPE). Otherwise the request gets 403.
+2. **Template and event.** The template must be an active redirector template, and its event must be the active, unarchived event, and the template or that event must have an SSH key pair. Otherwise 422.
+3. **Availability.** The event's `vpn_available` must be on. While the event is in `test_mode`, sponsors may provision before that, to rehearse. This is the same rule as VPN requests. Otherwise 403. Admins skip this check.
+4. **Per-user cap.** `redirector_max_per_user` in admin Settings (default 0 = unlimited) limits the user's **live** instances from redirector templates. Deleted instances don't count. If the user is at the cap, they get 409. Admins skip this check.
+5. **Template and provider caps.** The template's `max_instances` (admin Instance Templates page) and the provider's max instances (admin Settings) apply to everyone, admins included. Otherwise 409 with the reason.
+
+Steps 4 and 5 and the create run under Postgres advisory locks (`app/utils/provisioning.py`): a per-user lock, and inside it the per-template lock that participant instance provisioning also takes (`InstanceService.provision_from_template`). So simultaneous requests can't both slip under a per-user or template cap. A request that waits more than 20 s for a lock gets 409 "try again". Each held lock uses one extra pooled database connection for the duration of the create. The provider cap is best-effort across templates under concurrency; a provider-wide lock would serialise every provision.
+
+While the event is in test mode, a sponsor's redirector is a rehearsal (`test_mode_rehearsal` in the audit entry) and gets a VPN credential, as participant instances do.
+
+Each provision writes a `REDIRECTOR_INSTANCE_PROVISIONED` audit entry with the template, provider, `limit` and `per_user_count_before`.
 
 ---
 
@@ -203,7 +218,7 @@ Non-admin users are **blocked** from deleting instances under redirector managem
 
 | Status | Badge | Description |
 |--------|-------|-------------|
-| `unknown` | Grey | Initial state, not yet tested |
+| `unknown` | Grey | Initial state, not yet tested, or rebooted since the last test |
 | `online` | Green | SSH connection test succeeded |
 | `offline` | Red | SSH connection test failed |
 | `isolated` | Yellow | Source instance deleted, redirector orphaned |
@@ -453,6 +468,7 @@ while still preventing duplicate hostnames.
 | `POST /api/redirectors/{id}/check-nginx-setup` | Check nginx configuration issues |
 | `POST /api/redirectors/{id}/fix-nginx-setup` | Auto-fix nginx configuration |
 | `POST /api/redirectors/{id}/check-port` | Check if a port is in use |
+| `POST /api/redirectors/{id}/reboot` | Reboot through the cloud provider (no SSH); body `{"hard": false}`. See [Rebooting a Redirector](#rebooting-a-redirector) |
 
 ### Stream Config Operations
 
@@ -495,9 +511,20 @@ deploy path.
 
 - **BYOD keys** are Fernet-encrypted (AES-128 CBC + HMAC-SHA256) at rest in the database
 - BYOD keys are **deleted after bootstrap** -- the infrastructure key is used for all subsequent operations
-- **Infrastructure keys** are stored on the Event model and shared across all redirectors for the event
+- **Infrastructure keys** are the event key (stored field-encrypted on the Event, downloadable by confirmed participants) or a template's own key (field-encrypted, admin-only download; see below)
 - SSH private keys are **never returned in API responses** -- always `"**REDACTED**"`
 - Decrypted keys exist only as short-lived local variables in route handlers
+
+### Which SSH key the portal uses
+
+Every SSH path (test connection, nginx checks and fixes, stream create/update/delete/deploy, access rules, hand-edited configs, deploy-all, disable-all, the status sync, and the registration checks) gets its key from `backend/app/services/infra_key_service.py`:
+
+1. **Redirectors built from an instance.** When cloud-init builds an instance it saves the fingerprint of the infrastructure key it put on it (`instances.ssh_key_fingerprint`). The portal uses whichever of these matches that fingerprint: the template's own key, the key of the event the instance was created for, or the active event's key. Instances built before fingerprints existed use their own event's key, then the active event's.
+2. **BYOD redirectors** use the active event's key after bootstrap, as before.
+
+Using the instance's own event (not "whatever event is active now") means redirectors from an earlier event stay manageable after a new event with a new key becomes active.
+
+**Template keys.** On the admin Instance Templates page, the key button on each row generates a key pair for the template, shows its fingerprint, lets admins download the private key, or removes it. Redirector templates need a generated pair (the portal must hold the private key); other templates may instead use a pasted public key. Replacing or removing a key affects new instances only: redirectors already built keep matching the old key by fingerprint, and if that key is gone the portal falls back to the event key.
 
 ### Access Control
 
@@ -514,6 +541,7 @@ deploy path.
 - Stream names reject nginx-unsafe characters (semicolons, newlines, braces)
 - CIDR lists validated via `ipaddress.ip_network()`
 - SSL paths validated against safe path regex
+- A stream can't listen on the redirector's SSH port (422), and the SSH port can't be changed to a port a stream uses: nginx would take the port and lock everyone out of SSH
 
 ### Audit Logging
 
@@ -523,10 +551,23 @@ All security-relevant actions are logged via `AuditService`:
 - `REDIRECTOR_DEPLOY_ALL` / `REDIRECTOR_DISABLE_ALL`
 - `INFRA_KEY_DEPLOYED`
 - `REDIRECTOR_INSTANCE_PROVISIONED`
+- `REDIRECTOR_REBOOT` (provider, instance, and whether it was a hard power-cycle)
 
 ---
 
 ## Troubleshooting
+
+### Rebooting a Redirector
+
+When SSH stops answering (connection resets or timeouts), a CyberX redirector can be rebooted from its detail page. The reboot goes through the cloud provider's API (DigitalOcean droplet action, OpenStack server action), so it works even when SSH doesn't.
+
+- **Reboot** asks the OS to restart. Available to the redirector's owner, the owner's sponsor and admins (`redirectors.manage`). A public redirector doesn't let other participants reboot it.
+- **Power-cycle** cuts power and restarts, for a host that won't respond to a normal reboot. Admins only.
+- One reboot per redirector every 5 minutes (429 otherwise). The status becomes `unknown`; after a minute or two, **Test Connection**.
+- Only CyberX redirectors (linked to a cloud instance). A BYOD redirector returns 409: reboot it through your own provider.
+- A DigitalOcean droplet tagged for another environment is refused, as for deletes.
+
+Stream configs are kept in the portal, so if a reboot doesn't help, re-home the streams to a replacement host and **Enable All**.
 
 ### Connection Test Fails
 
@@ -538,6 +579,7 @@ All security-relevant actions are logged via `AuditService`:
 3. Verify the SSH user and key are correct
 4. Check if the infrastructure key is in `~/.ssh/authorized_keys` on the redirector
 5. Check platform logs for SSH error details
+6. If SSH resets or times out on a CyberX redirector, **Reboot** it (see above)
 
 ### Prerequisites Check Fails
 

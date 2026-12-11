@@ -4,10 +4,11 @@ import secrets
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, update
 from sqlalchemy.orm import selectinload
 
 from app.api.exceptions import not_found, forbidden, bad_request, conflict, server_error
+from app.utils.encryption import EncryptionError, encrypt_field
 
 from app.dependencies import (
     get_db,
@@ -56,6 +57,16 @@ from app.services.vpn_service import VPNService
 
 router = APIRouter(prefix="/api/admin", tags=["Admin"])
 logger = logging.getLogger(__name__)
+
+
+def _event_private_key_for_admin(event):
+    """Decrypted event private key for the admin edit form, or None if it
+    can't be decrypted (logged)."""
+    try:
+        return event.get_ssh_private_key()
+    except EncryptionError:
+        logger.error("Event %s SSH private key could not be decrypted (check ENCRYPTION_KEY)", event.id)
+        return None
 
 
 @router.get("/participants", response_model=ParticipantListResponse)
@@ -160,13 +171,25 @@ async def get_dashboard(
     Get combined dashboard statistics.
 
     Participant counts are scoped to the caller's own invitees unless they have
-    participants.view_all. NOTE: the VPN pool counts are still global.
+    participants.view_all. The VPN counts are the active event's pool (#46;
+    zeros when no event is active); unscoped_count is global.
     """
+    from app.services.event_service import EventService
+
     scope_sponsor_id = (
         None if current_user.has_permission("participants.view_all") else current_user.id
     )
     participant_stats = await participant_service.get_statistics(sponsor_id=scope_sponsor_id)
-    vpn_stats = await vpn_service.get_statistics()
+    active_event = await EventService(vpn_service.session).get_active_event()
+    if active_event is not None:
+        vpn_stats = await vpn_service.get_statistics(event_id=active_event.id)
+    else:
+        vpn_stats = {
+            "total_credentials": 0,
+            "available_count": 0,
+            "assigned_count": 0,
+            "unscoped_count": await vpn_service.get_unscoped_count(),
+        }
 
     return DashboardResponse(
         stats=DashboardStats(
@@ -660,8 +683,13 @@ async def reset_participant_password(
     reset_token = secrets.token_urlsafe(32)
     reset_expires = datetime.now(timezone.utc) + timedelta(minutes=15)
 
-    participant.password_reset_token = reset_token
-    participant.password_reset_expires = reset_expires
+    # Write through the session we commit: participant was loaded by the service, and
+    # setting attributes on it doesn't reach `db` if the two ever differ (#31).
+    await db.execute(
+        update(User)
+        .where(User.id == participant.id)
+        .values(password_reset_token=reset_token, password_reset_expires=reset_expires)
+    )
     await db.commit()
 
     # Trigger PASSWORD_RESET workflow (sends reset link email)
@@ -1812,7 +1840,7 @@ def _build_event_dict(event):
         "max_participants": event.max_participants,
         "confirmation_expires_days": event.confirmation_expires_days,
         "ssh_public_key": event.ssh_public_key,
-        "ssh_private_key": event.ssh_private_key,
+        "ssh_private_key": _event_private_key_for_admin(event),
         "discord_channel_id": event.discord_channel_id,
         "created_at": event.created_at.isoformat() if event.created_at else None,
         "updated_at": event.updated_at.isoformat() if event.updated_at else None
@@ -2017,7 +2045,20 @@ async def update_event(
     if "ssh_public_key" in data:
         track_field("ssh_public_key", data["ssh_public_key"])
     if "ssh_private_key" in data:
-        track_field("ssh_private_key", data["ssh_private_key"])
+        # Stored encrypted (#149): compare against the decrypted PEM, store
+        # ciphertext, and keep the key itself out of the change log.
+        new_pem = data["ssh_private_key"] or None
+        try:
+            old_pem = event.get_ssh_private_key()
+        except EncryptionError:
+            old_pem = None  # unreadable: any submitted value replaces it
+        if new_pem != old_pem:
+            marker = "**REDACTED**"
+            changes["ssh_private_key"] = {
+                "old": marker if old_pem else None, "new": marker if new_pem else None,
+                "old_value": marker if old_pem else None, "new_value": marker if new_pem else None,
+            }
+            update_data["ssh_private_key"] = encrypt_field(new_pem) if new_pem else None
     if "discord_channel_id" in data:
         track_field("discord_channel_id", data["discord_channel_id"])
 

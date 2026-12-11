@@ -66,6 +66,22 @@
 
 <!-- Main Content -->
 <div class="container-fluid px-4 mt-n10">
+    <!-- Unscoped credentials warning (#46): rows with no event are never assigned -->
+    <div class="alert alert-warning d-flex justify-content-between align-items-center" id="unscopedBanner" style="display: none !important;">
+        <div>
+            <strong><span id="unscopedCount">0</span> VPN credential(s) aren't linked to any event.</strong>
+            They were imported before VPN pools were per event and are never assigned.
+            Attribute them to the event they belong to, or delete them.
+        </div>
+        <div class="text-nowrap ms-3">
+            <button class="btn btn-sm btn-outline-dark me-2" onclick="showUnscopedCredentials()">Show unscoped</button>
+            {% if 'vpn.manage_pool' in perms %}
+            <button class="btn btn-sm btn-dark me-2" onclick="showAttributeModal()">Attribute to event&hellip;</button>
+            <button class="btn btn-sm btn-outline-danger" onclick="deleteUnscopedVPNs()">Delete unscoped&hellip;</button>
+            {% endif %}
+        </div>
+    </div>
+
     <!-- Stats Cards -->
     <div class="row mb-4">
         <div class="col-xl-3 col-md-6 mb-4">
@@ -148,6 +164,16 @@
                 </div>
                 <div class="col-lg-4">
                     <div class="mb-3">
+                        <label class="form-label fw-bold" for="importEventSelect">Event</label>
+                        <select class="form-select" id="importEventSelect" required>
+                            <option value="">Loading events&hellip;</option>
+                        </select>
+                        <div class="form-text small mt-2">
+                            The imported configs join this event's VPN pool and are only handed out for it.
+                            The next event can be chosen while it's still inactive.
+                        </div>
+                    </div>
+                    <div class="mb-3">
                         <label class="form-label fw-bold">VPN Assignment Type</label>
                         <select class="form-select" id="assignmentType">
                             <option value="USER_REQUESTABLE" selected>User Requestable (Self-Service)</option>
@@ -188,11 +214,18 @@
         </div>
         <div class="card-body">
             <div class="row g-3">
-                <div class="col-md-3">
+                <div class="col-md-2">
                     <label class="form-label small">Search</label>
                     <input type="text" class="form-control" id="searchInput" placeholder="IP address, username...">
                 </div>
                 <div class="col-md-2">
+                    <label class="form-label small">Event</label>
+                    <select class="form-select" id="eventFilter" onchange="applyFilters()">
+                        <option value="">All events</option>
+                        <option value="unscoped">Unscoped (legacy)</option>
+                    </select>
+                </div>
+                <div class="col-md-1">
                     <label class="form-label small">Status</label>
                     <select class="form-select" id="availableFilter">
                         <option value="">All</option>
@@ -217,6 +250,7 @@
                         <option value="endpoint">Endpoint</option>
                         <option value="is_available">Status</option>
                         <option value="assigned_to_user_id">Assigned To</option>
+                        <option value="event_id">Event</option>
                     </select>
                 </div>
                 <div class="col-md-3 d-flex align-items-end">
@@ -242,6 +276,12 @@
                 <button class="btn btn-sm btn-danger me-2" id="deleteSelectedBtn" onclick="deleteSelectedVPNs()" style="display: none;">
                     <i data-feather="trash-2" class="me-1"></i> Delete Selected (<span id="selectedCount">0</span>)
                 </button>
+                {% if 'vpn.manage_pool' in perms %}
+                <button class="btn btn-sm btn-outline-danger me-2" id="deleteEventPoolBtn" onclick="deleteEventPool()" style="display: none;"
+                        title="Delete every VPN credential of the selected event">
+                    <i data-feather="trash-2" class="me-1"></i> Delete this event's pool&hellip;
+                </button>
+                {% endif %}
                 <button class="btn btn-sm btn-outline-danger" id="deleteAllBtn" onclick="deleteAllVPNs()">
                     <i data-feather="trash-2" class="me-1"></i> Delete All
                 </button>
@@ -346,6 +386,31 @@
         </div>
     </div>
 </div>
+
+<!-- Attribute Unscoped Credentials Modal (#46) -->
+<div class="modal fade" id="attributeModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Attribute unscoped VPN credentials</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+            <div class="modal-body">
+                <p id="attributeScopeText" class="mb-3"></p>
+                <label class="form-label fw-bold" for="attributeEventSelect">Event</label>
+                <select class="form-select" id="attributeEventSelect"></select>
+                <div class="form-text small mt-2">
+                    Only attribute credentials that really belong to this event's VPN server.
+                    Archived events aren't listed: delete a past event's leftovers instead.
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="attributeUnscoped()">Attribute</button>
+            </div>
+        </div>
+    </div>
+</div>
 {% endblock %}
 
 {% block extra_js %}
@@ -354,20 +419,147 @@
 let currentPage = 1;
 let vpnSorter;
 let searchTimeout = null;
+// Events by id (#46: VPN pools are per event)
+let vpnEvents = {};
+let lastUnscopedCount = 0;
 
-// Load VPN stats
+function escapeHtmlText(s) {
+    const div = document.createElement('div');
+    div.textContent = s == null ? '' : String(s);
+    return div.innerHTML;
+}
+
+function eventLabel(eventId) {
+    if (eventId == null) return null;
+    const e = vpnEvents[eventId];
+    return e ? e.name : `Event ${eventId}`;
+}
+
+// Load events for the import, filter and attribute selects
+async function loadEvents() {
+    try {
+        const response = await csrfFetch('/api/events');
+        if (!response.ok) return;
+        const data = await response.json();
+        vpnEvents = {};
+        (data.items || []).forEach(e => { vpnEvents[e.id] = e; });
+        const events = Object.values(vpnEvents).sort((a, b) => b.year - a.year || b.id - a.id);
+        const open = events.filter(e => !e.is_archived);
+        const optionsFor = list => list.map(e =>
+            `<option value="${e.id}">${escapeHtmlText(e.name)}${e.is_active ? ' (active)' : ''}</option>`
+        ).join('');
+
+        const importSel = document.getElementById('importEventSelect');
+        if (importSel) {
+            importSel.innerHTML = open.length
+                ? '<option value="">Choose an event&hellip;</option>' + optionsFor(open)
+                : '<option value="">No open events</option>';
+            const active = open.find(e => e.is_active);
+            if (active) importSel.value = String(active.id);
+        }
+
+        const attrSel = document.getElementById('attributeEventSelect');
+        if (attrSel) {
+            attrSel.innerHTML = '<option value="">Choose an event&hellip;</option>' + optionsFor(open);
+        }
+
+        const filterSel = document.getElementById('eventFilter');
+        if (filterSel) {
+            const current = filterSel.value;
+            filterSel.innerHTML = '<option value="">All events</option>'
+                + optionsFor(events).replace(/<option value="(\d+)">/g, (m, id) =>
+                    vpnEvents[id] && vpnEvents[id].is_archived ? `<option value="${id}">[archived] ` : m)
+                + '<option value="unscoped">Unscoped (legacy)</option>';
+            filterSel.value = current;
+        }
+    } catch (error) {
+        console.error('Failed to load events:', error);
+    }
+}
+
+function eventFilterParams() {
+    const v = (document.getElementById('eventFilter') || {}).value || '';
+    if (v === 'unscoped') return { list: '&unscoped=true', stats: '' };
+    if (v) return { list: `&event_id=${encodeURIComponent(v)}`, stats: `?event_id=${encodeURIComponent(v)}` };
+    return { list: '', stats: '' };
+}
+
+function renderUnscopedBanner(count) {
+    lastUnscopedCount = count || 0;
+    const banner = document.getElementById('unscopedBanner');
+    if (!banner) return;
+    document.getElementById('unscopedCount').textContent = lastUnscopedCount;
+    banner.style.setProperty('display', lastUnscopedCount > 0 ? 'flex' : 'none', 'important');
+}
+
+function showUnscopedCredentials() {
+    document.getElementById('eventFilter').value = 'unscoped';
+    applyFilters();
+}
+
+function showAttributeModal() {
+    const selected = getSelectedVPNIds();
+    const filter = document.getElementById('eventFilter').value;
+    const text = document.getElementById('attributeScopeText');
+    if (filter === 'unscoped' && selected.length > 0) {
+        text.textContent = `Attribute the ${selected.length} selected unscoped credential(s) to:`;
+        text.dataset.mode = 'selected';
+    } else {
+        text.textContent = `Attribute all ${lastUnscopedCount} unscoped credential(s) to:`;
+        text.dataset.mode = 'all';
+    }
+    new bootstrap.Modal(document.getElementById('attributeModal')).show();
+}
+
+async function attributeUnscoped() {
+    const eventId = parseInt(document.getElementById('attributeEventSelect').value, 10);
+    if (!eventId) {
+        showToast('Choose an event', 'warning');
+        return;
+    }
+    const mode = document.getElementById('attributeScopeText').dataset.mode;
+    const body = { event_id: eventId };
+    if (mode === 'selected') {
+        body.vpn_ids = getSelectedVPNIds();
+    } else {
+        body.expected_count = lastUnscopedCount;
+    }
+    try {
+        const response = await csrfFetch('/api/vpn/attribute-unscoped', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            showToast(data.detail || 'Failed to attribute credentials', 'danger');
+            return;
+        }
+        bootstrap.Modal.getInstance(document.getElementById('attributeModal')).hide();
+        showToast(data.message, 'success');
+        loadStats();
+        loadVPNCredentials(1);
+    } catch (error) {
+        console.error('Error:', error);
+        showToast('Failed to attribute credentials', 'danger');
+    }
+}
+
+// Load VPN stats (for the selected event, or all events)
 async function loadStats() {
     try {
-        const response = await csrfFetch('/api/vpn/stats');
+        const params = eventFilterParams();
+        const response = await csrfFetch('/api/vpn/stats' + params.stats);
         if (response.ok) {
             const data = await response.json();
             document.getElementById('statTotal').textContent = data.total_credentials;
             document.getElementById('statAvailable').textContent = data.available_count;
             document.getElementById('statAssigned').textContent = data.assigned_count;
+            renderUnscopedBanner(data.unscoped_count);
         }
 
         // Load instance pool stats
-        const poolResponse = await csrfFetch('/api/vpn/stats/instance-pool');
+        const poolResponse = await csrfFetch('/api/vpn/stats/instance-pool' + params.stats);
         if (poolResponse.ok) {
             const poolData = await poolResponse.json();
             document.getElementById('statInstancePoolAvailable').textContent = poolData.available;
@@ -411,6 +603,7 @@ async function loadVPNCredentials(page = 1) {
     if (isAvailable) url += `&is_available=${isAvailable}`;
     if (assignmentType) url += `&assignment_type=${encodeURIComponent(assignmentType)}`;
     if (groupBy) url += `&group_by=${encodeURIComponent(groupBy)}`;
+    url += eventFilterParams().list;
 
     try {
         const response = await csrfFetch(url);
@@ -477,6 +670,7 @@ function renderVPNCredentials(credentials) {
         credentials.forEach(v => {
             let gk;
             if (groupBy === 'assignment_type') gk = v.assignment_type || 'USER_REQUESTABLE';
+            else if (groupBy === 'event_id') gk = v.event_id != null ? String(v.event_id) : 'unscoped';
             else if (groupBy === 'endpoint') gk = v.endpoint || 'Unknown';
             else if (groupBy === 'is_available') gk = v.is_available ? 'available' : 'assigned';
             else if (groupBy === 'assigned_to_user_id') {
@@ -501,6 +695,10 @@ function renderVPNCredentials(credentials) {
                 groupValue = v.endpoint || 'Unknown';
                 groupLabel = groupValue;
                 groupIcon = 'server';
+            } else if (groupBy === 'event_id') {
+                groupValue = v.event_id != null ? String(v.event_id) : 'unscoped';
+                groupLabel = v.event_id != null ? escapeHtmlText(eventLabel(v.event_id)) : 'Unscoped (no event)';
+                groupIcon = 'calendar';
             } else if (groupBy === 'is_available') {
                 groupValue = v.is_available ? 'available' : 'assigned';
                 groupLabel = v.is_available ? 'Available' : 'Assigned';
@@ -535,7 +733,9 @@ function renderVPNCredentials(credentials) {
             <td><code class="vpn-cell" tabindex="0" data-bs-toggle="popover" data-bs-trigger="click" data-bs-content="${v.ipv4_address || 'N/A'}">${v.ipv4_address || '-'}</code></td>
             <td><code class="small vpn-cell" tabindex="0" data-bs-toggle="popover" data-bs-trigger="click" data-bs-content="${v.interface_ip || 'N/A'}">${truncate(v.interface_ip, 30)}</code></td>
             <td><code class="vpn-cell" tabindex="0" data-bs-toggle="popover" data-bs-trigger="click" data-bs-content="${v.endpoint || 'N/A'}">${v.endpoint}</code></td>
-            <td>${formatAssignmentType(v.assignment_type || 'USER_REQUESTABLE')}</td>
+            <td>${formatAssignmentType(v.assignment_type || 'USER_REQUESTABLE')}<br>${v.event_id != null
+                ? `<span class="badge bg-light text-dark border mt-1">${escapeHtmlText(eventLabel(v.event_id))}</span>`
+                : '<span class="badge bg-warning text-dark mt-1" title="Not linked to any event; never assigned">Unscoped</span>'}</td>
             <td><code class="small text-muted vpn-cell" tabindex="0" data-bs-toggle="popover" data-bs-trigger="click" data-bs-content="${v.file_hash || 'No hash'}">${v.file_hash ? truncate(v.file_hash, 16) : '-'}</code></td>
             <td><code class="small text-muted vpn-cell" tabindex="0" data-bs-toggle="popover" data-bs-trigger="click" data-bs-content="${v.request_batch_id || 'No batch ID'}">${v.request_batch_id ? v.request_batch_id.substring(0, 8) : '-'}</code></td>
             <td>
@@ -653,17 +853,29 @@ function renderPagination(currentPage, totalPages, total) {
     feather.replace();
 }
 
+function updateEventPoolButton() {
+    const btn = document.getElementById('deleteEventPoolBtn');
+    if (!btn) return;
+    const v = document.getElementById('eventFilter').value;
+    btn.style.display = v && v !== 'unscoped' ? '' : 'none';
+}
+
 function applyFilters() {
+    updateEventPoolButton();
+    loadStats();
     loadVPNCredentials(1);
 }
 
 function clearFilters() {
     document.getElementById('searchInput').value = '';
+    document.getElementById('eventFilter').value = '';
+    updateEventPoolButton();
     document.getElementById('availableFilter').value = '';
     document.getElementById('assignmentTypeFilter').value = '';
     document.getElementById('vpnGroupByFilter').value = '';
     vpnSorter.setDisabled(false);
     vpnSorter.setSort('id', 'asc');
+    loadStats();
     loadVPNCredentials(1);
 }
 
@@ -935,6 +1147,9 @@ function _vpnImportRenderJobProgress(job) {
         percent = 100;
         label = 'Complete';
     }
+    if (job.event_id != null) {
+        label = `${eventLabel(job.event_id)}: ${label}`;
+    }
 
     _vpnImportSetProgress(percent, label);
 }
@@ -959,6 +1174,13 @@ async function handleFileUpload(file) {
         _vpnImportPollHandle = null;
     }
 
+    const importEventId = document.getElementById('importEventSelect').value;
+    if (!importEventId) {
+        showToast('Choose the event these VPN configs are for', 'warning');
+        fileInput.value = '';
+        return;
+    }
+
     dropzone.classList.add('uploading');
     document.getElementById('uploadProgress').style.display = 'block';
     document.getElementById('uploadResult').style.display = 'none';
@@ -967,7 +1189,8 @@ async function handleFileUpload(file) {
     const assignmentType = document.getElementById('assignmentType').value;
     const formData = new FormData();
     formData.append('file', file);
-    const url = `/api/vpn/import?assignment_type=${encodeURIComponent(assignmentType)}`;
+    const url = `/api/vpn/import?assignment_type=${encodeURIComponent(assignmentType)}`
+        + `&event_id=${encodeURIComponent(importEventId)}`;
 
     let jobId;
     try {
@@ -1181,34 +1404,91 @@ async function deleteSelectedVPNs() {
     }
 }
 
-async function deleteAllVPNs() {
-    const totalCount = document.getElementById('statTotal').textContent;
+const DELETE_ALL_PHRASE = 'DELETE ALL VPN CREDENTIALS';
 
-    if (!confirm(`Are you sure you want to delete ALL ${totalCount} VPN credentials? This action cannot be undone and will permanently remove all VPN configs from the system.`)) {
-        return;
-    }
-
-    // Double confirmation for delete all
-    if (!confirm('This is your final warning. Click OK to permanently delete all VPN credentials.')) {
-        return;
-    }
-
+// Queue a delete job and start polling it (shared by the delete actions below)
+async function queueVPNDelete(url, body, label) {
     try {
-        const response = await csrfFetch('/api/vpn/delete-all', {
-            method: 'POST'
+        const response = await csrfFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
         });
-
         const data = await response.json();
-
         if (response.ok && data.success && data.job_id) {
-            _vpnDeleteStartPolling(data.job_id, `Delete all ${totalCount} credential(s)`);
+            _vpnDeleteStartPolling(data.job_id, label);
         } else {
-            showToast(data.detail || data.message || 'Failed to queue delete-all', 'danger');
+            showToast(data.detail || data.message || 'Failed to queue the delete', 'danger');
+            loadStats();
         }
     } catch (error) {
-        console.error('Error queueing delete-all:', error);
-        showToast('An error occurred while queueing delete-all', 'danger');
+        console.error('Error queueing VPN delete:', error);
+        showToast('An error occurred while queueing the delete', 'danger');
     }
+}
+
+async function deleteAllVPNs() {
+    // The stat cards follow the event filter; delete-all is global, so ask for the global total.
+    let totalCount = '?';
+    try {
+        const r = await csrfFetch('/api/vpn/stats');
+        if (r.ok) totalCount = (await r.json()).total_credentials;
+    } catch (e) { /* show "?" */ }
+
+    const typed = prompt(
+        `This deletes ALL ${totalCount} VPN credentials in EVERY event, including the next event's pool, ` +
+        `and their config files. It cannot be undone. To end an event, archive it instead.\n\n` +
+        `Type ${DELETE_ALL_PHRASE} to confirm:`
+    );
+    if (typed === null) return;
+    if (typed.trim() !== DELETE_ALL_PHRASE) {
+        showToast('Confirmation phrase did not match; nothing was deleted', 'warning');
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-all', { confirm: DELETE_ALL_PHRASE },
+        `Delete all ${totalCount} credential(s)`);
+}
+
+async function deleteUnscopedVPNs() {
+    const count = lastUnscopedCount;
+    if (!count) return;
+    if (!confirm(`Delete all ${count} unscoped VPN credential(s) and their config files? ` +
+                 `Only do this once you're sure they belong to a past event. This cannot be undone.`)) {
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-unscoped', { expected_count: count },
+        `Delete ${count} unscoped credential(s)`);
+}
+
+async function deleteEventPool() {
+    const eventId = parseInt(document.getElementById('eventFilter').value, 10);
+    if (!eventId) return;
+    const name = eventLabel(eventId);
+    let count = null;
+    try {
+        const r = await csrfFetch(`/api/vpn/stats?event_id=${eventId}`);
+        if (r.ok) count = (await r.json()).total_credentials;
+    } catch (e) { /* handled below */ }
+    if (count == null) {
+        showToast('Could not load the event\'s pool size', 'danger');
+        return;
+    }
+    if (count === 0) {
+        showToast(`${escapeHtmlText(name)} has no VPN credentials`, 'info');
+        return;
+    }
+    const typed = prompt(
+        `Delete all ${count} VPN credential(s) of "${name}" and their config files? ` +
+        `This includes credentials assigned to participants and instances. It cannot be undone.\n\n` +
+        `Type ${count} to confirm:`
+    );
+    if (typed === null) return;
+    if (typed.trim() !== String(count)) {
+        showToast('Count did not match; nothing was deleted', 'warning');
+        return;
+    }
+    await queueVPNDelete('/api/vpn/delete-by-event', { event_id: eventId, expected_count: count },
+        `Delete ${count} credential(s) of ${escapeHtmlText(name)}`);
 }
 
 // Utility functions
@@ -1263,6 +1543,7 @@ document.addEventListener('DOMContentLoaded', () => {
         onSort: () => loadVPNCredentials(1)
     });
 
+    loadEvents().then(() => loadVPNCredentials(currentPage));
     loadStats();
     loadVPNCredentials(1);
 

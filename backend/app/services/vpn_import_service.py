@@ -85,9 +85,12 @@ class VPNImportService:
         assignment_type: str,
         endpoint: Optional[str],
         user_id: Optional[int],
+        *,
+        event_id: int,
     ) -> VPNImportJob:
         """
-        Upload the raw ZIP to R2 and create a pending import job.
+        Upload the raw ZIP to R2 and create a pending import job whose
+        credentials join ``event_id``'s pool (#46).
 
         Returns the persisted ``VPNImportJob``. The caller is responsible for
         ``commit()``-ing the surrounding transaction.
@@ -107,6 +110,7 @@ class VPNImportService:
             file_size_bytes=len(zip_bytes),
             assignment_type=assignment_type,
             endpoint_override=endpoint,
+            event_id=event_id,
             r2_key=r2_key,
             status=VPNImportJobStatus.PENDING.value,
         )
@@ -257,6 +261,10 @@ class VPNImportService:
 
     async def _run_import(self, job: VPNImportJob) -> None:
         """The actual import work, called from process_job inside a try/except."""
+        # Never create unscoped credentials (#46): a job queued before pools
+        # were per event, or whose event was deleted, fails instead.
+        if job.event_id is None:
+            raise RuntimeError("Import job has no target event; re-upload")
         if not job.r2_key:
             raise RuntimeError("Job has no staged ZIP to process")
 
@@ -276,8 +284,18 @@ class VPNImportService:
 
             for chunk_start in range(0, len(entries), CHUNK_SIZE):
                 chunk = entries[chunk_start : chunk_start + CHUNK_SIZE]
-                await self._process_chunk(zf, chunk, job)
-                await self.session.commit()
+                uploaded: list[str] = []
+                try:
+                    await self._process_chunk(zf, chunk, job, uploaded)
+                    await self.session.commit()
+                except Exception:
+                    # Discard the chunk's unsaved rows (also clears a failed
+                    # transaction so the job can still be marked failed), then
+                    # remove the files it already uploaded instead of leaving
+                    # orphans (#17). Earlier chunks are committed and kept.
+                    await self.session.rollback()
+                    await self._delete_uploads(uploaded)
+                    raise
                 # Yield to the event loop so HTTP requests can make progress
                 await asyncio.sleep(0)
 
@@ -286,6 +304,7 @@ class VPNImportService:
         zf: zipfile.ZipFile,
         chunk: list[str],
         job: VPNImportJob,
+        uploaded: Optional[list[str]] = None,
     ) -> None:
         """
         Parse, dedup, insert, and R2-upload one batch of ZIP entries.
@@ -379,6 +398,7 @@ class VPNImportService:
                 fwmark=parsed["fwmark"],
                 file_hash=rec["file_hash"],
                 assignment_type=job.assignment_type,
+                event_id=job.event_id,
                 is_available=True,
                 is_active=True,
             )
@@ -401,6 +421,8 @@ class VPNImportService:
                 )
             if ok:
                 vpn.r2_key = r2_key
+                if uploaded is not None:
+                    uploaded.append(r2_key)
             return vpn, ok
 
         upload_results = await asyncio.gather(
@@ -417,6 +439,15 @@ class VPNImportService:
 
         job.imported_count += len(new_records)
         job.processed_files += len(chunk)
+
+    async def _delete_uploads(self, keys: list[str]) -> None:
+        """Best-effort removal of a failed chunk's uploads (the daily orphan
+        sweep catches anything left)."""
+        for key in keys:
+            try:
+                await asyncio.to_thread(self.r2.delete_object, key)
+            except Exception as e:
+                logger.warning("Could not remove upload %s of a failed import chunk: %s", key, e)
 
     def _record_error(self, job: VPNImportJob, filename: str, message: str) -> None:
         """Append a per-file error to the job's capped error list."""

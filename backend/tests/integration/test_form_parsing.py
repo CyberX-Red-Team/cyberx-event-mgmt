@@ -51,7 +51,7 @@ class TestMultipartFileUpload:
 
     @pytest.mark.asyncio
     async def test_file_bytes_and_filename_arrive_intact(
-        self, authenticated_admin_client, monkeypatch
+        self, authenticated_admin_client, active_event, monkeypatch
     ):
         """Only the storage call is stubbed; the route and parser are real."""
         captured = {}

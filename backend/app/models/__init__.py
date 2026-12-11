@@ -24,6 +24,7 @@ from app.models.invite_suppression import InviteSuppression
 from app.models.guardian_consent import GuardianConsent, GuardianLinkStatus, GuardianRelationship
 from app.models.archive_job import ArchiveJob, ArchiveJobStatus  # noqa: F401
 from app.models.cpe_job import CPEJob, CPEJobKind, CPEJobStatus  # noqa: F401
+from app.models.discord_role import DiscordRole, DiscordRoleAssignment, DiscordRoleScope  # noqa: F401
 from app.models.redirector import (  # noqa: F401
     Redirector, StreamConfig, RedirectorStatus, StreamProtocol,
 )

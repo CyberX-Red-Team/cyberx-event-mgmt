@@ -64,8 +64,18 @@ class InstanceTemplate(Base):
         nullable=True
     )
     is_active = Column(Boolean, default=True, nullable=False)
+    # Max live (non-deleted) instances from this template; NULL or 0 = no template limit (#35).
+    # The provider caps in admin Settings apply on top.
+    max_instances = Column(Integer, nullable=True)
     is_redirector = Column(Boolean, default=False, nullable=False)
     ssh_username = Column(String(50), default="root", nullable=False)
+
+    # Optional SSH key pair (#147). When set, new instances from this template
+    # get this public key instead of the event key, and the portal manages
+    # redirectors built from it with this private key. The private key is
+    # field-encrypted (encrypt_field); admins download it, participants can't.
+    ssh_public_key = Column(Text, nullable=True)
+    ssh_private_key = Column(Text, nullable=True)
 
     # Timestamps
     created_at = Column(TIMESTAMP(timezone=True), server_default=func.now())
@@ -83,3 +93,16 @@ class InstanceTemplate(Base):
 
     def __repr__(self):
         return f"<InstanceTemplate(id={self.id}, name='{self.name}', provider='{self.provider}', event_id={self.event_id})>"
+
+    @property
+    def has_ssh_key(self) -> bool:
+        return bool(self.ssh_public_key)
+
+    @property
+    def has_ssh_private_key(self) -> bool:
+        return bool(self.ssh_private_key)
+
+    @property
+    def ssh_key_fingerprint(self) -> str | None:
+        from app.utils.ssh_keys import public_key_fingerprint
+        return public_key_fingerprint(self.ssh_public_key)

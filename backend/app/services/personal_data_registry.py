@@ -32,6 +32,7 @@ from app.models.archive_job import ArchiveJob
 from app.models.audit_log import AuditLog, EmailEvent, VPNRequest
 from app.models.cpe_certificate import CPECertificate
 from app.models.cpe_job import CPEJob
+from app.models.discord_role import DiscordRoleAssignment
 from app.models.email_queue import EmailQueue
 from app.models.email_template import EmailTemplate
 from app.models.email_workflow import EmailWorkflow
@@ -194,7 +195,10 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
         name_columns=("assigned_to_name",),
         extra_scrub={"assigned_to_username": None},
         not_personal_columns=("assigned_to_instance_id",),
-        notes="Network access. Kept (never recycled) until event close-out deletes it.",
+        notes=("Network access. Belongs to one event (event_id); kept, never recycled, "
+               "until that event's archive deletes its whole pool. Rows with no event "
+               "(imported before v1.14) appear as unscoped on the VPN page until an "
+               "admin attributes or deletes them."),
     ),
     PersonalDataSource(
         key="instances",
@@ -262,6 +266,15 @@ REGISTRY: tuple[PersonalDataSource, ...] = (
         export_columns=('name', 'current_ip', 'status', 'visibility', 'created_at', 'last_deployed_at'),
         subject_columns=("owner_id",),
         notes="Infrastructure the person owned; no identity copies on the row.",
+    ),
+    PersonalDataSource(
+        key="discord_role_assignments",
+        model=DiscordRoleAssignment,
+        on_delete="delete",
+        export_columns=('discord_role_id', 'event_id', 'created_at'),
+        subject_columns=("user_id",),
+        other_person_columns=("assigned_by_user_id",),
+        notes="Discord roles an admin assigned this person by hand (#52).",
     ),
     # Staff-only references: the user here acted as creator/operator. Nothing about
     # them is exported as their personal data; FKs go NULL when they're deleted.

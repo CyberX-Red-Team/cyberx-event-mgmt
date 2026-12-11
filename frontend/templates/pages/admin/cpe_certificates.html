@@ -22,6 +22,9 @@
     .pdf-yes { color: #198754; }
     .pdf-no { color: #dc3545; font-weight: bold; }
     #cpeJobPanel .progress { height: 1.25rem; }
+    .cpe-event-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+    .cpe-event-controls .form-check-label { color: #fff; }
+    #eventSelector { min-width: 18rem; max-width: 100%; }
 </style>
 {% endblock %}
 
@@ -38,10 +41,10 @@
                     </h1>
                     <div class="page-header-subtitle">Manage CPE certificate eligibility, issuance, and PDF generation</div>
                 </div>
-                <div class="col-auto mt-4">
-                    <div class="d-flex align-items-center gap-2">
-                        <div class="form-check form-switch mb-0 text-white-75">
-                            <input class="form-check-input" type="checkbox" id="cpeIncludeArchivedToggle" onchange="loadEvents()">
+                <div class="col-12 col-lg-auto mt-4">
+                    <div class="cpe-event-controls">
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="cpeIncludeArchivedToggle" onchange="onIncludeArchivedToggle()">
                             <label class="form-check-label small" for="cpeIncludeArchivedToggle">Include archived</label>
                         </div>
                         <select class="form-select" id="eventSelector" onchange="onEventChange()">
@@ -123,7 +126,8 @@
     <!-- Archived event banner -->
     <div id="cpeArchivedBanner" class="alert alert-secondary" style="display: none;">
         <i data-feather="archive" class="me-2"></i>
-        This event is archived. Certificates are read-only.
+        This event is archived. Certificates are read-only, and eligibility shows
+        the criteria recorded when each certificate was issued.
     </div>
 
     <!-- Tabs (hidden until event selected) -->
@@ -143,12 +147,12 @@
 
         <ul class="nav nav-tabs" role="tablist">
             <li class="nav-item">
-                <button class="nav-link active" data-bs-toggle="tab" data-bs-target="#eligibilityTab" type="button">
+                <button class="nav-link active" id="eligibilityTabBtn" data-bs-toggle="tab" data-bs-target="#eligibilityTab" type="button">
                     <i data-feather="clipboard" class="me-1"></i> Eligibility
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" data-bs-toggle="tab" data-bs-target="#certificatesTab" type="button">
+                <button class="nav-link" id="certificatesTabBtn" data-bs-toggle="tab" data-bs-target="#certificatesTab" type="button">
                     <i data-feather="file-text" class="me-1"></i> Certificates
                 </button>
             </li>
@@ -177,6 +181,7 @@
                         <div id="eligibilityLoading" class="text-center py-4">
                             <div class="spinner-border spinner-border-sm me-2"></div> Loading eligibility...
                         </div>
+                        <div id="eligibilityMessage" class="text-center py-4" style="display: none;"></div>
                         <div class="table-responsive" id="eligibilityTableWrapper" style="display: none;">
                             <table class="table table-hover table-sm" id="eligibilityTable">
                                 <thead>
@@ -219,6 +224,7 @@
                         <div id="certsLoading" class="text-center py-4">
                             <div class="spinner-border spinner-border-sm me-2"></div> Loading certificates...
                         </div>
+                        <div id="certsMessage" class="text-center py-4" style="display: none;"></div>
                         <div class="table-responsive" id="certsTableWrapper" style="display: none;">
                             <table class="table table-hover table-sm" id="certsTable">
                                 <thead>
@@ -281,12 +287,20 @@ var certificatesData = [];
 var revokeModal = null;
 var revokeCertId = null;
 var cpeJobTimer = null;   // polling timer for the running bulk job
+// Each load bumps its counter; a response whose number is stale (the event
+// or filter changed meanwhile) is dropped instead of overwriting the table.
+var eligLoadSeq = 0;
+var certsLoadSeq = 0;
+var eligibilityStale = true;  // eligibility loads when its tab is shown
 
 // =============================================================================
 // Initialization
 // =============================================================================
 document.addEventListener('DOMContentLoaded', function() {
     revokeModal = new bootstrap.Modal(document.getElementById('revokeModal'));
+    document.getElementById('eligibilityTabBtn').addEventListener('shown.bs.tab', function() {
+        if (currentEventId && eligibilityStale) loadEligibility();
+    });
     loadEvents();
 });
 
@@ -295,7 +309,13 @@ document.addEventListener('DOMContentLoaded', function() {
 // =============================================================================
 var eventsById = {};
 
-async function loadEvents() {
+function onIncludeArchivedToggle() {
+    loadEvents(document.getElementById('eventSelector').value);
+}
+
+// keepId: the event to keep selected after the list reloads. If it's gone
+// (an archived event with the toggle switched off) the page resets.
+async function loadEvents(keepId) {
     try {
         var includeArchived = document.getElementById('cpeIncludeArchivedToggle').checked;
         var url = '/api/admin/events' + (includeArchived ? '?include_archived=true' : '');
@@ -319,10 +339,15 @@ async function loadEvents() {
             selector.appendChild(option);
         }
 
-        // Auto-select if only one non-archived event (don't auto-pick archived)
-        if (selector.options.length === 2 && !events[0].is_archived) {
+        if (keepId && eventsById[keepId]) {
+            selector.value = keepId;
+            if (parseInt(keepId) !== currentEventId) onEventChange();
+        } else if (selector.options.length === 2 && !events[0].is_archived) {
+            // Auto-select if only one non-archived event (don't auto-pick archived)
             selector.selectedIndex = 1;
             onEventChange();
+        } else if (currentEventId !== null) {
+            onEventChange();  // selection dropped out of the list
         }
     } catch (error) {
         console.error('Failed to load events:', error);
@@ -362,13 +387,27 @@ function onEventChange() {
     currentEventId = selector.value ? parseInt(selector.value) : null;
     stopCpeJobPolling();
     hideCpeJobPanel();
+    // Drop the previous event's rows and anything still loading for it.
+    eligLoadSeq++;
+    certsLoadSeq++;
+    eligibilityData = [];
+    certificatesData = [];
+    document.getElementById('eligibilityBody').innerHTML = '';
+    document.getElementById('certsBody').innerHTML = '';
+    resetEligSelection();
+    resetStats();
+    eligibilityStale = true;
+    showPanelState('eligibility', 'loading');
+    showPanelState('certs', 'loading');
 
     if (currentEventId) {
         document.getElementById('noEventMessage').style.display = 'none';
         document.getElementById('cpeContent').style.display = 'block';
         applyArchivedReadOnlyUI(isCurrentEventArchived());
-        loadEligibility();
-        loadCertificates();
+        if (document.getElementById('eligibilityTab').classList.contains('active')) {
+            loadEligibility();
+        }
+        loadCertificates();  // also feeds the stat cards
         checkLatestCpeJob();
     } else {
         document.getElementById('noEventMessage').style.display = 'block';
@@ -389,38 +428,74 @@ function resetStats() {
 // =============================================================================
 // Eligibility
 // =============================================================================
+function showPanelState(prefix, state, message) {
+    // state: 'loading' | 'table' | 'message'
+    document.getElementById(prefix + 'Loading').style.display = state === 'loading' ? 'block' : 'none';
+    document.getElementById(prefix + 'TableWrapper').style.display = state === 'table' ? 'block' : 'none';
+    var msg = document.getElementById(prefix + 'Message');
+    msg.style.display = state === 'message' ? 'block' : 'none';
+    if (state === 'message') msg.innerHTML = message;
+}
+
+async function errorDetail(response, fallback) {
+    try {
+        var body = await response.json();
+        if (typeof body.detail === 'string') return body.detail;
+    } catch (e) { /* not JSON */ }
+    return fallback;
+}
+
 async function loadEligibility() {
-    var loading = document.getElementById('eligibilityLoading');
-    var wrapper = document.getElementById('eligibilityTableWrapper');
-    loading.style.display = 'block';
-    wrapper.style.display = 'none';
+    var seq = ++eligLoadSeq;
+    var eventId = currentEventId;
+    eligibilityStale = false;
+    showPanelState('eligibility', 'loading');
 
     try {
-        var response = await csrfFetch('/api/admin/cpe/eligibility/' + currentEventId);
+        var response = await csrfFetch('/api/admin/cpe/eligibility/' + eventId);
+        if (seq !== eligLoadSeq) return;
         if (!response.ok) {
-            var err = await response.json();
-            loading.innerHTML = '<span class="text-danger">' + (err.detail || 'Failed to load') + '</span>';
+            var detail = await errorDetail(response, 'Failed to load eligibility data');
+            if (seq !== eligLoadSeq) return;
+            showPanelState('eligibility', 'message', '<span class="text-danger">' + escapeHtml(detail) + '</span>');
             return;
         }
         var data = await response.json();
+        if (seq !== eligLoadSeq) return;
         eligibilityData = data.participants || [];
         renderEligibilityTable();
     } catch (error) {
+        if (seq !== eligLoadSeq) return;
         console.error('Failed to load eligibility:', error);
-        loading.innerHTML = '<span class="text-danger">Failed to load eligibility data</span>';
+        showPanelState('eligibility', 'message', '<span class="text-danger">Failed to load eligibility data</span>');
+    }
+}
+
+// Reload eligibility now if its tab is showing, otherwise when it's next shown.
+function refreshEligibility() {
+    if (document.getElementById('eligibilityTab').classList.contains('active')) {
+        loadEligibility();
+    } else {
+        eligibilityStale = true;
     }
 }
 
 function renderEligibilityTable() {
-    var loading = document.getElementById('eligibilityLoading');
-    var wrapper = document.getElementById('eligibilityTableWrapper');
     var tbody = document.getElementById('eligibilityBody');
 
     tbody.innerHTML = '';
+    resetEligSelection();
+
+    if (eligibilityData.length === 0) {
+        showPanelState('eligibility', 'message', '<span class="text-muted">No confirmed participants for this event</span>');
+        return;
+    }
 
     for (var i = 0; i < eligibilityData.length; i++) {
         var p = eligibilityData[i];
         var cr = p.criteria || {};
+        // Archived events: criteria come from the certificate; none issued, nothing recorded.
+        var notRecorded = '<span class="text-muted small" title="No certificate was issued, so nothing was recorded">\u2014</span>';
         var row = document.createElement('tr');
 
         var hasCert = p.certificate_exists;
@@ -444,9 +519,9 @@ function renderEligibilityTable() {
             '<td><input type="checkbox" class="form-check-input elig-check" data-user-id="' + p.user_id + '" ' + checkboxDisabled + ' onchange="updateEligSelection()"></td>' +
             '<td>' + escapeHtml((p.first_name || '') + ' ' + (p.last_name || '')) + '</td>' +
             '<td>' + escapeHtml(p.email || '') + '</td>' +
-            '<td class="text-center">' + criteriaBadge(cr.has_nextcloud_login) + '</td>' +
-            '<td class="text-center">' + criteriaBadge(cr.has_powerdns_login) + '</td>' +
-            '<td class="text-center">' + criteriaBadge(cr.has_vpn_assigned) + '</td>' +
+            '<td class="text-center">' + (p.criteria ? criteriaBadge(cr.has_nextcloud_login) : notRecorded) + '</td>' +
+            '<td class="text-center">' + (p.criteria ? criteriaBadge(cr.has_powerdns_login) : notRecorded) + '</td>' +
+            '<td class="text-center">' + (p.criteria ? criteriaBadge(cr.has_vpn_assigned) : notRecorded) + '</td>' +
             '<td class="text-center">' + (p.eligible ? '<span class="badge bg-success">Eligible</span>' : '<span class="badge bg-secondary">No</span>') + '</td>' +
             '<td class="text-center">' + certBadge + '</td>' +
             '<td>' + actionBtn + '</td>';
@@ -454,9 +529,13 @@ function renderEligibilityTable() {
         tbody.appendChild(row);
     }
 
-    loading.style.display = 'none';
-    wrapper.style.display = 'block';
+    showPanelState('eligibility', 'table');
     if (typeof feather !== 'undefined') feather.replace();
+}
+
+function resetEligSelection() {
+    document.getElementById('selectAllElig').checked = false;
+    updateEligSelection();
 }
 
 function criteriaBadge(val) {
@@ -507,7 +586,7 @@ async function issueSingle(userId) {
         var data = await response.json();
         if (response.ok) {
             showToast('Certificate issued: ' + data.certificate_number, 'success');
-            loadEligibility();
+            refreshEligibility();
             loadCertificates();
         } else {
             showToast(data.detail || 'Failed to issue certificate', 'danger');
@@ -602,7 +681,7 @@ function pollCpeJob(jobId) {
             if (job.status !== 'running') {
                 stopCpeJobPolling();
                 showToast(cpeJobSummary(job), job.status === 'succeeded' ? 'success' : 'warning');
-                loadEligibility();
+                refreshEligibility();
                 loadCertificates();
             }
         } catch (error) {
@@ -695,42 +774,43 @@ function renderCpeJob(job) {
 // Certificates
 // =============================================================================
 async function loadCertificates() {
-    var loading = document.getElementById('certsLoading');
-    var wrapper = document.getElementById('certsTableWrapper');
-    loading.style.display = 'block';
-    wrapper.style.display = 'none';
+    var seq = ++certsLoadSeq;
+    showPanelState('certs', 'loading');
 
     var statusFilter = document.getElementById('certStatusFilter').value;
     var url = '/api/admin/cpe/certificates/' + currentEventId;
-    if (statusFilter) url += '?status=' + statusFilter;
+    if (statusFilter) url += '?status=' + encodeURIComponent(statusFilter);
 
     try {
         var response = await csrfFetch(url);
+        if (seq !== certsLoadSeq) return;
         if (!response.ok) {
-            loading.innerHTML = '<span class="text-danger">Failed to load certificates</span>';
+            var detail = await errorDetail(response, 'Failed to load certificates');
+            if (seq !== certsLoadSeq) return;
+            showPanelState('certs', 'message', '<span class="text-danger">' + escapeHtml(detail) + '</span>');
             return;
         }
         var data = await response.json();
+        if (seq !== certsLoadSeq) return;
         certificatesData = data.certificates || [];
         renderCertificatesTable();
-        updateStats();
+        updateStats(data);
     } catch (error) {
+        if (seq !== certsLoadSeq) return;
         console.error('Failed to load certificates:', error);
-        loading.innerHTML = '<span class="text-danger">Failed to load certificates</span>';
+        showPanelState('certs', 'message', '<span class="text-danger">Failed to load certificates</span>');
     }
 }
 
 function renderCertificatesTable() {
-    var loading = document.getElementById('certsLoading');
-    var wrapper = document.getElementById('certsTableWrapper');
     var tbody = document.getElementById('certsBody');
 
     tbody.innerHTML = '';
 
     if (certificatesData.length === 0) {
-        loading.innerHTML = '<span class="text-muted">No certificates found for this event</span>';
-        loading.style.display = 'block';
-        wrapper.style.display = 'none';
+        var filtered = document.getElementById('certStatusFilter').value;
+        showPanelState('certs', 'message', '<span class="text-muted">' +
+            (filtered ? 'No certificates with this status' : 'No certificates found for this event') + '</span>');
         return;
     }
 
@@ -749,7 +829,7 @@ function renderCertificatesTable() {
         var archived = isCurrentEventArchived();
         if (!isRevoked && !archived) {
             actions += '<button class="btn btn-sm btn-outline-warning me-1" onclick="regeneratePdf(' + cert.id + ')" title="Regenerate PDF"><i data-feather="refresh-cw"></i></button>';
-            actions += '<button class="btn btn-sm btn-outline-danger" onclick="openRevokeModal(' + cert.id + ', \'' + escapeHtml(cert.certificate_number) + '\')" title="Revoke"><i data-feather="x-circle"></i></button>';
+            actions += '<button class="btn btn-sm btn-outline-danger" onclick="openRevokeModal(' + cert.id + ')" title="Revoke"><i data-feather="x-circle"></i></button>';
         } else if (isRevoked && !archived) {
             actions = '<button class="btn btn-sm btn-outline-success me-1" onclick="reinstateCert(' + cert.id + ')" title="Reinstate"><i data-feather="rotate-ccw"></i></button>';
             actions += '<span class="small text-muted ms-1">' + escapeHtml(cert.revocation_reason || '') + '</span>';
@@ -761,7 +841,7 @@ function renderCertificatesTable() {
             '<td><code>' + escapeHtml(cert.certificate_number) + '</code></td>' +
             '<td>' + escapeHtml((cert.first_name || '') + ' ' + (cert.last_name || '')) + '</td>' +
             '<td>' + escapeHtml(cert.email || '') + '</td>' +
-            '<td class="text-center">' + cert.cpe_hours + '</td>' +
+            '<td class="text-center">' + escapeHtml(String(cert.cpe_hours)) + '</td>' +
             '<td class="text-center"><span class="' + statusClass + '">' + statusLabel + '</span></td>' +
             '<td class="text-center"><span class="' + pdfClass + '">' + pdfLabel + '</span></td>' +
             '<td>' + issuedDate + '</td>' +
@@ -770,29 +850,20 @@ function renderCertificatesTable() {
         tbody.appendChild(row);
     }
 
-    loading.style.display = 'none';
-    wrapper.style.display = 'block';
+    showPanelState('certs', 'table');
     if (typeof feather !== 'undefined') feather.replace();
 }
 
-function updateStats() {
-    // Use unfiltered data for stats - reload if filtered
-    var total = certificatesData.length;
-    var active = 0;
-    var revoked = 0;
-    var missingPdf = 0;
-
-    for (var i = 0; i < certificatesData.length; i++) {
-        var c = certificatesData[i];
-        if (c.status === 'revoked') revoked++;
-        else active++;
-        if (!c.pdf_generated && c.status !== 'revoked') missingPdf++;
-    }
-
-    document.getElementById('statTotal').textContent = total;
+function updateStats(data) {
+    // Counts come from the server across every status, so they don't
+    // change when the status filter does.
+    var counts = data.status_counts || {};
+    var active = counts.issued || 0;
+    var revoked = counts.revoked || 0;
+    document.getElementById('statTotal').textContent = active + revoked;
     document.getElementById('statActive').textContent = active;
     document.getElementById('statRevoked').textContent = revoked;
-    document.getElementById('statMissingPdf').textContent = missingPdf;
+    document.getElementById('statMissingPdf').textContent = data.missing_pdf_count || 0;
 }
 
 // =============================================================================
@@ -823,8 +894,10 @@ async function bulkRegeneratePdfs() {
 // =============================================================================
 // Revoke
 // =============================================================================
-function openRevokeModal(certId, certNumber) {
+function openRevokeModal(certId) {
     revokeCertId = certId;
+    var cert = certificatesData.find(function(c) { return c.id === certId; });
+    var certNumber = cert ? cert.certificate_number : '';
     document.getElementById('revokeCertNumber').textContent = certNumber;
     document.getElementById('revokeReason').value = '';
     revokeModal.show();
@@ -848,7 +921,7 @@ async function confirmRevoke() {
             showToast('Certificate ' + data.certificate_number + ' revoked', 'success');
             revokeModal.hide();
             loadCertificates();
-            loadEligibility();
+            refreshEligibility();
         } else {
             showToast(data.detail || 'Failed to revoke', 'danger');
         }
@@ -871,7 +944,7 @@ async function reinstateCert(certId) {
         if (response.ok) {
             showToast('Certificate ' + data.certificate_number + ' reinstated', 'success');
             loadCertificates();
-            loadEligibility();
+            refreshEligibility();
         } else {
             showToast(data.detail || 'Failed to reinstate', 'danger');
         }

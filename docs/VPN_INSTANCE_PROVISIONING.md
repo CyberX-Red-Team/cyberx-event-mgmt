@@ -87,8 +87,14 @@ VPN pools are **completely separated** - user requests will never consume instan
 1. Navigate to **Admin → VPN Management**
 2. Click **Upload VPN Configs**
 3. Select your ZIP file containing WireGuard `.conf` files
-4. Choose **Assignment Type: Instance Auto-Assign**
-5. Click **Upload**
+4. Choose the **Event** the configs are for (the active event is preselected;
+   an inactive event you're preparing is fine)
+5. Choose **Assignment Type: Instance Auto-Assign**
+6. Click **Upload**
+
+VPN pools are **per event**: an instance only gets a VPN from its own event's
+pool (the template's event), and credentials with no event are never
+assigned.
 
 The system will:
 - Parse each configuration file
@@ -98,7 +104,9 @@ The system will:
 
 ### Step 2: Monitor VPN Pool
 
-Check the **Instance Pool Statistics** card on the VPN Management page:
+Set the **Event** filter to your event, then check the **Instance Pool
+Statistics** card on the VPN Management page (with "All events" it counts
+every pool):
 
 ```
 ┌─────────────────────────────────┐
@@ -300,6 +308,8 @@ runcmd:
 
 ### Template with SSH Keys
 
+Instance templates can carry their own SSH key pair (admin Instance Templates page, key button). When set, it **replaces** the event key on new instances from that template, so participants, who can download the event key, can't log in (for example, staff-only teamservers). Changing a template's key affects new instances only.
+
 ```yaml
 #cloud-config
 hostname: {{hostname}}
@@ -353,7 +363,7 @@ When an instance is created with VPN auto-assignment enabled, the following vari
 | `{{hostname}}` | Instance name | `participant-vm-001` |
 | `{{vpn_config_token}}` | Single-use token for API authentication | `a8f3k2... (48 chars)` |
 | `{{vpn_config_endpoint}}` | Backend API endpoint URL | `https://events.example.com/api/cloud-init/vpn-config` |
-| `{{ssh_public_key}}` | SSH public key (if configured) | `ssh-rsa AAAA...` |
+| `{{ssh_public_key}}` | Authorized SSH key(s): the requester's own key (admin create form only) plus the infrastructure key, which is the instance template's own key if it has one, otherwise the active event's key | `ecdsa-sha2-nistp256 AAAA...` |
 
 **Important**: `vpn_config_token` is the **raw token** (not hashed) - use it directly in the Authorization header.
 
@@ -467,7 +477,8 @@ Authorization: Bearer <token>
 **Immediate fix**:
 1. Navigate to **Admin → VPN Management**
 2. Check **Instance Pool Statistics**
-3. If available = 0, upload more VPNs
+3. If available = 0 for the instance's event, upload more VPNs **into that event**
+   (VPNs of other events, or unscoped ones, are never used)
 
 **Long-term solutions**:
 1. Monitor pool usage regularly
@@ -476,14 +487,13 @@ Authorization: Bearer <token>
 
 ### Instance Deleted but VPN Still Assigned
 
-**Behavior**: This is **expected and by design**.
+**Behavior**: This is **expected and by design**. A VPN stays linked to its
+instance after the instance is deleted, and is never recycled (its config was
+handed out). The event's archive deletes it with the rest of the event's pool.
 
-**Reason**: VPNs remain assigned to deleted instances for audit trail purposes.
-
-**To release VPNs manually**:
-1. Navigate to **Admin → VPN Management**
-2. Find VPNs assigned to deleted instances
-3. Click **Release** to make them available again
+If creating an instance **fails** (the provider errors or returns no VM), the
+reserved VPN goes back to the event's pool automatically: its config was never
+handed out.
 
 ## Monitoring & Observability
 
@@ -615,6 +625,7 @@ POST /api/vpn/bulk-update-assignment-type
 [Upload] → INSTANCE_AUTO_ASSIGN, is_available=true
     ↓
 [Event with vpn_available=true] → Instance created
+    (or test_mode=true and a sponsor provisions: a "test_mode_rehearsal", which also gets a VPN)
     ↓
 [VPN Assigned] → assigned_to_instance_id set, is_available=false
     ↓

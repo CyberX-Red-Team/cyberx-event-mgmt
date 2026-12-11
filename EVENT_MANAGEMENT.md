@@ -396,24 +396,28 @@ vpn_available = true  # ← Everyone can request VPNs
 Archive an event once it's over (deactivate it first). Archiving **destroys** the event's infrastructure and can't be undone by unarchiving:
 
 - cloud instances terminated;
-- VPN credentials and TLS certificates deleted (database and R2);
+- the event's **whole VPN pool** deleted (database and R2): every credential imported into the event, assigned or not, plus legacy unscoped credentials on its instances or participants. Credentials of other events are never touched;
+- TLS certificates deleted (database and R2);
 - Certificate Authorities torn down (step-ca containers and R2 signing keys);
 - queued emails purged and Discord invites handled;
-- participants' workflow state reset;
+- unanswered participant actions closed as **expired** (they disappear from the portal and can no longer be answered; answered ones are kept as they are);
+- participants' workflow state reset, including the in-person attendance flag;
 - instance templates detached and redirectors removed.
 
-CPE certificates, participation history, audit logs and user identities are kept.
+CPE certificates, participation history, audit logs and user identities are kept. Unarchiving doesn't reopen expired actions or restore in-person flags.
 
 **How it runs:**
-1. **Archive** opens a preview with the counts of what will be removed. Type the event year to confirm.
-2. The archive then runs **in the background on the server**. The dialog shows each step and a progress bar for instances, and you can close it: reopening Archive for that event shows the progress again.
+1. **Archive** opens a preview with the counts of what will be removed. Type the event year to confirm. If some VPN credentials aren't linked to any event (imported before VPN pools were per event), the preview warns how many will be **left**: attribute or delete them on the VPN page.
+2. The archive then runs **in the background on the server**. The dialog shows each step and progress bars for instances and VPN credentials, and you can close it: reopening Archive for that event shows the progress again.
 3. When it finishes:
    - **Complete:** everything was removed and the event is archived.
-   - **Finished with items not completed:** the event is archived, but some items didn't go through, and they're listed (for example, instances the provider didn't confirm deleted, or a CA whose container wasn't removed). Check them, then **Archive again** to retry just those.
+   - **Finished with items not completed:** the event is archived, but some items didn't go through, and they're listed (for example, instances the provider didn't confirm deleted, a CA whose container wasn't removed, or a VPN config file R2 didn't delete; that credential is kept so the retry can remove it). Check them, then **Archive again** to retry just those.
    - **Interrupted:** the portal restarted mid-archive (for example, during a deploy). **Archive again** to resume. Every step is safe to repeat, so finished work is skipped.
    - **Failed:** an unexpected error, shown in the dialog. Archive again once the cause is fixed.
 
 While an archive is running, the event can't be activated, unarchived or archived a second time.
+
+After archiving, retire the event's WireGuard peers on the VPN server **by hand**: deleting credentials in the portal never revokes server-side peers.
 
 ## Troubleshooting
 
