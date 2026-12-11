@@ -18,7 +18,6 @@ from app.services.openstack_service import OpenStackService
 from app.services.digitalocean_service import DigitalOceanService
 from app.services.instance_service import InstanceDeletionError, InstanceService
 from app.services.redirector_service import RedirectorService
-from app.models.redirector import RedirectorStatus
 from app.schemas.instance import (
     InstanceCreate,
     InstanceBulkCreate,
@@ -408,7 +407,7 @@ async def delete_instance(
     502 and leaves the instance, and any linked redirector, untouched.
 
     If the instance is under redirector management, the linked redirector
-    is set to 'isolated' status once the instance is deleted (admin only).
+    is set to 'isolated' status in the same commit (as on every delete path).
     """
     # The route already requires instances.view_all; kept so force stays
     # admin-only if the route guard ever changes.
@@ -419,9 +418,8 @@ async def delete_instance(
     if not instance:
         raise not_found("Instance", instance_id)
 
-    # Check if instance is under redirector management
-    redir_svc = RedirectorService(db)
-    redirector = await redir_svc.get_redirector_by_instance_id(instance_id)
+    # For the audit entry; the service isolates it in the same commit as the delete.
+    redirector = await RedirectorService(db).get_redirector_by_instance_id(instance_id)
 
     try:
         ok = await service.delete_and_track_instance(instance_id, force=force)
@@ -437,10 +435,6 @@ async def delete_instance(
         )
     if not ok:
         raise server_error("Failed to delete instance")
-
-    # Isolate the linked redirector only once the instance is really gone.
-    if redirector:
-        await redir_svc.update_status(redirector, RedirectorStatus.ISOLATED.value)
 
     audit = AuditService(db)
     await audit.log_instance_delete(

@@ -105,6 +105,54 @@ class TestAdminDeleteRoute:
 
 
 @pytest.mark.asyncio
+class TestOtherDeletePathsIsolateRedirector:
+    """Bulk delete and the event archive cascade isolate a linked redirector too (#159)."""
+
+    async def test_bulk_delete_isolates_redirector(
+        self, authenticated_admin_client, db_session, instance, linked_redirector
+    ):
+        with _provider_returns(True):
+            response = await authenticated_admin_client.post(
+                "/api/instances/bulk-delete", json={"instance_ids": [instance.id]}
+            )
+
+        assert response.status_code == 200
+        assert response.json()["success_count"] == 1
+        assert await _status(db_session, Instance, instance.id) == "DELETED"
+        assert await _status(db_session, Redirector, linked_redirector.id) == RedirectorStatus.ISOLATED.value
+
+    async def test_bulk_delete_unconfirmed_leaves_redirector(
+        self, authenticated_admin_client, db_session, instance, linked_redirector
+    ):
+        with _provider_returns(False):
+            response = await authenticated_admin_client.post(
+                "/api/instances/bulk-delete", json={"instance_ids": [instance.id]}
+            )
+
+        assert response.status_code == 200
+        assert response.json()["success_count"] == 0
+        assert await _status(db_session, Instance, instance.id) == "ACTIVE"
+        assert await _status(db_session, Redirector, linked_redirector.id) == RedirectorStatus.ONLINE.value
+
+    async def test_archive_termination_isolates_redirector(
+        self, db_session, instance, linked_redirector
+    ):
+        # The archive cascade terminates instances through InstanceService.bulk_delete_instances.
+        from app.services.event_archive_service import EventArchiveService
+
+        # Same session as the service: its commit expires these objects, so keep the ids.
+        instance_id, redirector_id = instance.id, linked_redirector.id
+        with _provider_returns(True):
+            terminated, failures = await EventArchiveService(db_session)._terminate_instances(
+                [instance_id], dry_run=False
+            )
+
+        assert (terminated, failures) == (1, [])
+        assert await _status(db_session, Instance, instance_id) == "DELETED"
+        assert await _status(db_session, Redirector, redirector_id) == RedirectorStatus.ISOLATED.value
+
+
+@pytest.mark.asyncio
 class TestForceIsAdminOnly:
 
     async def test_invitee_cannot_force(
