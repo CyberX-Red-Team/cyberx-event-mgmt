@@ -103,9 +103,10 @@
                             <input type="color" class="form-control form-control-color" id="fColor" value="#5865f2">
                             <div class="form-check mb-0">
                                 <input class="form-check-input" type="checkbox" id="fColorDefault">
-                                <label class="form-check-label small" for="fColorDefault">Default color</label>
+                                <label class="form-check-label small" for="fColorDefault">Use default (Discord blue)</label>
                             </div>
                         </div>
+                        <div class="form-text">Only changes how this label's chip looks in the portal; it doesn't change the role in Discord.</div>
                     </div>
                     <div class="col-md-6">
                         <label class="form-label" for="fScope">Scope</label>
@@ -202,6 +203,7 @@ const STATUSES = [['confirmed', 'Confirmed'], ['invited', 'Invited'], ['declined
 let labels = [];
 let platformRoles = [];
 let activeEvent = null;
+const DEFAULT_CHIP_COLOR = '#5865f2';
 let editingId = null;
 let membersOf = null;
 let editModal, membersModal;
@@ -210,6 +212,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     editModal = new bootstrap.Modal(document.getElementById('editModal'));
     membersModal = new bootstrap.Modal(document.getElementById('membersModal'));
     document.getElementById('membersModal').addEventListener('hidden.bs.modal', loadLabels);
+    // Picking a color means "use this color"; ticking the default puts the picker back on it.
+    document.getElementById('fColor').addEventListener('input', () => {
+        document.getElementById('fColorDefault').checked = false;
+    });
+    document.getElementById('fColorDefault').addEventListener('change', e => {
+        if (e.target.checked) document.getElementById('fColor').value = DEFAULT_CHIP_COLOR;
+    });
     document.getElementById('fStatuses').innerHTML = STATUSES.map(([v, l]) => `
         <div class="form-check"><input class="form-check-input f-status" type="checkbox" value="${v}" id="st-${v}">
         <label class="form-check-label small" for="st-${v}">${l}</label></div>`).join('');
@@ -223,7 +232,7 @@ function esc(t) {
 }
 
 function chip(l) {
-    const color = l.color || '#5865f2';
+    const color = l.color || DEFAULT_CHIP_COLOR;
     return `<span class="label-chip${l.is_active === false ? ' inactive' : ''}" style="--chip:${esc(color)}">${esc(l.name)}</span>`;
 }
 
@@ -310,7 +319,7 @@ function openEditModal(id) {
     document.getElementById('fName').value = l ? l.name : '';
     document.getElementById('fSnowflake').value = l ? l.discord_role_id : '';
     document.getElementById('fDescription').value = l && l.description ? l.description : '';
-    document.getElementById('fColor').value = l && l.color ? l.color : '#5865f2';
+    document.getElementById('fColor').value = l && l.color ? l.color : DEFAULT_CHIP_COLOR;
     document.getElementById('fColorDefault').checked = !(l && l.color);
     document.getElementById('fScope').value = l ? l.scope : 'event';
     document.getElementById('fScopeHint').textContent = l ? "Scope can only change while the label has no hand tags." : '';
