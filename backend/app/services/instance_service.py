@@ -13,6 +13,7 @@ from app.models.instance import Instance
 from app.models.user import User
 from app.models.vpn import VPNCredential
 from app.services.cloud_provider_factory import CloudProviderFactory
+from app.services.redirector_service import isolate_redirector_for_instance
 from app.utils.ssh_keys import public_key_fingerprint
 
 logger = logging.getLogger(__name__)
@@ -837,12 +838,15 @@ class InstanceService:
                     instance.name, instance.id, reason
                 )
 
-        # Soft-delete in database
+        # Soft-delete in database, isolating any redirector built on it in the same commit
         instance.status = "DELETED"
         instance.deleted_at = datetime.now(timezone.utc)
+        redirector = await isolate_redirector_for_instance(self.session, instance.id)
         await self.session.commit()
 
         logger.info("Instance soft-deleted in DB: %s (id=%d)", instance.name, instance.id)
+        if redirector is not None:
+            logger.info("Redirector %s isolated: its instance %d was deleted", redirector.id, instance.id)
         return True
 
     async def bulk_delete_instances(self, instance_ids: list[int], on_progress=None) -> tuple[int, list[str]]:

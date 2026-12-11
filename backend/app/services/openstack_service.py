@@ -16,6 +16,7 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.models.instance import Instance
 from app.models.vpn import VPNCredential
+from app.services.redirector_service import isolate_redirector_for_instance
 
 logger = logging.getLogger(__name__)
 
@@ -765,6 +766,7 @@ class OpenStackService:
 
         instance.status = "DELETED"
         instance.deleted_at = datetime.now(timezone.utc)
+        await isolate_redirector_for_instance(self.session, instance.id)
         await self.session.commit()
 
         logger.info("Instance deleted: %s (id=%d)", instance.name, instance.id)
@@ -795,6 +797,7 @@ class OpenStackService:
                 # Server not found on OpenStack
                 instance.status = "DELETED"
                 instance.deleted_at = datetime.now(timezone.utc)
+                await isolate_redirector_for_instance(self.session, instance.id)
 
             await self.session.commit()
             await self.session.refresh(instance)

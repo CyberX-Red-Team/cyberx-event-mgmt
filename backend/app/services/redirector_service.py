@@ -13,7 +13,7 @@ from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models.redirector import Redirector, StreamConfig
+from app.models.redirector import Redirector, RedirectorStatus, StreamConfig
 from app.services.nginx_config_service import (
     SNI_BRIDGE_PORT_MIN,
     SNI_BRIDGE_PORT_MAX,
@@ -33,6 +33,22 @@ class StreamSniCollisionError(ValueError):
 
 class NoBridgePortAvailableError(RuntimeError):
     """Raised when the SNI bridge port pool for a redirector is exhausted."""
+
+
+async def isolate_redirector_for_instance(session: AsyncSession, instance_id: int) -> Optional[Redirector]:
+    """Mark the redirector built on a deleted instance as isolated.
+
+    Call this whenever an instance is marked deleted, in the same session and
+    before that change is committed, so both land together. Every delete path
+    (single, bulk, participant, event archive) goes through here, so a
+    redirector never stays linked to a gone VM looking merely "offline" (the
+    status sync skips isolated redirectors). Returns the redirector, or None.
+    """
+    result = await session.execute(select(Redirector).where(Redirector.instance_id == instance_id))
+    redirector = result.scalar_one_or_none()
+    if redirector is not None and redirector.status != RedirectorStatus.ISOLATED.value:
+        redirector.status = RedirectorStatus.ISOLATED.value
+    return redirector
 
 
 class RedirectorService:
