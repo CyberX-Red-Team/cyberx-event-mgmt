@@ -251,6 +251,8 @@
                     so participants (who can download the event key) can't log in. Changing or removing the key
                     affects <strong>new instances only</strong>.
                 </p>
+                <!-- Result of the last key action, shown in the modal (a toast is easy to miss behind it). -->
+                <div id="sshKeyNotice" class="alert small" role="status" style="display: none;"></div>
                 <div id="sshKeyNone" class="alert alert-light border">
                     No template key. New instances get the event key.
                 </div>
@@ -839,7 +841,24 @@ async function openSshKeyModal(templateId) {
         return;
     }
     renderSshKeyModal(await response.json());
+    setSshKeyNotice(null);
     sshKeyModal.show();
+}
+
+// Show (or clear, with null) the result of a key action inside the modal.
+// highlightDownload: after a new key pair, point at Download (instances built from now on need that key).
+function setSshKeyNotice(message, kind = 'success', highlightDownload = false) {
+    const el = document.getElementById('sshKeyNotice');
+    el.className = `alert alert-${kind} small`;
+    el.textContent = message || '';
+    el.style.display = message ? '' : 'none';
+    const dl = document.getElementById('sshKeyDownloadBtn');
+    dl.classList.toggle('btn-success', highlightDownload);
+    dl.classList.toggle('btn-outline-secondary', !highlightDownload);
+}
+
+function setSshKeyBusy(busy) {
+    document.querySelectorAll('#sshKeyModal .modal-footer button').forEach(b => { b.disabled = busy; });
 }
 
 async function sshKeyAction(method, suffix, body, confirmText, doneText) {
@@ -849,26 +868,37 @@ async function sshKeyAction(method, suffix, body, confirmText, doneText) {
         options.headers = { 'Content-Type': 'application/json' };
         options.body = JSON.stringify(body);
     }
-    const response = await csrfFetch(`/api/admin/instance-templates/${sshKeyTemplate.id}/ssh-key${suffix}`, options);
-    if (!response.ok) {
-        showError(await keyApiError(response, 'SSH key change failed'));
-        return;
+    setSshKeyBusy(true);  // disabled buttons also stop double clicks
+    try {
+        const response = await csrfFetch(`/api/admin/instance-templates/${sshKeyTemplate.id}/ssh-key${suffix}`, options);
+        if (!response.ok) {
+            setSshKeyNotice(await keyApiError(response, 'SSH key change failed'), 'danger');
+            return;
+        }
+        const key = await response.json();
+        renderSshKeyModal(key);
+        const message = typeof doneText === 'function' ? doneText(key) : doneText;
+        setSshKeyNotice(message, 'success', key.has_ssh_private_key && suffix === '/generate');
+        loadTemplates();
+    } catch (e) {
+        setSshKeyNotice('SSH key change failed. Check your connection and try again.', 'danger');
+    } finally {
+        setSshKeyBusy(false);
     }
-    renderSshKeyModal(await response.json());
-    showSuccess(doneText);
-    loadTemplates();
 }
 
 function generateTemplateKey() {
     const replacing = document.getElementById('sshKeySet').style.display !== 'none';
     sshKeyAction('POST', '/generate', null,
         replacing ? 'Replace this template\'s key? New instances get the new key; existing instances keep the old one.' : null,
-        'Key pair generated');
+        key => `${replacing ? 'Key replaced' : 'Key pair generated'} (${key.ssh_key_fingerprint}). `
+            + 'Download the private key now: instances created from here on get this key'
+            + (replacing ? ', and existing instances keep the old one.' : '.'));
 }
 
 function pasteTemplateKey() {
     const value = document.getElementById('sshKeyPaste').value.trim();
-    if (!value) { showError('Paste a public key first'); return; }
+    if (!value) { setSshKeyNotice('Paste a public key first', 'danger'); return; }
     sshKeyAction('PUT', '', { public_key: value }, null, 'Public key saved');
 }
 
@@ -880,7 +910,7 @@ function removeTemplateKey() {
 async function downloadTemplateKey() {
     const response = await csrfFetch(`/api/admin/instance-templates/${sshKeyTemplate.id}/ssh-key/private`);
     if (!response.ok) {
-        showError(await keyApiError(response, 'Download failed'));
+        setSshKeyNotice(await keyApiError(response, 'Download failed'), 'danger');
         return;
     }
     const data = await response.json();
@@ -893,6 +923,7 @@ async function downloadTemplateKey() {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    setSshKeyNotice(`Private key downloaded as ${a.download}. Keep it somewhere safe.`);
 }
 
 // Show success message
