@@ -13,7 +13,7 @@ from app.models.role import Role
 from app.models.vpn import VPNCredential
 from app.models.session import Session
 from app.services.session_revocation import revoke_user_sessions
-from app.services.keycloak_sync_service import queue_keycloak_state_sync
+from app.services.keycloak_sync_service import queue_keycloak_password_sync, queue_keycloak_state_sync
 from app.models.event import EventParticipation
 from app.utils.security import hash_password
 from app.services.email_queue_service import EmailQueueService
@@ -527,6 +527,8 @@ class ParticipantService:
             from app.api.routes.public import generate_phonetic_password
             participant.password_phonetic = generate_phonetic_password(new_password)
             await revoke_user_sessions(self.session, [participant.id])
+            # Keep the Keycloak password in step (same commit as the change below)
+            await queue_keycloak_password_sync(self.session, participant, new_password)
             # Remove from kwargs so we don't set it again in the loop below
             kwargs = {k: v for k, v in kwargs.items() if k != 'pandas_password'}
 

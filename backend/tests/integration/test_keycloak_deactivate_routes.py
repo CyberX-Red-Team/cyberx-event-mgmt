@@ -1,4 +1,5 @@
-"""Deactivating a user through the admin routes disables their Keycloak account (#10).
+"""Admin edits reach Keycloak: deactivation disables the account (#10), and a
+password change on the edit form queues the new password (#130).
 
 Production-like sessions (`split_client`: one session per request); results are
 read back through a separate session.
@@ -123,3 +124,74 @@ async def test_deactivate_without_keycloak_configured_queues_nothing(
     assert (await _fresh(async_engine, User, uid)).is_active is False
     assert await _pending_state_ops(async_engine, uid) == []
     assert await _active_sessions(async_engine, uid) == 0
+
+
+# --- Admin password change on the participant edit form (#130) ---
+
+async def _pending_password_rows(async_engine, user_id):
+    return await _query(async_engine, select(PasswordSyncQueue).where(
+        PasswordSyncQueue.user_id == user_id, PasswordSyncQueue.synced.is_(False),
+        PasswordSyncQueue.operation == "update_password"))
+
+
+async def test_put_new_password_queues_update_password(
+        split_client, async_engine, db_session, admin_user, active_event, keycloak):
+    from app.utils.encryption import decrypt_field
+    uid = await _person(db_session, 6)
+    await _login(split_client, admin_user.email, "admin123")
+
+    r = await split_client.put(f"/api/admin/participants/{uid}",
+                               json={"pandas_password": "New-Pass-4821"})
+    assert r.status_code == 200, r.text
+
+    rows = await _pending_password_rows(async_engine, uid)
+    assert len(rows) == 1
+    (row,) = rows[0]
+    assert row.username == "kc.tester06"
+    assert decrypt_field(row.encrypted_password) == "New-Pass-4821"
+    user = await _fresh(async_engine, User, uid)
+    assert user.pandas_password == "New-Pass-4821" and user.keycloak_synced is False
+    assert await _active_sessions(async_engine, uid) == 0
+
+    # A second change replaces the pending row instead of adding another.
+    r = await split_client.put(f"/api/admin/participants/{uid}",
+                               json={"pandas_password": "Newer-Pass-7302"})
+    assert r.status_code == 200, r.text
+    rows = await _pending_password_rows(async_engine, uid)
+    assert len(rows) == 1 and decrypt_field(rows[0][0].encrypted_password) == "Newer-Pass-7302"
+
+
+async def test_put_without_password_change_queues_no_password_sync(
+        split_client, async_engine, db_session, admin_user, active_event, keycloak):
+    uid = await _person(db_session, 7)
+    await _login(split_client, admin_user.email, "admin123")
+
+    r = await split_client.put(f"/api/admin/participants/{uid}", json={"first_name": "Renamed"})
+    assert r.status_code == 200, r.text
+    assert await _pending_password_rows(async_engine, uid) == []
+
+
+async def test_put_password_without_keycloak_configured_queues_nothing(
+        split_client, async_engine, db_session, admin_user, active_event, keycloak, monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "KEYCLOAK_URL", "")
+    uid = await _person(db_session, 8)
+    await _login(split_client, admin_user.email, "admin123")
+
+    r = await split_client.put(f"/api/admin/participants/{uid}",
+                               json={"pandas_password": "New-Pass-4821"})
+    assert r.status_code == 200, r.text
+    assert (await _fresh(async_engine, User, uid)).pandas_password == "New-Pass-4821"
+    assert await _pending_password_rows(async_engine, uid) == []
+
+
+async def test_put_password_for_user_without_keycloak_account_queues_nothing(
+        split_client, async_engine, db_session, admin_user, active_event, keycloak):
+    user = await make_user(db_session, "kc.noaccount@example.org", is_active=True, pandas_username=None)
+    uid = user.id
+    await _login(split_client, admin_user.email, "admin123")
+
+    r = await split_client.put(f"/api/admin/participants/{uid}",
+                               json={"pandas_password": "New-Pass-4821"})
+    assert r.status_code == 200, r.text
+    assert await _pending_password_rows(async_engine, uid) == []
