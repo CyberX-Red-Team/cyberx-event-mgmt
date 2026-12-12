@@ -836,3 +836,45 @@ async def role_roster(
         members=members,
         count=len(members),
     )
+
+
+# ─── Linked roster (#162) ────────────────────────────────────────────
+
+class LinkedRosterResponse(BaseModel):
+    generated_at: datetime
+    discord_ids: list[str]
+    count: int
+
+
+@router.get("/linked-roster", response_model=LinkedRosterResponse)
+async def linked_roster(
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """Discord IDs of every active user linked to a portal account.
+
+    Covers all events and roles, not just the active event. Deactivated users
+    are left out, so the bot counts them as unlinked; deleted users have no row.
+    The bot's /prune uses this for "in the guild but not linked".
+
+    Same failure contract as the other rosters: a non-200 response must be
+    read as "don't prune", never as an empty list.
+    """
+    _check_scope(api_key, "bot.manage_roles")
+
+    rows = (
+        await db.execute(
+            select(User.snowflake_id).where(
+                User.snowflake_id.is_not(None),
+                User.snowflake_id != "",
+                User.is_active == True,  # noqa: E712
+            )
+        )
+    ).scalars().all()
+
+    ids = sorted(set(rows))
+    return LinkedRosterResponse(
+        generated_at=datetime.now(timezone.utc),
+        discord_ids=ids,
+        count=len(ids),
+    )

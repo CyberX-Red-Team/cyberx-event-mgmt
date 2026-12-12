@@ -391,6 +391,33 @@ Never add or remove a Discord role that isn't in `managed_role_ids`. A member mi
 
 ---
 
+### GET /api/bot/linked-roster
+
+**Scope required:** `bot.manage_roles`
+
+Returns the Discord IDs (`snowflake_id`) of every **active** user linked to a portal account, across all events and roles. It isn't limited to the active event. The bot's `/prune` uses it to find guild members who aren't linked to an active portal account.
+
+#### Response `200 OK`
+
+```json
+{
+  "generated_at": "2027-07-01T12:00:00Z",
+  "discord_ids": ["111111111111111111", "222222222222222222"],
+  "count": 2
+}
+```
+
+IDs are unique and sorted.
+
+#### Notes
+
+- Deactivated users are left out, so the bot counts them as unlinked. Deleted users have no account and aren't listed.
+- An admin **invite regeneration** (`POST /api/admin/participants/{id}/regenerate-discord-invite`) clears the user's link. They're unlisted until they `/verify` again, even though they may have been in the guild for a long time. A prune run in that window would count them as unlinked.
+- A **non-200** response must **not** be treated as an empty list. On any error, don't prune: an empty list would make every member look unlinked.
+- Each environment has its own accounts. Staging (Decipher) and production (Cipherbot) point at different guilds.
+
+---
+
 ## Common Error Responses
 
 All errors return JSON with a `detail` field:
