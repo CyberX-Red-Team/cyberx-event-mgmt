@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
+from app.services.cloud_provider_protocol import RebootRefused
 from app.models.instance import Instance
 from app.models.vpn import VPNCredential
 from app.services.redirector_service import isolate_redirector_for_instance
@@ -247,7 +248,8 @@ class OpenStackService:
 
     async def reboot_instance(self, instance_id: str, hard: bool = False) -> bool:
         """Reboot a Nova server (SOFT, or HARD with hard=True). Returns True
-        when Nova accepts the action (202)."""
+        when Nova accepts the action (202). Raises RebootRefused for 401/403
+        (not allowed), 409 (busy: another task or state conflict) and 404."""
         from app.utils.external_stubs import externals_stubbed
         reboot_type = "HARD" if hard else "SOFT"
         if externals_stubbed():
@@ -270,6 +272,12 @@ class OpenStackService:
             logger.info("Nova instance %s: %s reboot requested", instance_id, reboot_type)
             return True
         logger.error("Failed to reboot Nova instance %s: %d", instance_id, resp.status_code)
+        if resp.status_code in (401, 403):
+            raise RebootRefused("permission", f"Nova answered {resp.status_code}")
+        if resp.status_code == 409:
+            raise RebootRefused("busy", "Nova answered 409")
+        if resp.status_code == 404:
+            raise RebootRefused("not_found", "Nova answered 404")
         return False
 
     async def get_instance_status_from_openstack(self, openstack_id: str) -> Optional[dict]:

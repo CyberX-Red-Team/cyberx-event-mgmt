@@ -5,6 +5,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.services.cloud_provider_protocol import RebootRefused
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +207,12 @@ class DigitalOceanService:
     async def reboot_instance(self, droplet_id: str, hard: bool = False) -> bool:
         """Reboot (or with hard=True, power-cycle) a Droplet. Refuses droplets
         tagged for another environment. Returns True when DigitalOcean accepts
-        the action; a missing droplet is a failure here, unlike delete."""
+        the action; a missing droplet is a failure here, unlike delete.
+
+        Raises RebootRefused for known reasons: other environment, missing
+        droplet, a token without the droplet update scope (401/403), or another
+        action in progress (422).
+        """
         from app.utils.external_stubs import externals_stubbed
         action = "power_cycle" if hard else "reboot"
         if externals_stubbed():
@@ -215,7 +221,7 @@ class DigitalOceanService:
 
         self._check_configured()
 
-        if not await self._owned_by_this_environment(droplet_id):
+        if not await self._check_rebootable(droplet_id):
             return False
 
         try:
@@ -233,7 +239,41 @@ class DigitalOceanService:
             logger.info("DigitalOcean droplet %s: %s requested", droplet_id, action)
             return True
         logger.error("Failed to %s droplet %s: %d", action, droplet_id, resp.status_code)
+        if resp.status_code in (401, 403):
+            raise RebootRefused("permission", f"DigitalOcean answered {resp.status_code}")
+        if resp.status_code == 422:
+            raise RebootRefused("busy", "DigitalOcean answered 422")
+        if resp.status_code == 404:
+            raise RebootRefused("not_found", "DigitalOcean answered 404")
         return False
+
+    async def _check_rebootable(self, droplet_id: str) -> bool:
+        """Like _owned_by_this_environment, but a reboot needs the droplet to exist,
+        and the refusal says why. True: go ahead. False: lookup failed for an
+        unknown reason. Raises RebootRefused for the known ones."""
+        here = (self.settings.ENVIRONMENT or "development").lower()
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.get(f"{self.api_url}/droplets/{droplet_id}", headers=self._headers())
+        except Exception as e:
+            logger.error("Refusing to reboot droplet %s: lookup failed (%s)", droplet_id, e)
+            return False
+        if resp.status_code == 404:
+            raise RebootRefused("not_found", f"droplet {droplet_id} not found")
+        if resp.status_code in (401, 403):
+            logger.error("Refusing to reboot droplet %s: lookup returned %d", droplet_id, resp.status_code)
+            raise RebootRefused("permission", f"DigitalOcean answered {resp.status_code} to the lookup")
+        if resp.status_code != 200:
+            logger.error("Refusing to reboot droplet %s: lookup returned %d", droplet_id, resp.status_code)
+            return False
+        owner = droplet_env(resp.json().get("droplet") or {})
+        if owner == here or (owner is None and here == "production"):
+            return True
+        logger.error(
+            "Refusing to reboot droplet %s: tagged for %s, this is %s",
+            droplet_id, owner or "no environment (untagged, production's)", here,
+        )
+        raise RebootRefused("other_environment", f"tagged for {owner or 'production'}")
 
     async def _owned_by_this_environment(self, droplet_id: str) -> bool:
         """True if this environment may delete or reboot the droplet (see module comment).

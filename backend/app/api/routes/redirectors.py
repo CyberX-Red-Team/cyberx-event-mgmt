@@ -968,6 +968,28 @@ async def test_connection(
     return TestConnectionResult(**result)
 
 
+_PROVIDER_NAMES = {"digitalocean": "DigitalOcean", "openstack": "OpenStack"}
+
+
+def _reboot_refusal_response(provider: str, refused) -> tuple[int, str]:
+    """(status, message) for a failed reboot (#152): say why when the provider did,
+    so a permission problem isn't presented as "try again"."""
+    name = _PROVIDER_NAMES.get(provider, provider)
+    kind = refused.kind if refused is not None else None
+    if kind == "permission":
+        fix = (" The DigitalOcean API token needs the droplet update scope."
+               if provider == "digitalocean" else "")
+        return 502, (f"{name} didn't allow the reboot: the portal's API credentials aren't "
+                     f"permitted to reboot servers. An admin needs to fix that.{fix}")
+    if kind == "busy":
+        return 409, f"{name} is still busy with this server. Try again in a minute."
+    if kind == "not_found":
+        return 409, f"The redirector's cloud server no longer exists at {name}."
+    if kind == "other_environment":
+        return 409, "This server belongs to another environment, so this portal won't reboot it."
+    return 502, "The cloud provider didn't accept the reboot. Try again shortly."
+
+
 @router.post("/{redirector_id}/reboot", response_model=RebootResult)
 async def reboot_redirector(
     redirector_id: str,
@@ -1022,8 +1044,13 @@ async def reboot_redirector(
     await db.commit()
 
     from app.services.cloud_provider_factory import CloudProviderFactory
+    from app.services.cloud_provider_protocol import RebootRefused
+    refused: RebootRefused | None = None
     try:
         ok = await CloudProviderFactory.get_provider(provider, db).reboot_instance(provider_id, hard=hard)
+    except RebootRefused as e:
+        logger.error("Reboot of redirector %s refused (%s): %s", redirector_id, e.kind, e)
+        ok, refused = False, e
     except Exception as e:  # provider misconfigured or unreachable
         logger.error("Reboot of redirector %s failed: %s", redirector_id, e)
         ok = False
@@ -1035,7 +1062,8 @@ async def reboot_redirector(
             .values(last_reboot_at=previous).execution_options(synchronize_session=False)
         )
         await db.commit()
-        raise HTTPException(status_code=502, detail="The cloud provider didn't accept the reboot. Try again shortly.")
+        status_code, detail = _reboot_refusal_response(provider, refused)
+        raise HTTPException(status_code=status_code, detail=detail)
 
     await db.execute(
         update(Redirector).where(Redirector.id == redirector_id)
