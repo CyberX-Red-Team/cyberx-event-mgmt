@@ -127,13 +127,83 @@ async def get_active_event(
             # Requested; Cipherbot hasn't created it yet.
             "discord_invite_pending": bool(not part.discord_invite_code and part.discord_invite_requested_at
                                            and not discord_verified),
+            # Linked, but the bot reported they left the server (#175).
+            "discord_left": bool(current_user.snowflake_id and current_user.discord_left_at),
+            "discord_left_reason": current_user.discord_left_reason if current_user.discord_left_at else None,
+            "discord_can_rejoin": _can_rejoin(current_user, event, part),
         }
+        if participation_data["discord_left"] and part.discord_invite_requested_at and not part.discord_invite_code:
+            participation_data["discord_invite_pending"] = True
 
     return {
         "active": True,
         "event": event_response,
         "participation": participation_data
     }
+
+
+def _can_rejoin(user: User, event, part) -> bool:
+    """A linked user who left (not banned) may ask for a new invite (#175)."""
+    from app.config import get_settings
+    return bool(
+        user.snowflake_id and user.discord_left_at
+        and user.discord_left_reason != "banned"
+        and part is not None and part.suspended_at is None
+        and event.discord_channel_id and not event.is_archived
+        and get_settings().DISCORD_INVITE_ENABLED
+        and not part.discord_invite_requested_at          # already asked
+        and not (part.discord_invite_code and not part.discord_invite_used_at)  # unused invite ready
+    )
+
+
+@router.post("/active/discord-rejoin")
+async def request_discord_rejoin(
+    current_user: User = Depends(get_current_active_user),
+    service: EventService = Depends(get_event_service),
+    db: AsyncSession = Depends(get_db),
+):
+    """Ask for a new single-use Discord invite after leaving the server (#175).
+
+    The user stays linked, so on rejoining the bot restores their roles
+    without another /verify. Cipherbot creates the invite through the usual
+    pending-creation flow; the used one is queued for revocation like an
+    admin reset does.
+    """
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from app.models.audit_log import AuditLog
+    from app.models.event import EventParticipation
+
+    if "discord.view" not in current_user.get_effective_permissions():
+        raise forbidden("Discord isn't available for your account")
+    event = await service.get_active_event()
+    if not event:
+        raise bad_request("There's no active event")
+    part = (await db.execute(
+        select(EventParticipation).where(
+            EventParticipation.user_id == current_user.id,
+            EventParticipation.event_id == event.id,
+        ).with_for_update()
+    )).scalar_one_or_none()
+    if not _can_rejoin(current_user, event, part):
+        raise conflict("A new Discord invite isn't available right now")
+
+    now = datetime.now(timezone.utc)
+    if part.discord_invite_code:
+        # Single-use and already used; the bot deletes it via pending-revocation.
+        part.discord_invite_replaced_code = part.discord_invite_code
+        part.discord_invite_replaced_revoked_at = None
+    part.discord_invite_code = None
+    part.discord_invite_generated_at = None
+    part.discord_invite_used_at = None
+    part.discord_invite_requested_at = now
+    db.add(AuditLog(
+        action="DISCORD_REJOIN_REQUESTED", user_id=current_user.id, resource_type="USER",
+        resource_id=current_user.id, details={"event_id": event.id, "participation_id": part.id},
+    ))
+    await db.commit()
+    return {"success": True, "pending": True,
+            "message": "A new Discord invite is being prepared. It usually takes a few minutes."}
 
 
 @router.get("/{event_id}", response_model=EventResponse)

@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
@@ -216,6 +217,8 @@ async def verify_discord_user(
     now = datetime.now(timezone.utc)
     participation.discord_invite_used_at = now
     participation.discord_verified_at = now
+    user.discord_left_at = None  # back in the server (#175)
+    user.discord_left_reason = None
     await db.commit()
 
     logger.info(
@@ -878,3 +881,89 @@ async def linked_roster(
         discord_ids=ids,
         count=len(ids),
     )
+
+
+
+# ─── Members leaving and rejoining the server (#175) ─────────────────
+
+class MemberLeftRequest(BaseModel):
+    discord_id: str = Field(min_length=1, max_length=32)
+    reason: Literal["left", "kicked", "pruned", "banned"] = "left"
+
+
+class MemberJoinedRequest(BaseModel):
+    discord_id: str = Field(min_length=1, max_length=32)
+
+
+class MembershipResponse(BaseModel):
+    recorded: bool  # False: no portal account is linked to this Discord ID
+
+
+async def _linked_user(db: AsyncSession, discord_id: str) -> User | None:
+    return (await db.execute(
+        select(User).where(User.snowflake_id == discord_id).order_by(User.id).limit(1)
+    )).scalar_one_or_none()
+
+
+def _membership_audit(db: AsyncSession, action: str, user: User, request: Request,
+                      api_key: ServiceAPIKey | None, details: dict) -> None:
+    from app.models.audit_log import AuditLog
+    actor_name = api_key.name if api_key else "env-fallback"
+    db.add(AuditLog(
+        action=action, resource_type="USER", resource_id=user.id,
+        details={"user_id": user.id, **details},
+        ip_address=request.client.host if request.client else None,
+        user_agent=f"bot:{actor_name}",
+    ))
+
+
+@router.post("/member-left", response_model=MembershipResponse)
+async def member_left(
+    body: MemberLeftRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """The bot reports that a member left the guild (left, kicked, pruned, banned).
+
+    Records it on the linked portal user, so their portal offers a Rejoin
+    button instead of "Discord Linked". The link itself is kept: they get
+    their roles back on rejoining without another /verify.
+
+    Idempotent; a repeat report updates the reason. An unlinked Discord ID
+    returns 200 with recorded=false (nothing to do, don't retry).
+    """
+    _check_scope(api_key, "bot.update")
+    user = await _linked_user(db, body.discord_id)
+    if user is None:
+        return MembershipResponse(recorded=False)
+    if user.discord_left_at is None or user.discord_left_reason != body.reason:
+        user.discord_left_at = user.discord_left_at or datetime.now(timezone.utc)
+        user.discord_left_reason = body.reason
+        _membership_audit(db, "DISCORD_MEMBER_LEFT", user, request, api_key, {"reason": body.reason})
+        await db.commit()
+    return MembershipResponse(recorded=True)
+
+
+@router.post("/member-joined", response_model=MembershipResponse)
+async def member_joined(
+    body: MemberJoinedRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    api_key: ServiceAPIKey | None = Depends(require_service_api_key),
+):
+    """The bot reports that a member joined the guild: clears a recorded leave.
+
+    recorded=false when no portal account is linked to this Discord ID.
+    """
+    _check_scope(api_key, "bot.update")
+    user = await _linked_user(db, body.discord_id)
+    if user is None:
+        return MembershipResponse(recorded=False)
+    if user.discord_left_at is not None:
+        reason = user.discord_left_reason
+        user.discord_left_at = None
+        user.discord_left_reason = None
+        _membership_audit(db, "DISCORD_MEMBER_REJOINED", user, request, api_key, {"previous_reason": reason})
+        await db.commit()
+    return MembershipResponse(recorded=True)

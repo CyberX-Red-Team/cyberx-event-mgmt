@@ -419,6 +419,59 @@ IDs are unique and sorted.
 
 ---
 
+### POST /api/bot/member-left
+
+**Scope required:** `bot.update`
+
+The bot reports that a member left the guild. The portal records it on the linked user, and their portal shows "You left the Discord server" with a **Rejoin Discord** button instead of "Discord Linked". The link itself is kept, so on rejoining they get their roles back (role reconcile, verified role) without another `/verify`.
+
+```json
+{"discord_id": "111111111111111111", "reason": "left"}
+```
+
+`reason` is one of `left` (default), `kicked`, `pruned` (sent by `/prune`), or `banned` (no Rejoin button is offered).
+
+#### Response `200 OK`
+
+```json
+{"recorded": true}
+```
+
+`recorded: false` means no portal account is linked to that Discord ID: nothing to do, don't retry.
+
+#### Notes
+
+- Idempotent. A repeat report keeps the first leave time and updates the reason (for example `left` followed by `banned`).
+- Send it from the member-remove handler (and from `/prune` with `pruned`). Any other status (401/403/422/5xx) can be retried or logged; it must never block the handler.
+
+---
+
+### POST /api/bot/member-joined
+
+**Scope required:** `bot.update`
+
+The bot reports that a member joined the guild. Clears a recorded leave for the linked user, so their portal shows "Discord Linked" again.
+
+```json
+{"discord_id": "111111111111111111"}
+```
+
+#### Response `200 OK`
+
+```json
+{"recorded": true}
+```
+
+`recorded: false` when no portal account is linked to that Discord ID (a new member who hasn't verified yet).
+
+#### Notes
+
+- Send it from the member-join handler for every member; the portal ignores unlinked IDs.
+- A successful `/verify` and an admin invite regeneration also clear a recorded leave.
+- **Rejoining:** the participant's Rejoin button requests a new invite through the usual flow (`/invites/pending-creation` → `/invites/created`). The used invite is queued in `/invites/pending-revocation` like an admin reset (Discord answers 404; report it revoked as usual).
+
+---
+
 ## Common Error Responses
 
 All errors return JSON with a `detail` field:

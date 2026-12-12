@@ -96,6 +96,10 @@ class User(Base):
     # Discord Integration
     discord_username = Column(String(255), nullable=True)
     snowflake_id = Column(String(100), nullable=True)
+    # Set when the bot reports a linked user left the server (#175): left,
+    # kicked, pruned or banned. Cleared when they rejoin or re-verify.
+    discord_left_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    discord_left_reason = Column(String(20), nullable=True)
 
     # Communication Tracking
     invite_sent = Column(TIMESTAMP(timezone=True), nullable=True)

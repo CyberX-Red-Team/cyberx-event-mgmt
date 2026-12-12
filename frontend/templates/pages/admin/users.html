@@ -1346,7 +1346,7 @@ function renderUsersTable() {
             <td>${escapeHtml(user.email)}</td>
             <td class="text-center">${user.country ? `<span title="${escapeHtml(user.country)}" style="font-size: 1.5rem; cursor: help;">${getCountryFlag(user.country)}</span>` : '<span class="text-muted">-</span>'}</td>
             <td>${getEmailStatusBadge(user.email_status)}</td>
-            <td class="small">${user.discord_username ? escapeHtml(user.discord_username) : '<span class="text-muted">—</span>'}
+            <td class="small">${user.discord_username ? escapeHtml(user.discord_username) : '<span class="text-muted">—</span>'}${user.discord_left_at ? ` <span class="badge bg-warning text-dark" title="${({left: 'Left', kicked: 'Kicked from', pruned: 'Pruned from', banned: 'Banned from'})[user.discord_left_reason] || 'Left'} the Discord server on ${new Date(user.discord_left_at).toLocaleDateString()} (reported by the bot)">Left Discord</span>` : ''}
                 ${canManageDiscordLabels ? `<div class="discord-labels mt-1" data-user-id="${user.id}"></div>` : ''}
             </td>
             <td>${getRoleBadge(user)}</td>
