@@ -47,6 +47,8 @@ class UserResponse(BaseModel):
     pandas_username: Optional[str] = None
     discord_username: Optional[str] = None
     snowflake_id: Optional[str] = None
+    discord_left_at: Optional[datetime] = None  # bot reported they left the server (#175)
+    discord_left_reason: Optional[str] = None
 
     # VPN status
     has_vpn: bool = False

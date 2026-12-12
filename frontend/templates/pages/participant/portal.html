@@ -1146,6 +1146,24 @@ function hasPermission(perm) {
     return currentUser.permissions.indexOf(perm) !== -1;
 }
 
+// Ask for a new Discord invite after leaving the server (#175)
+async function requestDiscordRejoin(btn) {
+    btn.disabled = true;
+    try {
+        const response = await csrfFetch('/api/events/active/discord-rejoin', { method: 'POST' });
+        const result = await response.json();
+        if (response.ok) {
+            showToast(result.message || 'A new Discord invite is being prepared', 'success');
+        } else {
+            showToast(result.detail || 'Could not request a new invite', 'danger');
+        }
+    } catch (error) {
+        console.error('Failed to request a Discord invite:', error);
+        showToast('Could not request a new invite', 'danger');
+    }
+    await loadEventInfo();
+}
+
 async function loadEventInfo() {
     var loadingState = document.getElementById('eventLoadingState');
     var detailsState = document.getElementById('eventDetailsState');
@@ -1190,7 +1208,7 @@ async function loadEventInfo() {
             // Show Discord card if user has an invite
             var discordCard = document.getElementById('discordCard');
             var discordContent = document.getElementById('discordContent');
-            if (data.participation && (data.participation.discord_invite_link || data.participation.discord_joined || data.participation.discord_verified || data.participation.discord_invite_pending)) {
+            if (data.participation && (data.participation.discord_invite_link || data.participation.discord_joined || data.participation.discord_verified || data.participation.discord_invite_pending || data.participation.discord_left)) {
                 discordCard.style.display = 'block';
                 if (data.participation.discord_invite_pending) {
                     // Requested; the Discord bot creates the invite within a few minutes
@@ -1206,6 +1224,39 @@ async function loadEventInfo() {
                                 <div class="small text-muted">This usually takes a few minutes. Refresh this page to see your invite link.</div>
                             </div>
                         </div>
+                    `;
+                } else if (data.participation.discord_left) {
+                    // Linked, but they left the server (#175): offer a way back in
+                    const p = data.participation;
+                    let action = '';
+                    if (p.discord_invite_link) {
+                        action = `<a href="${escapeAttr(p.discord_invite_link)}" target="_blank" rel="noopener" class="btn btn-sm btn-primary mt-3">
+                                      <i data-feather="log-in" class="feather-sm"></i> Rejoin Discord
+                                  </a>
+                                  <div class="small text-muted mt-2">Your account is still linked: no need to /verify again.</div>`;
+                    } else if (p.discord_can_rejoin) {
+                        action = `<button class="btn btn-sm btn-primary mt-3" onclick="requestDiscordRejoin(this)">
+                                      <i data-feather="log-in" class="feather-sm"></i> Rejoin Discord
+                                  </button>`;
+                    } else if (p.discord_left_reason !== 'banned') {
+                        action = `<div class="small text-muted mt-2">Contact the organisers if you need a new invite.</div>`;
+                    }
+                    const heading = p.discord_left_reason === 'banned'
+                        ? 'You were removed from the Discord server'
+                        : 'You left the Discord server';
+                    discordContent.innerHTML = `
+                        <div class="d-flex align-items-center p-3 bg-light rounded">
+                            <div class="flex-shrink-0">
+                                <div class="rounded-circle bg-warning bg-opacity-10 p-2">
+                                    <i data-feather="log-out" class="text-warning"></i>
+                                </div>
+                            </div>
+                            <div class="ms-3">
+                                <div class="fw-bold text-warning">${heading}</div>
+                                <div class="small text-muted">Your Discord account is still linked to your profile</div>
+                            </div>
+                        </div>
+                        ${action}
                     `;
                 } else if (data.participation.discord_verified) {
                     // Fully linked — joined Discord and verified via bot
