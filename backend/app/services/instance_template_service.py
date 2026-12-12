@@ -296,6 +296,25 @@ class InstanceTemplateService:
         )
         return result.scalar() or 0
 
+    async def check_provider_headroom(self, provider: str, requested: int) -> Tuple[bool, str, int, int]:
+        """Can ``requested`` more instances be created on ``provider`` within its cap?
+
+        For admin creates that don't use a template (#129). All or nothing: a
+        request that would go past the cap is refused whole. A cap of 0 (or unset)
+        means unlimited.
+
+        Returns:
+            (ok, reason, cap, current)
+        """
+        cap = await self.get_provider_max_instances(provider)
+        current = await self.get_provider_instance_count(provider)
+        if cap > 0 and current + requested > cap:
+            return False, (
+                f"Creating {requested} {provider} instance(s) would exceed the {provider} "
+                f"cap of {cap} (currently {current})."
+            ), cap, current
+        return True, "", cap, current
+
     async def get_provider_max_instances(self, provider: str) -> int:
         """Get maximum instances allowed for a provider.
 
