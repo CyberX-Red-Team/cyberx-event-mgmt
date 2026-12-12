@@ -2836,6 +2836,8 @@ async def regenerate_discord_invite(
     # Clear linked Discord identity so portal stops showing "Discord Linked"
     user.discord_username = None
     user.snowflake_id = None
+    user.discord_left_at = None  # the link is gone, so is its leave record (#175)
+    user.discord_left_reason = None
 
     await db.commit()
 
