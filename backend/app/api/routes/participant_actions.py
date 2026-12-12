@@ -11,6 +11,7 @@ from app.models.event import Event
 from app.models.participant_action import ParticipantAction, ActionStatus
 from app.dependencies import get_current_user
 from app.services.audit_service import AuditService
+from app.services import action_deadline_service as deadlines
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/participants/actions", tags=["participant-actions"])
@@ -32,6 +33,7 @@ class ActionListResponse(BaseModel):
     responded_at: Optional[datetime]
     response_note: Optional[str]
     deadline: Optional[datetime]
+    deadline_strict: bool = False
     created_at: datetime
 
 
@@ -41,6 +43,7 @@ async def get_my_actions(
     current_user: User = Depends(get_current_user)
 ):
     """Get all actions assigned to current user."""
+    await deadlines.expire_overdue(db, user_id=current_user.id)
     result = await db.execute(
         select(ParticipantAction)
         .where(ParticipantAction.user_id == current_user.id)
@@ -58,6 +61,7 @@ async def get_my_actions(
             responded_at=action.responded_at,
             response_note=action.response_note,
             deadline=action.deadline,
+            deadline_strict=bool(action.deadline_strict),
             created_at=action.created_at
         )
         for action in actions
@@ -70,6 +74,7 @@ async def get_pending_count(
     current_user: User = Depends(get_current_user)
 ):
     """Get count of pending actions for badge display."""
+    await deadlines.expire_overdue(db, user_id=current_user.id)
     result = await db.execute(
         select(func.count(ParticipantAction.id))
         .where(ParticipantAction.user_id == current_user.id)
@@ -108,6 +113,12 @@ async def respond_to_action(
     action_event = await db.get(Event, action.event_id) if action.event_id else None
     if action_event is not None and action_event.is_archived:
         raise HTTPException(status_code=409, detail="This event is over; the action is closed")
+
+    # A strict deadline closes the action (#137). Lenient deadlines accept late answers.
+    if deadlines.is_past_strict_deadline(action):
+        action.status = ActionStatus.EXPIRED.value
+        await db.commit()
+        raise HTTPException(status_code=409, detail="The deadline for this action has passed")
 
     # Validate status
     if data.status not in [ActionStatus.CONFIRMED.value, ActionStatus.DECLINED.value]:

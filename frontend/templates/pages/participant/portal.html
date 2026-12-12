@@ -2005,8 +2005,11 @@ async function loadPendingActions() {
 
             // Render actions
             const html = pendingActions.map(action => {
+                const strictNote = action.deadline_strict
+                    ? ' <span class="text-muted">(answers after the deadline aren\'t accepted)</span>'
+                    : '';
                 const deadlineHtml = action.deadline
-                    ? `<p class="small text-warning mb-3"><i data-feather="clock" class="feather-sm"></i> Deadline: ${formatDateTime(action.deadline)}</p>`
+                    ? `<p class="small text-warning mb-3"><i data-feather="clock" class="feather-sm"></i> Deadline: ${formatDateTime(action.deadline)}${strictNote}</p>`
                     : '';
                 const descriptionHtml = action.description
                     ? `<p class="small text-muted mb-3">${escapeHtml(action.description)}</p>`
@@ -2083,6 +2086,8 @@ async function respondToAction(actionId, status) {
         } else {
             const error = await response.json();
             showToast(error.detail || 'Failed to respond', 'danger');
+            // Closed meanwhile (strict deadline passed, or the event ended): refresh the list
+            if (response.status === 409) loadPendingActions();
         }
     } catch (error) {
         console.error('Failed to respond to action:', error);

@@ -416,6 +416,16 @@ function renderActionGroups() {
                                 <span class="badge bg-secondary">${stat.action_type}</span>
                                 <span class="ms-2">${formatDateTime(stat.created_at)}</span>
                             </p>
+                            ${stat.deadline ? `
+                            <p class="small mb-2">
+                                <i data-feather="clock" class="feather-sm"></i> Deadline: ${formatDateTime(stat.deadline)}
+                                ${stat.deadline_strict
+                                    ? '<span class="badge bg-dark ms-1" title="Answers after the deadline are refused; unanswered actions expire">Strict</span>'
+                                    : '<span class="badge bg-light text-dark border ms-1" title="Late answers are still accepted">Lenient</span>'}
+                                ${stat.batch_id ? `<button class="btn btn-link btn-sm p-0 ms-2 align-baseline"
+                                    onclick="setDeadlineMode('${escapeHtml(stat.batch_id)}', ${!stat.deadline_strict})">
+                                    Make ${stat.deadline_strict ? 'lenient' : 'strict'}</button>` : ''}
+                            </p>` : ''}
                             <div class="progress progress-thin mb-2">
                                 <div class="progress-bar bg-success" style="width: ${confirmedPercent}%"></div>
                                 <div class="progress-bar bg-danger" style="width: ${declinedPercent}%"></div>
@@ -530,6 +540,34 @@ window.showResponseDetails = function(actionTitle, batchId) {
     feather.replace();
 };
 
+// Switch a batch between a strict and a lenient deadline (#137)
+window.setDeadlineMode = async function(batchId, strict) {
+    const msg = strict
+        ? 'Make this deadline strict?\n\nAnswers after the deadline will be refused, and unanswered actions past it expire now.'
+        : 'Make this deadline lenient?\n\nLate answers will be accepted again, and actions the strict deadline expired reopen as pending.';
+    if (!confirm(msg)) return;
+    try {
+        const response = await csrfFetch('/api/admin/actions/batch-deadline', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ batch_id: batchId, deadline_strict: strict })
+        });
+        const result = await response.json();
+        if (response.ok) {
+            const extra = strict
+                ? (result.expired ? ` ${result.expired} action(s) expired.` : '')
+                : (result.reopened ? ` ${result.reopened} action(s) reopened.` : '');
+            showToast(`Deadline is now ${strict ? 'strict' : 'lenient'}.${extra}`, 'success');
+            await loadActionStatistics();
+        } else {
+            showToast(result.detail || 'Failed to change the deadline', 'danger');
+        }
+    } catch (error) {
+        console.error('Failed to change the deadline:', error);
+        showToast('Failed to change the deadline', 'danger');
+    }
+};
+
 // Revoke action group
 window.revokeActionGroup = async function(batchId, title, pendingCount) {
     if (!confirm(`Revoke ${pendingCount} pending action(s) for "${title}"?\n\nThis will cancel all pending actions in this batch. Already confirmed or declined actions are not affected.`)) {
@@ -633,10 +671,20 @@ window.hideAssignMore = function() {
     updateAssignCount();
 };
 
+// People already in this batch. A revoked (cancelled) action doesn't count:
+// assigning that person again reopens it (#137).
 function getExistingUserIds() {
     return new Set(
         detailedActions
-            .filter(a => a.batch_id === currentModalBatchId)
+            .filter(a => a.batch_id === currentModalBatchId && a.status !== 'cancelled')
+            .map(a => a.user_id)
+    );
+}
+
+function getRevokedUserIds() {
+    return new Set(
+        detailedActions
+            .filter(a => a.batch_id === currentModalBatchId && a.status === 'cancelled')
             .map(a => a.user_id)
     );
 }
@@ -686,6 +734,7 @@ async function fetchParticipants(query) {
 function renderDropdown(users) {
     const dropdown = document.getElementById('tokenDropdown');
     const existingIds = getExistingUserIds();
+    const revokedIds = getRevokedUserIds();
     lastSearchResults = users;
     dropdownHighlightIdx = -1;
 
@@ -704,6 +753,8 @@ function renderDropdown(users) {
             ? '<span class="item-badge badge bg-secondary">Assigned</span>'
             : alreadySelected
             ? '<span class="item-badge badge bg-primary">Selected</span>'
+            : revokedIds.has(user.id)
+            ? '<span class="item-badge badge bg-warning text-dark" title="Their action was revoked. Assigning reopens it.">Revoked</span>'
             : '';
 
         return `<div class="token-dropdown-item ${disabled ? 'disabled' : ''}"
@@ -873,7 +924,7 @@ window.submitAssignMore = async function() {
         const result = await response.json();
 
         if (result.success) {
-            showToast(`Assigned action to ${result.actions_created} participant(s)`, 'success');
+            showToast(result.message || `Assigned action to ${result.actions_created} participant(s)`, 'success');
             if (result.warnings && result.warnings.length) {
                 showToast(result.warnings.join(' '), 'warning');
             }
