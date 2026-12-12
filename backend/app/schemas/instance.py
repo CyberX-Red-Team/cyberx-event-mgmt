@@ -85,6 +85,10 @@ class InstanceResponse(BaseModel):
     notes: Optional[str] = None
     instance_template_id: Optional[int] = None
     instance_template_name: Optional[str] = None  # Computed: template name
+    # Participant list only (#168): whether the event's SSH key logs in to this
+    # instance. False when it got a template's own key (or the event key was
+    # replaced since); None when the instance predates key fingerprints.
+    event_key_access: Optional[bool] = None
 
     # Agent fields
     has_agent: bool = False  # Computed: whether agent token is configured

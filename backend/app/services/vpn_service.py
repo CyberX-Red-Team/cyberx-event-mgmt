@@ -750,7 +750,14 @@ class VPNService:
 
     async def get_instance_vpn(self, instance_id: int) -> Optional[VPNCredential]:
         """
-        Get VPN credential assigned to an instance.
+        Get the VPN credential an instance is using now.
+
+        An agent VPN cycle burns the old credential but keeps its instance
+        link for the audit trail, so an instance can have several linked rows.
+        The current one is the most recently linked: order by
+        assigned_instance_at (set on every instance link; assigned_at is the
+        participant timestamp and is never set here), newest first with NULLs
+        last on every database, then by id.
 
         Args:
             instance_id: Instance ID to look up
@@ -763,7 +770,10 @@ class VPNService:
             .where(
                 VPNCredential.assigned_to_instance_id == instance_id,
             )
-            .order_by(VPNCredential.assigned_at.desc())
+            .order_by(
+                VPNCredential.assigned_instance_at.desc().nulls_last(),
+                VPNCredential.id.desc(),
+            )
             .limit(1)
         )
         return result.scalar_one_or_none()

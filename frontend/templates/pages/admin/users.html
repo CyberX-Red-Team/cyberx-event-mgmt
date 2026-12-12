@@ -758,7 +758,17 @@
 
                     <div class="mb-3">
                         <label class="form-label">Deadline (Optional)</label>
-                        <input type="datetime-local" class="form-control" id="actionDeadline">
+                        <input type="datetime-local" class="form-control" id="actionDeadline"
+                               onchange="document.getElementById('actionDeadlineStrict').disabled = !this.value">
+                        <div class="form-check mt-2">
+                            <input class="form-check-input" type="checkbox" id="actionDeadlineStrict" disabled>
+                            <label class="form-check-label" for="actionDeadlineStrict">Strict deadline</label>
+                        </div>
+                        <div class="form-text">
+                            Strict: answers after the deadline aren't accepted and the action closes as expired.
+                            Otherwise the deadline is shown but late answers are still accepted.
+                            The time is in your browser's time zone.
+                        </div>
                     </div>
 
                     <div class="mb-3">
@@ -2331,6 +2341,7 @@ window.submitAssignAction = async function() {
     const title = document.getElementById('actionTitle').value;
     const description = document.getElementById('actionDescription').value;
     const deadline = document.getElementById('actionDeadline').value;
+    const deadlineStrict = !!deadline && document.getElementById('actionDeadlineStrict').checked;
     const sendNotification = document.getElementById('sendNotification').checked;
     const emailTemplateId = document.getElementById('actionEmailTemplate').value;
 
@@ -2347,7 +2358,10 @@ window.submitAssignAction = async function() {
                 action_type: actionType,
                 title: title,
                 description: description || null,
-                deadline: deadline || null,
+                // datetime-local has no time zone: send it as UTC so the server
+                // doesn't read the admin's local time as UTC (#137)
+                deadline: deadline ? new Date(deadline).toISOString() : null,
+                deadline_strict: deadlineStrict,
                 user_ids: Array.from(selectedUsers),
                 send_notification: sendNotification,
                 email_template_id: emailTemplateId ? parseInt(emailTemplateId) : null
@@ -2362,6 +2376,7 @@ window.submitAssignAction = async function() {
             }
             bootstrap.Modal.getInstance(document.getElementById('assignActionModal')).hide();
             document.getElementById('assignActionForm').reset();
+            document.getElementById('actionDeadlineStrict').disabled = true;
             document.getElementById('assignActionError').classList.add('d-none');
         } else {
             const error = await response.json();

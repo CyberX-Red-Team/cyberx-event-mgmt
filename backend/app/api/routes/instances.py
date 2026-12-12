@@ -18,6 +18,10 @@ from app.services.openstack_service import OpenStackService
 from app.services.digitalocean_service import DigitalOceanService
 from app.services.instance_service import InstanceDeletionError, InstanceService
 from app.services.redirector_service import RedirectorService
+from app.services.instance_template_service import InstanceTemplateService
+from app.utils.provisioning import (
+    PROVIDER_LOCK_NS, ProvisioningBusy, provider_lock_key, provision_lock,
+)
 from app.schemas.instance import (
     InstanceCreate,
     InstanceBulkCreate,
@@ -100,31 +104,45 @@ async def create_instance(
     current_user: User = Depends(require_permission("instances.provision", "instances.view_all")),
     service: InstanceService = Depends(get_instance_service),
 ):
-    """Create a single instance on any cloud provider."""
-    try:
-        # Normalize size parameter (support both flavor_id and size_slug)
-        size = data.size_slug or data.flavor_id
+    """Create a single instance on any cloud provider.
 
-        instance = await service.create_and_track_instance(
-            name=data.name,
-            provider=data.provider,
-            size=size,
-            image=data.image_id,
-            region=data.region,  # DigitalOcean only
-            network=data.network_id,  # OpenStack only
-            key_name=data.key_name,
-            template_id=data.cloud_init_template_id,
-            license_product_id=data.license_product_id,
-            event_id=data.event_id,
-            assigned_to_user_id=data.assigned_to_user_id,
-            created_by_user_id=current_user.id,
-            ssh_public_key=data.ssh_public_key,
+    Respects the provider cap from admin Settings (#129); 409 at the cap.
+    """
+    # Normalize size parameter (support both flavor_id and size_slug)
+    size = data.size_slug or data.flavor_id
+    try:
+        async with provision_lock(db, PROVIDER_LOCK_NS, provider_lock_key(data.provider)):
+            ok, reason, cap, current = await InstanceTemplateService(db).check_provider_headroom(
+                data.provider, 1
+            )
+            if not ok:
+                raise HTTPException(status_code=409, detail=reason)
+            try:
+                instance = await service.create_and_track_instance(
+                    name=data.name,
+                    provider=data.provider,
+                    size=size,
+                    image=data.image_id,
+                    region=data.region,  # DigitalOcean only
+                    network=data.network_id,  # OpenStack only
+                    key_name=data.key_name,
+                    template_id=data.cloud_init_template_id,
+                    license_product_id=data.license_product_id,
+                    event_id=data.event_id,
+                    assigned_to_user_id=data.assigned_to_user_id,
+                    created_by_user_id=current_user.id,
+                    ssh_public_key=data.ssh_public_key,
+                )
+            except ValueError as e:
+                raise bad_request(str(e))
+            except Exception as e:
+                logger.error("Failed to create instance: %s", e)
+                raise server_error("Failed to create instance")
+    except ProvisioningBusy:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Another {data.provider} instance is being created. Try again in a moment.",
         )
-    except ValueError as e:
-        raise bad_request(str(e))
-    except Exception as e:
-        logger.error("Failed to create instance: %s", e)
-        raise server_error("Failed to create instance")
 
     audit = AuditService(db)
     await audit.log_instance_create(
@@ -135,6 +153,8 @@ async def create_instance(
             "provider": data.provider,
             "event_id": data.event_id,
             "assigned_to_user_id": data.assigned_to_user_id,
+            "provider_cap": cap,
+            "provider_count_before": current,
         },
         ip_address=request.client.host if request.client else None,
     )
@@ -150,23 +170,40 @@ async def bulk_create_instances(
     current_user: User = Depends(require_permission("instances.provision", "instances.view_all")),
     service: OpenStackService = Depends(get_openstack_service),
 ):
-    """Bulk create instances."""
+    """Bulk create OpenStack instances.
+
+    Respects the OpenStack provider cap from admin Settings (#129): a request
+    that would go past it is refused whole (409), nothing is created.
+    """
+    provider = "openstack"  # this route always uses OpenStackService
     try:
-        success_count, errors = await service.bulk_create_instances(
-            count=data.count,
-            name_prefix=data.name_prefix,
-            flavor_id=data.flavor_id,
-            image_id=data.image_id,
-            network_id=data.network_id,
-            key_name=data.key_name,
-            template_id=data.cloud_init_template_id,
-            license_product_id=data.license_product_id,
-            event_id=data.event_id,
-            created_by_user_id=current_user.id,
-            ssh_public_key=data.ssh_public_key,
+        async with provision_lock(db, PROVIDER_LOCK_NS, provider_lock_key(provider)):
+            ok, reason, cap, current = await InstanceTemplateService(db).check_provider_headroom(
+                provider, data.count
+            )
+            if not ok:
+                raise HTTPException(status_code=409, detail=reason)
+            try:
+                success_count, errors = await service.bulk_create_instances(
+                    count=data.count,
+                    name_prefix=data.name_prefix,
+                    flavor_id=data.flavor_id,
+                    image_id=data.image_id,
+                    network_id=data.network_id,
+                    key_name=data.key_name,
+                    template_id=data.cloud_init_template_id,
+                    license_product_id=data.license_product_id,
+                    event_id=data.event_id,
+                    created_by_user_id=current_user.id,
+                    ssh_public_key=data.ssh_public_key,
+                )
+            except ValueError as e:
+                raise bad_request(str(e))
+    except ProvisioningBusy:
+        raise HTTPException(
+            status_code=409,
+            detail="Another OpenStack instance request is being processed. Try again in a moment.",
         )
-    except ValueError as e:
-        raise bad_request(str(e))
 
     audit = AuditService(db)
     await audit.log_bulk_instance_create(
@@ -175,8 +212,10 @@ async def bulk_create_instances(
             "count": data.count,
             "success_count": success_count,
             "name_prefix": data.name_prefix,
-            "provider": "openstack",
+            "provider": provider,
             "event_id": data.event_id,
+            "provider_cap": cap,
+            "provider_count_before": current,
         },
         ip_address=request.client.host if request.client else None,
     )

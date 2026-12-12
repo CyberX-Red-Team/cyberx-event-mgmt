@@ -26,7 +26,8 @@ MAX_BULK = 1000
 
 
 class DiscordRoleRule(BaseModel):
-    event_statuses: list[str] = Field(default_factory=list)
+    event_statuses: list[str] = Field(default_factory=list)  # for the active event
+    any_event_statuses: list[str] = Field(default_factory=list)  # for any event (#170)
     verified: bool = False
     platform_role_ids: list[int] = Field(default_factory=list)
 

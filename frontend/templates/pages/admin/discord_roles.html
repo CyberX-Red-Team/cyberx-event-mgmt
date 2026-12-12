@@ -138,6 +138,12 @@
                     <div class="col-md-4">
                         <div class="small fw-semibold mb-1">Active-event status</div>
                         <div id="fStatuses"></div>
+                        <div class="small fw-semibold mt-3 mb-1">
+                            Any-event status
+                            <i data-feather="info" class="feather-sm text-muted"
+                               title="Matches people with this status for any event, past (archived included) or current. Unlike active-event status, it still matches between events, so it suits a baseline server role."></i>
+                        </div>
+                        <div id="fAnyStatuses"></div>
                     </div>
                     <div class="col-md-4">
                         <div class="small fw-semibold mb-1">Discord</div>
@@ -222,6 +228,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('fStatuses').innerHTML = STATUSES.map(([v, l]) => `
         <div class="form-check"><input class="form-check-input f-status" type="checkbox" value="${v}" id="st-${v}">
         <label class="form-check-label small" for="st-${v}">${l}</label></div>`).join('');
+    document.getElementById('fAnyStatuses').innerHTML = STATUSES.map(([v, l]) => `
+        <div class="form-check"><input class="form-check-input f-any-status" type="checkbox" value="${v}" id="ast-${v}">
+        <label class="form-check-label small" for="ast-${v}">${l} for any event</label></div>`).join('');
     await Promise.all([loadPlatformRoles(), loadLabels()]);
 });
 
@@ -264,6 +273,10 @@ function ruleSummary(rule) {
     if (rule.event_statuses) {
         const names = rule.event_statuses.map(s => (STATUSES.find(x => x[0] === s) || [s, s])[1]);
         parts.push(names.join(' or ') + ' for active event');
+    }
+    if (rule.any_event_statuses) {
+        const names = rule.any_event_statuses.map(s => (STATUSES.find(x => x[0] === s) || [s, s])[1]);
+        parts.push(names.join(' or ') + ' for any event');
     }
     if (rule.verified) parts.push('verified in Discord');
     if (rule.platform_role_ids) {
@@ -326,6 +339,7 @@ function openEditModal(id) {
     document.getElementById('fActive').checked = l ? l.is_active : true;
     const rule = (l && l.rule) || {};
     document.querySelectorAll('.f-status').forEach(cb => { cb.checked = (rule.event_statuses || []).includes(cb.value); });
+    document.querySelectorAll('.f-any-status').forEach(cb => { cb.checked = (rule.any_event_statuses || []).includes(cb.value); });
     document.getElementById('fVerified').checked = !!rule.verified;
     document.querySelectorAll('.f-prole').forEach(cb => { cb.checked = (rule.platform_role_ids || []).includes(parseInt(cb.value)); });
     document.getElementById('editError').style.display = 'none';
@@ -335,10 +349,11 @@ function openEditModal(id) {
 async function saveLabel() {
     const rule = {
         event_statuses: [...document.querySelectorAll('.f-status:checked')].map(cb => cb.value),
+        any_event_statuses: [...document.querySelectorAll('.f-any-status:checked')].map(cb => cb.value),
         verified: document.getElementById('fVerified').checked,
         platform_role_ids: [...document.querySelectorAll('.f-prole:checked')].map(cb => parseInt(cb.value)),
     };
-    const hasRule = rule.event_statuses.length || rule.verified || rule.platform_role_ids.length;
+    const hasRule = rule.event_statuses.length || rule.any_event_statuses.length || rule.verified || rule.platform_role_ids.length;
     const body = {
         name: document.getElementById('fName').value.trim(),
         discord_role_id: document.getElementById('fSnowflake').value.trim(),

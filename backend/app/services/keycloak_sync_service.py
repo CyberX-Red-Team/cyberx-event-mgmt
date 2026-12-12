@@ -87,6 +87,25 @@ async def queue_keycloak_state_sync(
     await KeycloakSyncService(db).queue_user_sync(user.id, user.pandas_username, None, op)
 
 
+async def queue_keycloak_password_sync(db: AsyncSession, user: User, password: str) -> bool:
+    """Queue UPDATE_PASSWORD so the user's Keycloak password matches the portal's.
+
+    Same gate as queue_keycloak_state_sync: only when Keycloak sync is configured
+    (PASSWORD_SYNC_ENABLED and KEYCLOAK_URL) and the user has a Keycloak username.
+    Marks the user unsynced. Doesn't commit. Returns whether a row was queued.
+    """
+    settings = get_settings()
+    if not (settings.PASSWORD_SYNC_ENABLED and settings.KEYCLOAK_URL):
+        return False
+    if not user.pandas_username:  # no Keycloak account was ever made
+        return False
+    await KeycloakSyncService(db).queue_user_sync(
+        user.id, user.pandas_username, password, SyncOperation.UPDATE_PASSWORD
+    )
+    user.keycloak_synced = False
+    return True
+
+
 class KeycloakSyncService:
     """Service for syncing user credentials to Keycloak."""
 
