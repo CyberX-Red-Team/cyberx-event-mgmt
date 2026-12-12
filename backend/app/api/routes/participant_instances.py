@@ -28,6 +28,7 @@ from app.schemas.instance_template import (
 from app.schemas.instance import InstanceResponse, InstanceListResponse
 from app.services.redirector_service import RedirectorService
 from app.utils.provisioning import ProvisioningBusy, is_sponsor, provisioning_open
+from app.utils.ssh_keys import public_key_fingerprint
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/participants", tags=["Participant Portal"])
@@ -180,6 +181,20 @@ async def provision_instance(
     return InstanceResponse.model_validate(instance)
 
 
+def _event_key_access(instance: Instance) -> Optional[bool]:
+    """Whether the event's SSH key (the one participants download) logs in (#168).
+
+    The instance saved the fingerprint of the key cloud-init put on it. It
+    differs from the event key's when the template has its own key, or when
+    the event key was replaced since. None for instances without a fingerprint.
+    """
+    if not instance.ssh_key_fingerprint:
+        return None
+    event = instance.event
+    event_fp = public_key_fingerprint(event.ssh_public_key) if event else None
+    return event_fp == instance.ssh_key_fingerprint
+
+
 @router.get("/instances", response_model=InstanceListResponse)
 async def list_my_instances(
     page: int = Query(1, ge=1),
@@ -243,6 +258,7 @@ async def list_my_instances(
             item_dict["created_by_username"] = instance.created_by.pandas_username or instance.created_by.email
         if instance.instance_template:
             item_dict["instance_template_name"] = instance.instance_template.name
+        item_dict["event_key_access"] = _event_key_access(instance)
 
         items.append(InstanceResponse(**item_dict))
 
