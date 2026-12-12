@@ -11,6 +11,7 @@ instance provisioning (#35) reuse the same helpers:
 """
 import asyncio
 import time
+import zlib
 from contextlib import asynccontextmanager
 
 from sqlalchemy import inspect as sa_inspect, text
@@ -18,6 +19,12 @@ from sqlalchemy import inspect as sa_inspect, text
 # Advisory-lock namespaces (first argument of the two-key pg advisory lock).
 USER_REDIRECTOR_LOCK_NS = 128001  # key: user id
 TEMPLATE_LOCK_NS = 35001          # key: template id (#35)
+PROVIDER_LOCK_NS = 129001         # key: provider_lock_key(provider) (#129)
+
+
+def provider_lock_key(provider: str) -> int:
+    """Stable int key for a provider name (advisory-lock keys are ints)."""
+    return zlib.crc32((provider or "").lower().encode()) & 0x7FFFFFFF
 
 
 # App setting: max non-deleted redirector instances per non-admin user. 0 = unlimited.
