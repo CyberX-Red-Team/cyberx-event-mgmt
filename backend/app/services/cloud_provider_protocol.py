@@ -2,6 +2,26 @@
 from typing import Protocol, Optional
 
 
+class RebootRefused(Exception):
+    """A provider refused a reboot for a known reason (#152), so the route can say why.
+
+    kind is one of:
+      - "permission": the API credentials aren't allowed to reboot (401/403);
+      - "busy": another action is in progress on the server (retrying later helps);
+      - "not_found": the server doesn't exist at the provider;
+      - "other_environment": the server is tagged for another environment.
+    Failures with no known reason still return False from reboot_instance.
+    """
+
+    KINDS = ("permission", "busy", "not_found", "other_environment")
+
+    def __init__(self, kind: str, detail: str = ""):
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown RebootRefused kind: {kind}")
+        super().__init__(detail or kind)
+        self.kind = kind
+
+
 class CloudProviderInterface(Protocol):
     """Protocol defining the contract for cloud provider services.
 
@@ -61,7 +81,10 @@ class CloudProviderInterface(Protocol):
 
         Returns:
             True if the provider accepted the request (the reboot itself is
-            asynchronous), False otherwise
+            asynchronous), False for a failure with no known reason
+
+        Raises:
+            RebootRefused: the provider refused for a known reason (see its kinds)
         """
         ...
 

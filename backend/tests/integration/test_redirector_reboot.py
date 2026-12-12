@@ -21,6 +21,7 @@ from app.api.routes.redirectors import REBOOT_COOLDOWN_SECONDS
 from app.models.audit_log import AuditLog
 from app.models.instance import Instance
 from app.models.redirector import Redirector, StreamConfig
+from app.services.cloud_provider_protocol import RebootRefused
 from app.services.digitalocean_service import DigitalOceanService
 from app.services.openstack_service import OpenStackService
 from app.utils.security import hash_password
@@ -42,6 +43,8 @@ def reboots(monkeypatch):
     def make(name):
         async def fake(self, instance_id, hard=False):
             calls.append((name, instance_id, hard))
+            if result.get("refuse"):
+                raise RebootRefused(result["refuse"])
             return result["ok"]
         return fake
 
@@ -223,6 +226,26 @@ async def test_provider_failure_is_502_and_gives_cooldown_back(client, db_sessio
     assert len(reboots.calls) == 2
 
 
+@pytest.mark.parametrize("kind,status,phrase", [
+    ("permission", 502, "droplet update scope"),
+    ("busy", 409, "still busy"),
+    ("not_found", 409, "no longer exists"),
+    ("other_environment", 409, "another environment"),
+])
+async def test_refusal_reason_is_explained_and_gives_cooldown_back(
+        client, db_session, invitee_user, reboots, kind, status, phrase):
+    r, _ = await _redirector(db_session, invitee_user)
+    await _as(client, invitee_user, "invitee123")
+    reboots.result["refuse"] = kind
+
+    resp = await _reboot(client, r.id)
+
+    assert resp.status_code == status, resp.text
+    assert phrase in resp.json()["detail"]
+    assert "Try again shortly" not in resp.json()["detail"]
+    assert (await _fresh(db_session, r.id)).last_reboot_at is None
+
+
 async def test_last_reboot_at_in_api_output(client, db_session, invitee_user, reboots):
     r, _ = await _redirector(db_session, invitee_user)
     await _as(client, invitee_user, "invitee123")
@@ -262,13 +285,44 @@ async def test_digitalocean_refuses_other_environments_droplet(do_service):
     post = AsyncMock(return_value=httpx.Response(201, json={}))
     with patch.object(httpx.AsyncClient, "get", new=_droplet(["cyberx", "env:production"])), \
          patch.object(httpx.AsyncClient, "post", new=post):
-        assert await do_service.reboot_instance("1") is False
+        with pytest.raises(RebootRefused) as e:
+            await do_service.reboot_instance("1")
+    assert e.value.kind == "other_environment"
     post.assert_not_awaited()
 
 
 async def test_digitalocean_missing_droplet_is_failure(do_service):
+    post = AsyncMock(return_value=httpx.Response(404, json={}))
     with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=httpx.Response(404, json={}))), \
-         patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(404, json={}))):
+         patch.object(httpx.AsyncClient, "post", new=post):
+        with pytest.raises(RebootRefused) as e:
+            await do_service.reboot_instance("1")
+    assert e.value.kind == "not_found"
+    post.assert_not_awaited()
+
+
+@pytest.mark.parametrize("code,kind", [(403, "permission"), (401, "permission"), (422, "busy"), (404, "not_found")])
+async def test_digitalocean_action_refusals_say_why(do_service, code, kind):
+    with patch.object(httpx.AsyncClient, "get", new=_droplet(["cyberx", "env:staging"])), \
+         patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(code, json={}))):
+        with pytest.raises(RebootRefused) as e:
+            await do_service.reboot_instance("1")
+    assert e.value.kind == kind
+
+
+async def test_digitalocean_lookup_forbidden_is_permission(do_service):
+    post = AsyncMock()
+    with patch.object(httpx.AsyncClient, "get", new=AsyncMock(return_value=httpx.Response(403, json={}))), \
+         patch.object(httpx.AsyncClient, "post", new=post):
+        with pytest.raises(RebootRefused) as e:
+            await do_service.reboot_instance("1")
+    assert e.value.kind == "permission"
+    post.assert_not_awaited()
+
+
+async def test_digitalocean_unknown_failure_is_false(do_service):
+    with patch.object(httpx.AsyncClient, "get", new=_droplet(["cyberx", "env:staging"])), \
+         patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(500, json={}))):
         assert await do_service.reboot_instance("1") is False
 
 
@@ -284,11 +338,22 @@ async def test_openstack_reboot_action(monkeypatch, hard, kind):
     assert post.call_args.kwargs["json"] == {"reboot": {"type": kind}}
 
 
-async def test_openstack_rejected_reboot_is_failure(monkeypatch):
+@pytest.mark.parametrize("code,kind", [(409, "busy"), (403, "permission"), (401, "permission"), (404, "not_found")])
+async def test_openstack_refusals_say_why(monkeypatch, code, kind):
     svc = OpenStackService(session=None)
     monkeypatch.setattr(svc, "_ensure_authenticated", AsyncMock())
     svc._nova_url = "https://nova.example.org/v2.1"
-    with patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(409))):
+    with patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(code))):
+        with pytest.raises(RebootRefused) as e:
+            await svc.reboot_instance("abc")
+    assert e.value.kind == kind
+
+
+async def test_openstack_unknown_failure_is_false(monkeypatch):
+    svc = OpenStackService(session=None)
+    monkeypatch.setattr(svc, "_ensure_authenticated", AsyncMock())
+    svc._nova_url = "https://nova.example.org/v2.1"
+    with patch.object(httpx.AsyncClient, "post", new=AsyncMock(return_value=httpx.Response(500))):
         assert await svc.reboot_instance("abc") is False
 
 
