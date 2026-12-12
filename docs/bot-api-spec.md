@@ -352,6 +352,7 @@ Platform-managed Discord roles are **labels**, defined by admins in the portal. 
 
 - **its rule matches them.** The fields that are set must all match:
   - participation status for the active event (`confirmed`, `invited`, `declined`, `no_response`);
+  - participation status for **any** event, past (archived included) or current. Use this for a role that should last between events, such as a baseline server role ("confirmed for any event");
   - verified (`/verify`) for the active event;
   - holds one of the given platform roles;
 - **or an admin assigned it by hand.** For an *event* label, the assignment is for the active event only. For a *persistent* label, it lasts until removed.
@@ -383,7 +384,7 @@ Never add or remove a Discord role that isn't in `managed_role_ids`. A member mi
 
 #### Notes
 
-- **Between seasons** (no active event), event labels and event-based rules match nobody. The bot removes those roles, and persistent labels stay. This is expected, not an error.
+- **Between seasons** (no active event), event labels and rules on the active event's status or verification match nobody. The bot removes those roles. Persistent labels stay, and so do labels whose rule only uses any-event status or platform roles. This is expected, not an error.
 - A **non-200** response must **not** be treated as an empty roster. Skip reconciliation on any error, as with `verified-roster`.
 - Deleting a label in the portal removes it from `managed_role_ids`, and the bot then leaves that Discord role as it is. To take a role off everyone, remove the label's rule and assignments first and let one reconcile cycle run.
 - **Cloudflare safety:** throttle role edits and cap changes per cycle, as for the verified role.

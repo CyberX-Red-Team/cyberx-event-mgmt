@@ -325,3 +325,105 @@ async def test_legacy_role_change_keeps_custom_role_of_same_base_type(
     db_session.expire_all()
     fresh = (await db_session.execute(select(User).where(User.id == u.id))).scalar_one()
     assert fresh.role_id == roles["staff"].id
+
+
+# ─── any-event status rule (#170) ────────────────────────────────────
+
+async def _past_event(db, name, year):
+    from tests.personal_data_seed import make_event
+    return await make_event(db, name, year=year, is_active=False, is_archived=True)
+
+
+async def test_any_event_status_matches_past_events_between_seasons(client, db_session, bot, roles, active_event):
+    member = await _label(db_session, "Member", RED, rule={"any_event_statuses": ["confirmed"]})
+    past = await _past_event(db_session, "Past Season", 2024)
+    alumni = await _linked(db_session, "alumni.r@example.org", roles["invitee"])
+    declined = await _linked(db_session, "declined.r@example.org", roles["invitee"])
+    first_timer = await _linked(db_session, "first.r@example.org", roles["invitee"])
+    never = await _linked(db_session, "never.r@example.org", roles["invitee"])
+    gone = await _linked(db_session, "gone2.r@example.org", roles["invitee"], is_active=False)
+    await _participate(db_session, alumni, past, "confirmed")
+    await _participate(db_session, alumni, active_event, "invited")  # not yet confirmed this year
+    await _participate(db_session, declined, past, "declined")
+    await _participate(db_session, first_timer, active_event, "confirmed")
+    await _participate(db_session, gone, past, "confirmed")
+
+    _, by_id = await _roster(client, bot)
+    assert by_id.get(alumni.snowflake_id) == [RED]
+    assert by_id.get(first_timer.snowflake_id) == [RED]  # the current event counts too
+    assert declined.snowflake_id not in by_id
+    assert never.snowflake_id not in by_id
+    assert gone.snowflake_id not in by_id  # deactivated users hold nothing
+
+    # Between seasons the role stays, unlike an active-event status rule. (The
+    # request above detached active_event from the test session: use UPDATE.)
+    from sqlalchemy import update
+    await db_session.execute(update(Event).where(Event.id == active_event.id).values(is_active=False))
+    await db_session.commit()
+    body, by_id = await _roster(client, bot)
+    assert body["active_event"] is None
+    assert by_id.get(alumni.snowflake_id) == [RED]
+    assert by_id.get(first_timer.snowflake_id) == [RED]
+    assert member.id
+
+
+async def test_any_event_status_combines_with_other_fields(client, db_session, bot, roles, active_event):
+    await _label(db_session, "Sponsor alumni", STAFF,
+                 rule={"any_event_statuses": ["confirmed"], "platform_role_ids": [roles["sponsor"].id]})
+    await _label(db_session, "Back again", DEV,
+                 rule={"any_event_statuses": ["confirmed"], "event_statuses": ["confirmed"]})
+    past = await _past_event(db_session, "Older Season", 2023)
+    sponsor = await _linked(db_session, "sp.r@example.org", roles["sponsor"])
+    invitee = await _linked(db_session, "inv.r@example.org", roles["invitee"])
+    new_sponsor = await _linked(db_session, "newsp.r@example.org", roles["sponsor"])
+    newcomer = await _linked(db_session, "newinv.r@example.org", roles["invitee"])
+    for u in (sponsor, invitee):
+        await _participate(db_session, u, past, "confirmed")
+    await _participate(db_session, invitee, active_event, "confirmed")
+    await _participate(db_session, new_sponsor, past, "declined")
+
+    _, by_id = await _roster(client, bot)
+
+    assert by_id.get(sponsor.snowflake_id) == [STAFF]  # not confirmed this year: no DEV
+    assert by_id.get(invitee.snowflake_id) == [DEV]    # not a sponsor: no STAFF
+    assert new_sponsor.snowflake_id not in by_id       # a sponsor, but never confirmed
+    assert newcomer.snowflake_id not in by_id
+
+
+async def test_any_event_query_count_is_flat(client, db_session, bot, roles, active_event, async_engine):
+    from sqlalchemy import event as sa_event
+    await _label(db_session, "Member", RED, rule={"any_event_statuses": ["confirmed"]})
+    past = await _past_event(db_session, "Flat Season", 2022)
+
+    async def count_queries():
+        n = {"q": 0}
+
+        def on(*a, **k):
+            n["q"] += 1
+        sa_event.listen(async_engine.sync_engine, "before_cursor_execute", on)
+        try:
+            await _roster(client, bot)
+        finally:
+            sa_event.remove(async_engine.sync_engine, "before_cursor_execute", on)
+        return n["q"]
+
+    for i in range(3):
+        u = await _linked(db_session, f"afew{i}.r@example.org", roles["invitee"])
+        await _participate(db_session, u, past)
+    few = await count_queries()
+    for i in range(20):
+        u = await _linked(db_session, f"amany{i}.r@example.org", roles["invitee"])
+        await _participate(db_session, u, past)
+        await _participate(db_session, u, active_event)
+    assert await count_queries() == few
+
+
+async def test_any_event_rule_validation(authenticated_admin_client, db_session, roles):
+    c = authenticated_admin_client
+    assert (await c.post("/api/admin/discord-roles", json={
+        "name": "X", "discord_role_id": RED, "rule": {"any_event_statuses": ["maybe"]}})).status_code == 422
+    ok = await c.post("/api/admin/discord-roles", json={
+        "name": "Member", "discord_role_id": RED,
+        "rule": {"any_event_statuses": ["confirmed", "confirmed"], "event_statuses": []}})
+    assert ok.status_code == 201, ok.text
+    assert ok.json()["rule"] == {"any_event_statuses": ["confirmed"]}
