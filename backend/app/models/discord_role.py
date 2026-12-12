@@ -10,7 +10,9 @@ scope:
 
 rule (JSON, optional): set fields must all match; values in a field are alternatives.
   {"event_statuses": ["confirmed"], "verified": true, "platform_role_ids": [3]}
-event_statuses and verified refer to the active event. An empty rule means
+event_statuses and verified refer to the active event. any_event_statuses
+matches a participation in any event, past (archived included) or current,
+so a role based on it lasts between events (#170). An empty rule means
 manual assignment only.
 """
 from sqlalchemy import (

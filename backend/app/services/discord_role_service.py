@@ -34,7 +34,7 @@ async def normalize_rule(db: AsyncSession, rule: Optional[dict]) -> Optional[dic
     Raises ValueError with a message fit for the admin."""
     if not rule:
         return None
-    unknown = set(rule) - {"event_statuses", "verified", "platform_role_ids"}
+    unknown = set(rule) - {"event_statuses", "any_event_statuses", "verified", "platform_role_ids"}
     if unknown:
         raise ValueError(f"Unknown rule field(s): {', '.join(sorted(unknown))}")
     out: dict = {}
@@ -44,6 +44,14 @@ async def normalize_rule(db: AsyncSession, rule: Optional[dict]) -> Optional[dic
         raise ValueError(f"Unknown event status(es): {', '.join(map(str, bad))}")
     if statuses:
         out["event_statuses"] = sorted(set(statuses))
+    # Any event, past or current, archived ones included (#170): a baseline that
+    # lasts between events, unlike event_statuses (active event only).
+    any_statuses = rule.get("any_event_statuses") or []
+    bad = [s for s in any_statuses if s not in EVENT_STATUSES]
+    if bad:
+        raise ValueError(f"Unknown event status(es): {', '.join(map(str, bad))}")
+    if any_statuses:
+        out["any_event_statuses"] = sorted(set(any_statuses))
     verified = rule.get("verified")
     if verified not in (None, True, False):
         raise ValueError("verified must be true or false")
@@ -62,11 +70,16 @@ async def normalize_rule(db: AsyncSession, rule: Optional[dict]) -> Optional[dic
 
 
 def rule_matches(rule: Optional[dict], participation: Optional[EventParticipation],
-                 platform_role_id: Optional[int]) -> bool:
+                 platform_role_id: Optional[int],
+                 any_event_statuses: frozenset[str] = frozenset()) -> bool:
+    """any_event_statuses: the statuses the user has for any event."""
     if not rule:
         return False
     statuses = rule.get("event_statuses")
     if statuses and (participation is None or participation.status not in statuses):
+        return False
+    wanted = rule.get("any_event_statuses")
+    if wanted and not any_event_statuses.intersection(wanted):
         return False
     if rule.get("verified") and (participation is None or participation.discord_verified_at is None):
         return False
@@ -146,10 +159,23 @@ async def compute(db: AsyncSession, *, linked_only: bool, role_ids: Optional[lis
         system = {r.base_type: r.id for r in (await db.execute(
             select(Role).where(Role.is_system == True)  # noqa: E712
         )).scalars().all()}
+        # Statuses held for any event, for any_event_statuses rules: one query.
+        any_wanted = sorted({s for r in ruled for s in (r.rule or {}).get("any_event_statuses", [])})
+        any_held: dict[int, set[str]] = {}
+        if any_wanted:
+            rows = (await db.execute(
+                select(EventParticipation.user_id, EventParticipation.status)
+                .where(EventParticipation.status.in_(any_wanted),
+                       EventParticipation.user_id.in_(select(uq.subquery().c.id)))
+                .distinct()
+            )).all()
+            for uid, status in rows:
+                any_held.setdefault(uid, set()).add(status)
         for user in users.values():
             platform_role_id = user.role_id or system.get(user.role or "invitee")
             part = participations.get(user.id)
+            held = frozenset(any_held.get(user.id, ()))
             for role in ruled:
-                if rule_matches(role.rule, part, platform_role_id):
+                if rule_matches(role.rule, part, platform_role_id, held):
                     result.held.setdefault(user.id, {}).setdefault(role.id, Membership()).by_rule = True
     return result
