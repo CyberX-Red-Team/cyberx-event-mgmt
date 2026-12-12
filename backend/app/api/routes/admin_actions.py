@@ -16,9 +16,19 @@ from app.services.workflow_service import WorkflowService
 from app.services.email_queue_service import EmailQueueService
 from app.models.email_workflow import WorkflowTriggerEvent
 from app.services.audit_service import AuditService
+from app.services import action_deadline_service as deadlines
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/admin/actions", tags=["admin-actions"])
+
+
+def _deadline_text(deadline: Optional[datetime]) -> str:
+    """Deadline for notification emails, in UTC."""
+    if deadline is None:
+        return "No deadline"
+    if deadline.tzinfo is None:
+        return deadline.strftime("%Y-%m-%d %H:%M")
+    return deadline.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
 
 # Schemas
@@ -28,6 +38,7 @@ class BulkActionCreate(BaseModel):
     title: str
     description: Optional[str] = None
     deadline: Optional[datetime] = None
+    deadline_strict: bool = False  # strict: answers after the deadline are refused (#137)
     user_ids: List[int]  # Empty list means "all confirmed participants"
     send_notification: bool = True
     email_template_id: Optional[int] = None  # Optional custom SendGrid template
@@ -48,6 +59,7 @@ class ActionResponse(BaseModel):
     responded_at: Optional[datetime]
     response_note: Optional[str]
     deadline: Optional[datetime]
+    deadline_strict: bool = False
     created_at: datetime
 
 
@@ -62,6 +74,9 @@ async def create_bulk_action(
 
     If user_ids is empty, applies to all confirmed participants for current event.
     """
+    if data.deadline_strict and data.deadline is None:
+        raise HTTPException(status_code=400, detail="A strict deadline needs a deadline")
+
     # Get current active event
     event_result = await db.execute(
         select(Event).where(Event.is_active == True)
@@ -108,6 +123,7 @@ async def create_bulk_action(
             description=data.description,
             status=ActionStatus.PENDING.value,
             deadline=data.deadline,
+            deadline_strict=data.deadline_strict,
             email_template_id=data.email_template_id
         )
         db.add(action)
@@ -121,7 +137,7 @@ async def create_bulk_action(
             "action_title": data.title,
             "action_description": data.description or "",
             "action_url": "https://staging.events.cyberxredteam.org/portal#actions",
-            "deadline": str(data.deadline) if data.deadline else "No deadline",
+            "deadline": _deadline_text(data.deadline),
             "event_name": event.name
         }
 
@@ -206,8 +222,10 @@ async def assign_action_to_participants(
     """
     Assign an existing action (by batch_id) to additional participants.
 
-    Copies action_type, title, description, deadline, and email_template_id
-    from the existing batch. Skips users who already have this action.
+    Copies action_type, title, description, deadline (and whether it's
+    strict) and email_template_id from the existing batch. A participant whose
+    action in this batch was revoked (cancelled) is reopened as pending.
+    Participants whose action is pending, answered or expired are skipped.
     """
 
     # Find an existing action in this batch to copy properties from
@@ -220,17 +238,23 @@ async def assign_action_to_participants(
     if not reference_action:
         raise HTTPException(status_code=404, detail="Batch not found")
 
-    # Find users who already have this action (to skip duplicates)
+    # Users who already have this action. Revoked (cancelled) rows are reopened;
+    # any other status is skipped.
     existing_result = await db.execute(
-        select(ParticipantAction.user_id).where(
-            ParticipantAction.batch_id == data.batch_id
+        select(ParticipantAction).where(
+            ParticipantAction.batch_id == data.batch_id,
+            ParticipantAction.user_id.in_(data.user_ids),
         )
     )
-    existing_user_ids = {row[0] for row in existing_result.all()}
+    existing = {a.user_id: a for a in existing_result.scalars().all()}
+    reopen = [
+        existing[uid] for uid in dict.fromkeys(data.user_ids)
+        if uid in existing and existing[uid].status == ActionStatus.CANCELLED.value
+    ]
 
     # Filter to only new users
-    new_user_ids = [uid for uid in data.user_ids if uid not in existing_user_ids]
-    if not new_user_ids:
+    new_user_ids = [uid for uid in dict.fromkeys(data.user_ids) if uid not in existing]
+    if not new_user_ids and not reopen:
         return {
             "success": True,
             "actions_created": 0,
@@ -238,15 +262,28 @@ async def assign_action_to_participants(
         }
 
     # Verify users exist
-    user_result = await db.execute(
-        select(User).where(User.id.in_(new_user_ids))
-    )
-    target_users = user_result.scalars().all()
-    if not target_users:
+    target_users = []
+    if new_user_ids:
+        user_result = await db.execute(
+            select(User).where(User.id.in_(new_user_ids))
+        )
+        target_users = list(user_result.scalars().all())
+    if not target_users and not reopen:
         raise HTTPException(status_code=400, detail="No valid users found")
 
-    # Create actions with same properties as existing batch
+    # Reopen revoked rows as pending, with the batch's current settings
     created_actions = []
+    for action in reopen:
+        action.status = ActionStatus.PENDING.value
+        action.responded_at = None
+        action.response_note = None
+        action.deadline = reference_action.deadline
+        action.deadline_strict = reference_action.deadline_strict
+        action.notification_sent = False
+        action.notification_sent_at = None
+        created_actions.append(action)
+
+    # Create actions with same properties as existing batch
     for user in target_users:
         action = ParticipantAction(
             user_id=user.id,
@@ -260,6 +297,7 @@ async def assign_action_to_participants(
             description=reference_action.description,
             status=ActionStatus.PENDING.value,
             deadline=reference_action.deadline,
+            deadline_strict=reference_action.deadline_strict,
             email_template_id=reference_action.email_template_id,
         )
         db.add(action)
@@ -279,7 +317,7 @@ async def assign_action_to_participants(
             "action_title": reference_action.title,
             "action_description": reference_action.description or "",
             "action_url": "https://staging.events.cyberxredteam.org/portal#actions",
-            "deadline": str(reference_action.deadline) if reference_action.deadline else "No deadline",
+            "deadline": _deadline_text(reference_action.deadline),
             "event_name": event.name if event else "",
         }
 
@@ -334,18 +372,23 @@ async def assign_action_to_participants(
         details={
             "message": f"Assigned {len(created_actions)} additional participants to action '{reference_action.title}'",
             "batch_id": data.batch_id,
+            "reopened": len(reopen),
         }
     )
 
+    message = f"Assigned action to {len(created_actions)} additional participant(s)"
+    if reopen:
+        message += f" ({len(reopen)} revoked action(s) reopened)"
     response = {
         "success": True,
-        "actions_created": len(created_actions),
-        "message": f"Assigned action to {len(created_actions)} additional participant(s)"
+        "actions_created": len(created_actions) - len(reopen),
+        "actions_reopened": len(reopen),
+        "message": message,
     }
     if reference_action.action_type == "in_person_attendance":
         from app.services.minor_service import in_person_guardian_warnings
         warnings = await in_person_guardian_warnings(
-            db, reference_action.event_id, [u.id for u in target_users]
+            db, reference_action.event_id, [a.user_id for a in created_actions]
         )
         if warnings:
             response["warnings"] = warnings
@@ -489,6 +532,7 @@ async def list_actions(
     from sqlalchemy.orm import selectinload
     from app.models.event import Event
 
+    await deadlines.expire_overdue(db)
     query = select(ParticipantAction).options(selectinload(ParticipantAction.user))
 
     if event_id:
@@ -523,6 +567,7 @@ async def list_actions(
             responded_at=action.responded_at,
             response_note=action.response_note,
             deadline=action.deadline,
+            deadline_strict=bool(action.deadline_strict),
             created_at=action.created_at
         ))
 
@@ -544,6 +589,7 @@ async def get_action_statistics(
     from sqlalchemy import func, case
     from app.models.event import Event
 
+    await deadlines.expire_overdue(db)
     # Group by batch_id for clean separation of batches.
     # Falls back to action_type+title grouping for legacy actions without batch_id.
     query = select(
@@ -557,6 +603,8 @@ async def get_action_statistics(
         func.sum(case((ParticipantAction.status == ActionStatus.PENDING.value, 1), else_=0)).label('pending'),
         func.sum(case((ParticipantAction.status == ActionStatus.CANCELLED.value, 1), else_=0)).label('cancelled'),
         func.sum(case((ParticipantAction.status == ActionStatus.EXPIRED.value, 1), else_=0)).label('expired'),
+        func.max(ParticipantAction.deadline).label('deadline'),
+        func.max(case((ParticipantAction.deadline_strict.is_(True), 1), else_=0)).label('deadline_strict'),
     ).group_by(
         ParticipantAction.batch_id,
         ParticipantAction.action_type,
@@ -586,6 +634,64 @@ async def get_action_statistics(
             "pending": row.pending,
             "cancelled": row.cancelled,
             "expired": row.expired or 0,
+            "deadline": row.deadline,
+            "deadline_strict": bool(row.deadline_strict),
         }
         for row in stats
     ]
+
+
+class BatchDeadlineUpdate(BaseModel):
+    """Make a batch's deadline strict or lenient (#137)."""
+    batch_id: str
+    deadline_strict: bool
+
+
+@router.post("/batch-deadline")
+async def update_batch_deadline(
+    data: BatchDeadlineUpdate,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("actions.manage"))
+):
+    """Switch a batch between a strict and a lenient deadline.
+
+    Strict: pending actions past the deadline expire now. Lenient: actions the
+    strict deadline expired are reopened as pending (unless the event is
+    archived, which closes them for good).
+    """
+    reference = (
+        await db.execute(
+            select(ParticipantAction).where(ParticipantAction.batch_id == data.batch_id).limit(1)
+        )
+    ).scalar_one_or_none()
+    if reference is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    if data.deadline_strict and reference.deadline is None:
+        raise HTTPException(status_code=400, detail="This action has no deadline to make strict")
+
+    from sqlalchemy import update
+    await db.execute(
+        update(ParticipantAction)
+        .where(ParticipantAction.batch_id == data.batch_id)
+        .values(deadline_strict=data.deadline_strict)
+        .execution_options(synchronize_session=False)
+    )
+    reopened = 0 if data.deadline_strict else await deadlines.reopen_deadline_expired(db, data.batch_id)
+    await db.commit()
+    expired = await deadlines.expire_overdue(db, batch_id=data.batch_id) if data.deadline_strict else 0
+
+    mode = "strict" if data.deadline_strict else "lenient"
+    await AuditService(db).log(
+        user_id=current_user.id,
+        action="action_deadline_mode",
+        resource_type="participant_action",
+        details={
+            "message": f"Deadline for action '{reference.title}' set to {mode}",
+            "batch_id": data.batch_id,
+            "deadline_strict": data.deadline_strict,
+            "expired": expired,
+            "reopened": reopened,
+        },
+    )
+    return {"success": True, "deadline_strict": data.deadline_strict,
+            "expired": expired, "reopened": reopened}

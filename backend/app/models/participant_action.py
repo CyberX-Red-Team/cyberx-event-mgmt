@@ -1,4 +1,5 @@
 """Participant action model for flexible task assignment."""
+from sqlalchemy import false as sa_false
 from sqlalchemy import Column, Integer, String, Text, Boolean, ForeignKey, TIMESTAMP
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -20,7 +21,7 @@ class ActionStatus(str, enum.Enum):
     PENDING = "pending"          # Awaiting response
     CONFIRMED = "confirmed"      # Participant confirmed
     DECLINED = "declined"        # Participant declined
-    EXPIRED = "expired"          # Closed unanswered (event archived)
+    EXPIRED = "expired"          # Closed unanswered (event archived, or strict deadline passed)
     CANCELLED = "cancelled"      # Admin cancelled
 
 
@@ -58,6 +59,9 @@ class ParticipantAction(Base):
 
     # Deadline (optional)
     deadline = Column(TIMESTAMP(timezone=True), nullable=True)
+    # Strict: answers after the deadline are refused and the action expires (#137).
+    # Lenient (False): the deadline is shown, late answers are still accepted.
+    deadline_strict = Column(Boolean, nullable=False, default=False, server_default=sa_false())
 
     # Email Notification Tracking
     notification_sent = Column(Boolean, default=False)
