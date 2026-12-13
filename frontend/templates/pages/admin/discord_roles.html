@@ -157,6 +157,29 @@
                         <div id="fPlatformRoles" style="max-height: 180px; overflow-y: auto;"></div>
                     </div>
                 </div>
+                <div class="row g-3 mt-1">
+                    <div class="col-md-6">
+                        <div class="small fw-semibold mb-1">
+                            Only if the user holds…
+                            <i data-feather="info" class="feather-sm text-muted"
+                               title="The rule matches only people who hold at least one of these labels (by rule or by hand). Hand tags on this label always count."></i>
+                        </div>
+                        <div id="fRequireLabels" class="label-picker" style="max-height: 180px; overflow-y: auto;"></div>
+                    </div>
+                    <div class="col-md-6">
+                        <div class="small fw-semibold mb-1">
+                            Unless the user holds…
+                            <i data-feather="info" class="feather-sm text-muted"
+                               title="The rule skips people who hold any of these labels (by rule or by hand). Hand tags on this label always count."></i>
+                        </div>
+                        <div id="fExcludeLabels" class="label-picker" style="max-height: 180px; overflow-y: auto;"></div>
+                    </div>
+                    <div class="col-12 small text-muted" id="fLabelHint">
+                        An inactive label holds nobody. Between events, an event label's hand tags don't count, and it
+                        holds nobody if its rule uses active-event status or Discord verification: then "Only if…" it
+                        matches nobody and "Unless…" it excludes nobody.
+                    </div>
+                </div>
                 <div class="alert alert-danger small mt-3 mb-0" id="editError" style="display:none;"></div>
             </div>
             <div class="modal-footer">
@@ -283,6 +306,9 @@ function ruleSummary(rule) {
         const names = rule.platform_role_ids.map(id => (platformRoles.find(r => r.id === id) || {name: '#' + id}).name);
         parts.push('platform role ' + names.join(' or '));
     }
+    const labelName = id => (labels.find(x => x.id === id) || {name: '#' + id}).name;
+    if (rule.require_label_ids) parts.push('holds ' + rule.require_label_ids.map(labelName).join(' or '));
+    if (rule.exclude_label_ids) parts.push('unless holds ' + rule.exclude_label_ids.map(labelName).join(' or '));
     return esc(parts.join(' AND '));
 }
 
@@ -342,8 +368,22 @@ function openEditModal(id) {
     document.querySelectorAll('.f-any-status').forEach(cb => { cb.checked = (rule.any_event_statuses || []).includes(cb.value); });
     document.getElementById('fVerified').checked = !!rule.verified;
     document.querySelectorAll('.f-prole').forEach(cb => { cb.checked = (rule.platform_role_ids || []).includes(parseInt(cb.value)); });
+    renderLabelPicker('fRequireLabels', 'f-require', id, rule.require_label_ids || []);
+    renderLabelPicker('fExcludeLabels', 'f-exclude', id, rule.exclude_label_ids || []);
     document.getElementById('editError').style.display = 'none';
     editModal.show();
+}
+
+function renderLabelPicker(containerId, cls, selfId, checked) {
+    const others = labels.filter(x => x.id !== selfId);
+    document.getElementById(containerId).innerHTML = others.length ? others.map(x => {
+        const notes = [];
+        if (!x.is_active) notes.push('inactive: holds nobody');
+        if (x.scope === 'event') notes.push('event label');
+        return `<div class="form-check"><input class="form-check-input ${cls}" type="checkbox" value="${x.id}" id="${cls}-${x.id}"
+            ${checked.includes(x.id) ? 'checked' : ''}>
+            <label class="form-check-label small" for="${cls}-${x.id}">${chip(x)}${notes.length ? ` <span class="text-muted">(${esc(notes.join(', '))})</span>` : ''}</label></div>`;
+    }).join('') : '<div class="small text-muted">No other labels yet.</div>';
 }
 
 async function saveLabel() {
@@ -352,8 +392,11 @@ async function saveLabel() {
         any_event_statuses: [...document.querySelectorAll('.f-any-status:checked')].map(cb => cb.value),
         verified: document.getElementById('fVerified').checked,
         platform_role_ids: [...document.querySelectorAll('.f-prole:checked')].map(cb => parseInt(cb.value)),
+        require_label_ids: [...document.querySelectorAll('.f-require:checked')].map(cb => parseInt(cb.value)),
+        exclude_label_ids: [...document.querySelectorAll('.f-exclude:checked')].map(cb => parseInt(cb.value)),
     };
-    const hasRule = rule.event_statuses.length || rule.any_event_statuses.length || rule.verified || rule.platform_role_ids.length;
+    const hasRule = rule.event_statuses.length || rule.any_event_statuses.length || rule.verified || rule.platform_role_ids.length
+        || rule.require_label_ids.length || rule.exclude_label_ids.length;
     const body = {
         name: document.getElementById('fName').value.trim(),
         discord_role_id: document.getElementById('fSnowflake').value.trim(),

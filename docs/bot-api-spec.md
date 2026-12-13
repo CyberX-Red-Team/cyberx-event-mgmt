@@ -355,6 +355,7 @@ Platform-managed Discord roles are **labels**, defined by admins in the portal. 
   - participation status for **any** event, past (archived included) or current. Use this for a role that should last between events, such as a baseline server role ("confirmed for any event");
   - verified (`/verify`) for the active event;
   - holds one of the given platform roles;
+  - holds at least one of the given other labels, and/or holds none of another set of labels (for example, `@hacker` unless the user holds `@developer`). "Holds" means that label's final membership. These conditions only filter rule matches, so a hand assignment always counts;
 - **or an admin assigned it by hand.** For an *event* label, the assignment is for the active event only. For a *persistent* label, it lasts until removed.
 
 Deactivated users hold no labels. Inactive labels aren't managed.
