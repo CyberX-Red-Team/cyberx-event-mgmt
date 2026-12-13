@@ -30,6 +30,9 @@ class DiscordRoleRule(BaseModel):
     any_event_statuses: list[str] = Field(default_factory=list)  # for any event (#170)
     verified: bool = False
     platform_role_ids: list[int] = Field(default_factory=list)
+    # Other labels (discord_roles.id), #179: they filter rule matches only.
+    require_label_ids: list[int] = Field(default_factory=list)  # holds at least one
+    exclude_label_ids: list[int] = Field(default_factory=list)  # holds none
 
 
 COLOR_PATTERN = "^#[0-9a-fA-F]{6}$"
@@ -107,9 +110,9 @@ def _rule_dict(rule: Optional[DiscordRoleRule]) -> Optional[dict]:
     return rule.model_dump() if rule else None
 
 
-async def _normalized_rule(db, rule):
+async def _normalized_rule(db, rule, self_id=None):
     try:
-        return await drs.normalize_rule(db, _rule_dict(rule))
+        return await drs.normalize_rule(db, _rule_dict(rule), self_id=self_id)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
@@ -204,7 +207,7 @@ async def update_discord_role(
     if data.clear_rule:
         changes["rule"] = None
     elif data.rule is not None:
-        changes["rule"] = await _normalized_rule(db, data.rule)
+        changes["rule"] = await _normalized_rule(db, data.rule, self_id=role.id)
     if data.is_active is not None:
         changes["is_active"] = data.is_active
     for k, v in changes.items():
@@ -223,8 +226,14 @@ async def delete_discord_role(
 ):
     """Delete a label and its assignments. The bot stops managing the Discord
     role and leaves it as it is; to take it off everyone first, remove its rule
-    and assignments and let the bot reconcile."""
+    and assignments and let the bot reconcile. Refused while other labels'
+    rules refer to it (#179)."""
     role = await _get_role(db, role_id)
+    referencing = await drs.labels_referencing(db, role.id)
+    if referencing:
+        names = ", ".join(f"{r.name} (#{r.id})" for r in referencing)
+        raise HTTPException(status_code=409, detail=f"Other labels' rules refer to this label. "
+                                                    f"Remove it from the rules of: {names}.")
     details = {"name": role.name, "discord_role_id": role.discord_role_id}
     await db.execute(delete(DiscordRoleAssignment).where(DiscordRoleAssignment.discord_role_id == role.id))
     await db.delete(role)

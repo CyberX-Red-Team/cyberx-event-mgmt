@@ -14,6 +14,17 @@ event_statuses and verified refer to the active event. any_event_statuses
 matches a participation in any event, past (archived included) or current,
 so a role based on it lasts between events (#170). An empty rule means
 manual assignment only.
+
+Rules can also depend on other labels (ids of discord_roles), #179:
+  {"require_label_ids": [5], "exclude_label_ids": [7]}
+require: the user must hold at least one of them; exclude: none of them.
+"Holds" is the other label's final membership (by rule or by hand), so labels
+are computed in dependency order. These conditions filter rule matches only:
+a hand assignment always counts. A referenced label that is inactive holds
+nobody. Between events an event label's hand assignments don't count, so it
+holds only whom its rule still matches (nobody if the rule uses
+event_statuses or verified). Self-references and cycles are refused on save,
+and so is deleting a label other rules refer to.
 """
 from sqlalchemy import (
     Boolean, Column, ForeignKey, Index, Integer, JSON, String, TIMESTAMP, UniqueConstraint, func, text,
