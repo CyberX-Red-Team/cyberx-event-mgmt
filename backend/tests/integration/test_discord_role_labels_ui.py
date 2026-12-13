@@ -51,3 +51,12 @@ async def test_by_user_includes_color_and_scope(authenticated_admin_client, invi
     labels = (await c.get(f"/api/admin/discord-roles/by-user?user_ids={invitee_user.id}")).json()["labels"]
     assert labels[str(invitee_user.id)] == [{"id": rid, "name": "Lead", "color": "#112233", "scope": "persistent",
                                              "by_rule": False, "manual": True}]
+
+
+async def test_rule_editor_has_label_condition_pickers(authenticated_admin_client):
+    """#179: "Only if the user holds…" / "Unless the user holds…" in the rule editor."""
+    resp = await authenticated_admin_client.get("/admin/discord-roles")
+    assert resp.status_code == 200
+    for marker in ("Only if the user holds", "Unless the user holds", 'id="fRequireLabels"', 'id="fExcludeLabels"',
+                   "require_label_ids", "exclude_label_ids"):
+        assert marker in resp.text, marker
