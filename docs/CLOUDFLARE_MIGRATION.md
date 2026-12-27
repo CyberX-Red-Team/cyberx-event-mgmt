@@ -402,6 +402,16 @@ portal container --http://gotenberg.cyberx.internal-------------+
   reset with each start). Default port 80 only, so sidecar URLs have no port.
 * Sidecar containers start on first request, wait for `/health`, and have
   **no internet access** (`enableInternet: false`).
+* **CPE PDFs without a container (staging, from 2026-12-27).** With
+  `PDF_CONVERTER=worker`, requests to `gotenberg.cyberx.internal` go to the
+  `CONVERTER` service binding: a Worker without a public address that answers
+  Gotenberg's `/health` and `/forms/libreoffice/convert`, with no cold start. It
+  isn't part of this repo and must be deployed before the portal, in the same
+  Cloudflare account. The Python code is the same for both. It is stricter than
+  LibreOffice: Chinese, Japanese, Korean, Arabic, Hebrew and Hindi names and
+  emoji are refused (HTTP 422), and the certificate is then issued without a
+  PDF. Set `PDF_CONVERTER` to `container` and deploy the portal to go back.
+  Production uses Gotenberg.
 * **step-ca** only speaks HTTPS. It listens on 10000 (the app derives the JWT
   audience port from a portless URL as 10000), and a `socat` relay inside the
   image (started only when `STEPCA_PLAIN_PROXY_PORT` is set, i.e. never on

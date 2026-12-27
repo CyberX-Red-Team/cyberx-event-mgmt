@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { StepCAContainer } from "./index";
+import { SidecarRouter, StepCAContainer, type Env } from "./index";
 import { routeSidecarRequest, stepcaContainerEnv, STEPCA_NAME, type SidecarDeps, type StepCAControl } from "./sidecars";
 
 class FakeCA implements StepCAControl {
@@ -144,5 +144,25 @@ describe("StepCAContainer", () => {
     await ca.remove();
     expect(store.size).toBe(0);
     expect(container.running).toBe(false);
+  });
+});
+
+describe("SidecarRouter: what answers for Gotenberg", () => {
+  const convert = (env: Record<string, unknown>) => {
+    const answers = (name: string) => ({ fetch: async (r: Request) => new Response(`${name} ${new URL(r.url).pathname}`) });
+    const all = { GOTENBERG_CONTAINER: { getByName: () => answers("container") }, CONVERTER: answers("worker"), ...env };
+    const router = new SidecarRouter({} as ExecutionContext, all as unknown as Env);
+    return router.fetch(req("http://gotenberg.cyberx.internal/forms/libreoffice/convert", { method: "POST" })).then((r) => r.text());
+  };
+
+  it("the container, unless told otherwise", async () => {
+    expect(await convert({})).toBe("container /forms/libreoffice/convert");
+    expect(await convert({ PDF_CONVERTER: "container" })).toBe("container /forms/libreoffice/convert");
+  });
+  it('the converter Worker with PDF_CONVERTER="worker"', async () => {
+    expect(await convert({ PDF_CONVERTER: "worker" })).toBe("worker /forms/libreoffice/convert");
+  });
+  it("an error if the binding is missing", async () => {
+    await expect(async () => convert({ PDF_CONVERTER: "worker", CONVERTER: undefined })).rejects.toThrow(/no CONVERTER binding/);
   });
 });

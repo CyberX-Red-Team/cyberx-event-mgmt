@@ -7,7 +7,8 @@
  * portal app makes to such a host runs SidecarRouter (index.ts), which calls
  * routeSidecarRequest() below:
  *
- *   http://gotenberg.cyberx.internal/...           -> Gotenberg container (one instance)
+ *   http://gotenberg.cyberx.internal/...           -> Gotenberg container (one instance), or the
+ *                                                     converter Worker with PDF_CONVERTER="worker"
  *   http://cyberx-stepca-<x>.cyberx.internal/...   -> that CA chain's step-ca container
  *   http://sidecars.cyberx.internal/...            -> control API (CloudflareSidecarManager)
  *     POST   /stepca/<name>         {"env": {...}}  store CA config, returns {id, url}
