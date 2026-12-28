@@ -876,6 +876,12 @@ class CPECertificateService:
         from pypdf import PdfReader, PdfWriter
 
         base_reader = PdfReader(io.BytesIO(pdf_bytes))
+        # Only page 1 is kept below, so more pages would lose text without a word.
+        if len(base_reader.pages) != 1:
+            raise ValueError(
+                f"The certificate takes {len(base_reader.pages)} pages instead of 1 "
+                "(is the name or the template too long?)"
+            )
         page = base_reader.pages[0]
         page_w = float(page.mediabox.width)
         page_h = float(page.mediabox.height)
@@ -984,14 +990,16 @@ class CPECertificateService:
                     for paragraph in cell.paragraphs:
                         self._replace_in_paragraph(paragraph, replacements)
 
-        # Replace in headers and footers
+        # Replace in headers and footers. Skip the ones the template doesn't have:
+        # python-docx adds an empty one as soon as its paragraphs are read, and
+        # that takes room, which pushed the end of the certificate onto page 2.
         for section in doc.sections:
             for header in [section.header, section.first_page_header]:
-                if header:
+                if not header.is_linked_to_previous:
                     for paragraph in header.paragraphs:
                         self._replace_in_paragraph(paragraph, replacements)
             for footer in [section.footer, section.first_page_footer]:
-                if footer:
+                if not footer.is_linked_to_previous:
                     for paragraph in footer.paragraphs:
                         self._replace_in_paragraph(paragraph, replacements)
 
@@ -1079,8 +1087,13 @@ class CPECertificateService:
                         files={"files": ("certificate.docx", docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
                         timeout=30.0,
                     )
-                    response.raise_for_status()
-                    return response.content
+                    if response.is_success:
+                        return response.content
+                    # The body says why, e.g. which character no font has.
+                    reason = f"PDF conversion failed (HTTP {response.status_code}): {response.text[:300]}"
+                    if response.is_client_error:
+                        raise ValueError(reason)
+                    raise RuntimeError(reason)
                 except httpx.ConnectError:
                     if attempt < max_retries:
                         logger.warning(

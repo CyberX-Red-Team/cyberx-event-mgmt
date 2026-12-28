@@ -75,6 +75,7 @@ Every binding is declared per environment in each `wrangler.jsonc`
 | cron | `PORTAL` / `PORTAL_URL`, `INTERNAL_API_SECRET` | as above | |
 | cron | `SCHEDULER_ENABLED`, `PAUSE_EVENT_JOBS`, `REMINDER_HOUR_UTC`, `DISABLED_JOBS` | vars | enable only after the portal runs `SCHEDULER_MODE=external` |
 | portal | `PORTAL_CONTAINER` | Container (durable_object policy) + DO | class `PortalContainer`, one instance named `portal`; image `images.base` |
+| portal | `PDF_CONVERTER` | var | `worker` (needs the `CONVERTER` service binding) or `container` (Gotenberg, default) makes the CPE PDFs |
 | portal | `PORTAL_INSTANCE`, `KEEP_AWAKE`, `GIT_COMMIT` | vars | size (`basic` or `custom:<vcpu>:<MiB>:<MB>`), always-on switch, commit set by `wrangler deploy --var` |
 | portal | everything in `CONTAINER_ENV_KEYS` | secrets / vars | passed into the container; see `workers/portal/src/env.ts` |
 | edge | `PORTAL` | Service binding | → `cyberx-portal-<env>` |

@@ -65,6 +65,8 @@
         { "name": "GOTENBERG_CONTAINER", "class_name": "GotenbergContainer" },
         { "name": "STEPCA_CONTAINER", "class_name": "StepCAContainer" }
       ] },
+      // Not in this repo; it must exist before the portal is deployed. Not inherited: production has none.
+      "services": [{ "binding": "CONVERTER", "service": "docx-pdf-converter-staging" }],
       "vars": {
         "ENVIRONMENT": "staging",
         // "false" = sleep after 30 min idle (~$4-6/month cheaper; first request
@@ -73,6 +75,8 @@
         // 0.25 vCPU / 512 MiB / 2 GB disk (measured 140 MiB RSS; see docs/CLOUDFLARE_MIGRATION.md).
         "PORTAL_INSTANCE": "custom:0.25:512:2000",
         "GOTENBERG_INSTANCE": "basic", "STEPCA_INSTANCE": "lite",
+        // CPE PDFs come from the converter Worker below. "container" goes back to Gotenberg.
+        "PDF_CONVERTER": "worker",
         "FRONTEND_URL": "https://staging.events.cyberxredteam.org",
         // Staging's own R2 bucket (not shared with production): confirms the daily orphan
         // VPN config sweep may run here (#17). Must equal the R2_BUCKET secret, else it's skipped.

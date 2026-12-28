@@ -41,6 +41,10 @@ export type Env = {
   PORTAL_INSTANCE?: string;
   GOTENBERG_INSTANCE?: string;
   STEPCA_INSTANCE?: string;
+  /** What answers at gotenberg.cyberx.internal: "worker" (the CONVERTER binding) or "container" (Gotenberg, the default). */
+  PDF_CONVERTER?: string;
+  /** A Worker without a public address that takes Gotenberg's requests and needs no cold start. */
+  CONVERTER?: Fetcher;
 } & ContainerEnvVars;
 
 type ContainerWithImages = ContainerLike & {
@@ -185,7 +189,11 @@ export class StepCAContainer extends DurableObject<Env> implements StepCAControl
 export class SidecarRouter extends WorkerEntrypoint<Env> {
   override fetch(request: Request): Promise<Response> {
     return routeSidecarRequest(request, {
-      gotenberg: () => this.env.GOTENBERG_CONTAINER.getByName("gotenberg"),
+      gotenberg: () => {
+        if (this.env.PDF_CONVERTER !== "worker") return this.env.GOTENBERG_CONTAINER.getByName("gotenberg");
+        if (!this.env.CONVERTER) throw new Error('PDF_CONVERTER is "worker", but there is no CONVERTER binding');
+        return this.env.CONVERTER;
+      },
       stepca: (name) => this.env.STEPCA_CONTAINER.getByName(name) as unknown as StepCAControl,
     });
   }
